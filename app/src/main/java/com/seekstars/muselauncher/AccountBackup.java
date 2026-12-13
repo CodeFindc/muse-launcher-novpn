@@ -46,14 +46,23 @@ public final class AccountBackup {
         return AccountJsonCodec.toJson(copies);
     }
 
-    /** 去掉代理地址里的账密（user:pass@ / user@），只留协议 + 主机 + 端口；无账密原样返回。 */
+    /** 去掉代理地址里的敏感凭据（user:pass@、UUID、公钥、Base64 节点负载等），无凭据原样返回。 */
     public static String stripProxyCredentials(String proxy) {
         if (proxy == null) return "";
-        int at = proxy.indexOf('@');
-        if (at < 0) return proxy;
-        int scheme = proxy.indexOf("://");
-        String head = scheme >= 0 ? proxy.substring(0, scheme + 3) : "";
-        return head + proxy.substring(at + 1);
+        String p = proxy.trim();
+        if (p.isEmpty()) return "";
+        if (ProxyUriParser.isBridgeProtocol(p)) {
+            ProxyNode node = ProxyUriParser.parseNode(p, "");
+            if (node != null && !node.server.isEmpty() && node.port > 0) {
+                return node.protocol + "://" + node.server + ":" + node.port;
+            }
+            return "";
+        }
+        int at = p.indexOf('@');
+        if (at < 0) return p;
+        int scheme = p.indexOf("://");
+        String head = scheme >= 0 ? p.substring(0, scheme + 3) : "";
+        return head + p.substring(at + 1);
     }
 
     /**

@@ -139,9 +139,10 @@ public class ProxyCrypto {
         return value != null && value.startsWith(PREFIX);
     }
 
-    /** 代理地址里是否带账密（user:pass@ 或 user@）。 */
+    /** 代理地址里是否带敏感凭据（user:pass@ / user@ 或 vless/trojan/ss/hy2/vmess/tuic/singbox 节点）。 */
     static boolean hasCredentials(String proxy) {
-        if (proxy == null) return false;
+        if (proxy == null || proxy.trim().isEmpty()) return false;
+        if (ProxyUriParser.isBridgeProtocol(proxy)) return true;
         int at = proxy.indexOf('@');
         if (at < 0) return false;
         int scheme = proxy.indexOf("://");

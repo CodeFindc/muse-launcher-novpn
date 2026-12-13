@@ -441,4 +441,44 @@
     <string name="pool_bar_weekly_short_fmt">%1$s · %2$d%%</string>
     <string name="pool_bar_balance_short_fmt">%1$s · 余额</string>
     <string name="pool_bar_empty_short_fmt">%1$s · 周额0%%</string>
+
+    <!-- 代理订阅与内置 sing-box -->
+    <string name="gs_sub_title">代理订阅（内置 sing-box）</string>
+    <string name="gs_sub_sub_empty">支持 VLESS / Trojan / SS / Hy2 / Clash / sing-box 订阅</string>
+    <string name="gs_sub_sub_fmt">%1$d 个订阅 · %2$d 个节点</string>
+    <string name="gs_sub_manage">管理</string>
+    <string name="config_proxy_pick_node">选节点</string>
+    <string name="config_proxy_node_badge_fmt">当前节点：%1$s（%2$s）</string>
+    <string name="config_proxy_bridge_missing">当前构建未内置 sing-box 内核（libbox.aar），无法启动该协议</string>
+    <string name="sub_manage_title">代理订阅管理</string>
+    <string name="sub_btn_add">+ 添加订阅</string>
+    <string name="sub_btn_refresh_all">全部刷新</string>
+    <string name="sub_btn_refresh">刷新</string>
+    <string name="sub_btn_delete">删除</string>
+    <string name="sub_btn_import">导入</string>
+    <string name="sub_kernel_ready">● 内置 sing-box 内核已就绪（无需开启系统 VPN）</string>
+    <string name="sub_kernel_missing">○ 未内置 sing-box 内核（libbox.aar），HTTP/SOCKS5 仍可正常使用</string>
+    <string name="sub_empty_hint">暂无订阅。点「+ 添加订阅」填入订阅链接或粘贴节点（支持 VLESS / Clash YAML / sing-box JSON / Base64）。</string>
+    <string name="sub_item_meta_fmt">%1$d 个节点 · %2$s · %3$s</string>
+    <string name="sub_delete_title">删除订阅</string>
+    <string name="sub_delete_confirm_fmt">确定删除订阅「%s」及其缓存节点吗？</string>
+    <string name="sub_add_title">添加订阅 / 导入节点</string>
+    <string name="sub_add_name_hint">订阅名称（可选）</string>
+    <string name="sub_add_url_hint">订阅链接（https://...）</string>
+    <string name="sub_add_or_paste_hint">或直接粘贴 Base64 / 多行节点链接 / Clash YAML / sing-box JSON：</string>
+    <string name="sub_add_content_hint">vless://... / Clash YAML / sing-box JSON</string>
+    <string name="sub_add_empty_err">请输入订阅链接或粘贴节点内容</string>
+    <string name="sub_default_pasted_name">手动导入节点</string>
+    <string name="sub_parse_empty_err">未解析到有效代理节点</string>
+    <string name="sub_import_ok_fmt">已导入 %1$d 个节点（%2$s）</string>
+    <string name="sub_refreshing">正在拉取订阅…</string>
+    <string name="sub_refresh_all_ok_fmt">已刷新 %1$d 个订阅，共 %2$d 个节点</string>
+    <string name="sub_synced_accounts_suffix_fmt"> · 已同步 %d 个账号</string>
+    <string name="sub_fetch_failed_fmt">订阅拉取失败：%s</string>
+    <string name="sub_picker_title">选择代理节点</string>
+    <string name="sub_picker_search_hint">输入关键词匹配名称 / 地区 / 协议（如 美国 vless）…</string>
+    <string name="sub_filter_all">全部</string>
+    <string name="sub_picker_count_fmt">已匹配 %1$d / 共 %2$d 个节点</string>
+    <string name="sub_picker_empty_no_subs">暂无订阅节点，点击左下角「代理订阅管理」先添加订阅。</string>
+    <string name="sub_picker_empty_no_match">没有匹配条件的节点</string>
 </resources>

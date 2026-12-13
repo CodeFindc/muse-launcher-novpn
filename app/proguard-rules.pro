@@ -6,3 +6,7 @@
 }
 -keep class com.caverock.androidsvg.** { *; }
 -dontwarn com.caverock.androidsvg.**
+-keep class io.nekohasekai.libbox.** { *; }
+-dontwarn io.nekohasekai.libbox.**
+-keep class go.** { *; }
+-dontwarn go.**

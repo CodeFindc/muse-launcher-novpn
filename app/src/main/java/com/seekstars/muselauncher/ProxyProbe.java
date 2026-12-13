@@ -124,10 +124,21 @@ public final class ProxyProbe {
         return "http://127.0.0.1:" + port;
     }
 
-    /** 从代理地址取协议标签（测活结果展示用）："HTTP" / "SOCKS5" / "SOCKS4" / "HTTPS"。 */
+    /** 从代理地址取协议标签（测活结果展示用）："HTTP" / "SOCKS5" / "VLESS" / "TROJAN" / "SS" / "HY2" 等。 */
     public static String protocolLabel(String proxy) {
         if (proxy == null) return "HTTP";
-        String lower = proxy.toLowerCase();
+        String trimmed = proxy.trim();
+        String lower = trimmed.toLowerCase();
+        if (lower.startsWith(ProxyUriParser.SCHEME_SINGBOX)) {
+            ProxyNode node = ProxyUriParser.parseNode(trimmed, "");
+            return node != null ? node.protocolDisplayLabel() : "SING-BOX";
+        }
+        if (lower.startsWith("vless://")) return "VLESS";
+        if (lower.startsWith("trojan://")) return "TROJAN";
+        if (lower.startsWith("ss://")) return "SS";
+        if (lower.startsWith("hysteria2://") || lower.startsWith("hy2://")) return "HY2";
+        if (lower.startsWith("vmess://")) return "VMESS";
+        if (lower.startsWith("tuic://")) return "TUIC";
         if (lower.startsWith("socks5://") || lower.startsWith("socks://")) return "SOCKS5";
         if (lower.startsWith("socks4://")) return "SOCKS4";
         if (lower.startsWith("https://")) return "HTTPS";

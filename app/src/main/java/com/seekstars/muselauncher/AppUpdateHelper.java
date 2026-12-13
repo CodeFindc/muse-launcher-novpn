@@ -225,9 +225,10 @@ public final class AppUpdateHelper {
     /** 拉取最新 Release 元数据（优先使用当前账号代理，代理不通时自动回退直连） */
     public static ReleaseInfo fetchLatestRelease(String proxyUrl) throws IOException {
         IOException firstErr = null;
-        if (proxyUrl != null && !proxyUrl.trim().isEmpty()) {
+        String effectiveProxy = ProxyHelper.resolveEffectiveProxy(proxyUrl);
+        if (effectiveProxy != null && !effectiveProxy.isEmpty()) {
             try {
-                return fetchLatestReleaseOnce(proxyUrl.trim());
+                return fetchLatestReleaseOnce(effectiveProxy);
             } catch (IOException e) {
                 firstErr = e;
             }
@@ -273,9 +274,10 @@ public final class AppUpdateHelper {
         if (listener != null && listener.isCancelled()) {
             throw new MediaDownloadHelper.DownloadCancelledException();
         }
-        if (proxyUrl != null && !proxyUrl.trim().isEmpty()) {
+        String effectiveProxy = ProxyHelper.resolveEffectiveProxy(proxyUrl);
+        if (effectiveProxy != null && !effectiveProxy.isEmpty()) {
             try {
-                return downloadApkOnce(apkUrl, destFile, proxyUrl.trim(), listener);
+                return downloadApkOnce(apkUrl, destFile, effectiveProxy, listener);
             } catch (MediaDownloadHelper.DownloadCancelledException e) {
                 throw e;
             } catch (IOException proxyErr) {

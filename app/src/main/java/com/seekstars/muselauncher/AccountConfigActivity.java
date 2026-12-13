@@ -42,6 +42,7 @@ public class AccountConfigActivity extends AppCompatActivity {
     static final int CLASH_PORT_END = 7899;
 
     private AccountsStore store;
+    private ProxySubscriptionStore subStore;
     private Account account;
     private MergedPoolStore poolStore;
     private MergedPoolStore.MergedAccountPool pool;
@@ -56,9 +57,14 @@ public class AccountConfigActivity extends AppCompatActivity {
     private EditText nameInput;
     private EditText proxyInput;
     private EditText tagsInput;
+    private TextView pickNodeBtn;
     private TextView detectBtn;
     private TextView testBtn;
     private TextView testStatus;
+    private TextView proxyNodeBadge;
+    private String selectedProxySubId = "";
+    private String selectedProxyNodeName = "";
+    private boolean updatingProxyProgrammatically = false;
 
     /** 头像图片草稿：选择后仅驻内存预览，点保存才写盘（失败/取消不污染正在使用的配置） */
     private byte[] pendingPng;
@@ -85,7 +91,9 @@ public class AccountConfigActivity extends AppCompatActivity {
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
+        SingBoxBridge.init(this);
         store = new AccountsStore(this);
+        subStore = new ProxySubscriptionStore(this);
         LocaleHelper.applyLanguage(store.getLanguage());
         super.onCreate(savedInstanceState);
         setContentView(R.layout.activity_config);
@@ -119,12 +127,15 @@ public class AccountConfigActivity extends AppCompatActivity {
         nameInput = findViewById(R.id.cfgName);
         proxyInput = findViewById(R.id.cfgProxy);
         tagsInput = findViewById(R.id.cfgTags);
+        pickNodeBtn = findViewById(R.id.cfgProxyPickNode);
         detectBtn = findViewById(R.id.cfgProxyDetect);
         testBtn = findViewById(R.id.cfgProxyTest);
         testStatus = findViewById(R.id.cfgProxyStatus);
+        proxyNodeBadge = findViewById(R.id.cfgProxyNodeBadge);
 
         findViewById(R.id.cfgBack).setOnClickListener(v -> finish());
         findViewById(R.id.cfgSave).setOnClickListener(v -> save());
+        if (pickNodeBtn != null) pickNodeBtn.setOnClickListener(v -> openNodePicker());
         testBtn.setOnClickListener(v -> testProxy());
         detectBtn.setOnClickListener(v -> detectProxy());
 
@@ -159,8 +170,29 @@ public class AccountConfigActivity extends AppCompatActivity {
             avatarInput.setText(account.avatar);
             nameInput.setText(account.name);
             proxyInput.setText(account.proxy);
+            selectedProxySubId = account.proxySubId != null ? account.proxySubId : "";
+            selectedProxyNodeName = account.proxyNodeName != null ? account.proxyNodeName : "";
             tagsInput.setText(TextUtils.join(", ", account.tags));
         }
+        updateProxyNodeBadge();
+        proxyInput.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int a, int b, int c) {}
+            @Override public void onTextChanged(CharSequence s, int a, int b, int c) {}
+            @Override public void afterTextChanged(Editable s) {
+                if (updatingProxyProgrammatically) return;
+                String raw = s.toString().trim();
+                ProxyNode matched = subStore != null ? subStore.findNodeByRawUri(raw) : null;
+                if (matched != null) {
+                    selectedProxySubId = matched.subscriptionId;
+                    selectedProxyNodeName = matched.displayName();
+                } else {
+                    selectedProxySubId = "";
+                    String name = ProxyUriParser.extractDisplayName(raw);
+                    selectedProxyNodeName = name != null ? name : "";
+                }
+                updateProxyNodeBadge();
+            }
+        });
         if (savedInstanceState != null) {
             pendingPng = savedInstanceState.getByteArray("avatar_png");
             pendingPreview = pendingPng != null
@@ -189,6 +221,7 @@ public class AccountConfigActivity extends AppCompatActivity {
             testStatus.setText(R.string.config_proxy_unsupported);
             testBtn.setEnabled(false);
             detectBtn.setEnabled(false);
+            if (pickNodeBtn != null) pickNodeBtn.setEnabled(false);
         }
 
         // 调试入口：预填代理 + 自动测活/自动保存（真机无法 adb 触摸，用于验证与配置代理）
@@ -445,6 +478,8 @@ public class AccountConfigActivity extends AppCompatActivity {
                     Account member = store.findById(mid);
                     if (member != null && !TextUtils.equals(proxy, member.proxy != null ? member.proxy : "")) {
                         member.proxy = proxy;
+                        member.proxySubId = selectedProxySubId;
+                        member.proxyNodeName = selectedProxyNodeName;
                         anyMemberChanged = true;
                     }
                 }
@@ -479,6 +514,8 @@ public class AccountConfigActivity extends AppCompatActivity {
         account.avatar = avatar;
         if (!name.isEmpty()) account.name = name.length() > 16 ? name.substring(0, 16) : name;
         account.proxy = proxy;
+        account.proxySubId = selectedProxySubId;
+        account.proxyNodeName = selectedProxyNodeName;
         account.tags = tags;
         if (!store.save()) {
             if (pendingPng != null) {
@@ -499,6 +536,43 @@ public class AccountConfigActivity extends AppCompatActivity {
         return true;
     }
 
+    private void openNodePicker() {
+        Account cur = store.findById(store.getCurrentId());
+        String curProxy = cur != null ? cur.proxy : "";
+        ProxySubscriptionDialogs.showNodePickerDialog(
+                this, subStore, store, curProxy, node -> {
+                    updatingProxyProgrammatically = true;
+                    proxyInput.setText(node.rawUri);
+                    updatingProxyProgrammatically = false;
+                    selectedProxySubId = node.subscriptionId;
+                    selectedProxyNodeName = node.displayName();
+                    updateProxyNodeBadge();
+                    testProxy();
+                });
+    }
+
+    private void updateProxyNodeBadge() {
+        if (proxyNodeBadge == null) return;
+        String raw = proxyInput != null ? proxyInput.getText().toString().trim() : "";
+        if (raw.isEmpty()) {
+            proxyNodeBadge.setVisibility(View.GONE);
+            return;
+        }
+        String label = selectedProxyNodeName;
+        if (label == null || label.isEmpty()) {
+            ProxyNode matched = subStore != null ? subStore.findNodeByRawUri(raw) : null;
+            if (matched != null) label = matched.displayName();
+            else label = ProxyUriParser.extractDisplayName(raw);
+        }
+        if (label != null && !label.isEmpty() && ProxyUriParser.isBridgeProtocol(raw)) {
+            proxyNodeBadge.setText(getString(R.string.config_proxy_node_badge_fmt,
+                    label, ProxyProbe.protocolLabel(raw)));
+            proxyNodeBadge.setVisibility(View.VISIBLE);
+        } else {
+            proxyNodeBadge.setVisibility(View.GONE);
+        }
+    }
+
     // ---------- 代理测活 ----------
 
     private void testProxy() {
@@ -507,6 +581,19 @@ public class AccountConfigActivity extends AppCompatActivity {
         if (proxy.isEmpty()) {
             testStatus.setText(R.string.config_proxy_empty);
             return;
+        }
+        if (ProxyUriParser.isBridgeProtocol(proxy)) {
+            try {
+                ProxyUriParser.toSingBoxOutbound(proxy);
+            } catch (Exception e) {
+                testStatus.setText(getString(R.string.config_proxy_fail)
+                        + "（" + (e.getMessage() != null ? e.getMessage() : "invalid URI") + "）");
+                return;
+            }
+            if (!SingBoxBridge.isKernelAvailable()) {
+                testStatus.setText(R.string.config_proxy_bridge_missing);
+                return;
+            }
         }
         testing = true;
         testBtn.setEnabled(false);

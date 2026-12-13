@@ -137,6 +137,8 @@ public class AccountsStore {
             c.hasImage = a.hasImage;
             c.shortcutToken = a.shortcutToken;
             c.proxy = toPersistedProxy(a.proxy);
+            c.proxySubId = a.proxySubId == null ? "" : a.proxySubId;
+            c.proxyNodeName = a.proxyNodeName == null ? "" : a.proxyNodeName;
             c.tags = a.tags != null ? new ArrayList<>(a.tags) : new ArrayList<>();
             copies.add(c);
         }
@@ -288,6 +290,8 @@ public class AccountsStore {
                 existing.hasImage = false;
                 existing.shortcutToken = null;
                 existing.proxy = src.proxy == null ? "" : src.proxy;
+                existing.proxySubId = src.proxySubId == null ? "" : src.proxySubId;
+                existing.proxyNodeName = src.proxyNodeName == null ? "" : src.proxyNodeName;
                 existing.tags = src.tags != null ? new ArrayList<>(src.tags) : new ArrayList<>();
                 count++;
                 continue;
@@ -303,6 +307,8 @@ public class AccountsStore {
             a.hasImage = false;
             a.shortcutToken = null;
             a.proxy = src.proxy == null ? "" : src.proxy;
+            a.proxySubId = src.proxySubId == null ? "" : src.proxySubId;
+            a.proxyNodeName = src.proxyNodeName == null ? "" : src.proxyNodeName;
             a.tags = src.tags != null ? new ArrayList<>(src.tags) : new ArrayList<>();
             accounts.add(a);
             count++;

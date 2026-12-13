@@ -394,6 +394,7 @@ public class MainActivity extends AppCompatActivity {
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
+        SingBoxBridge.init(this);
         store = new AccountsStore(this);
         darkTheme = store.isDarkTheme();
         AppCompatDelegate.setDefaultNightMode(
@@ -1074,6 +1075,34 @@ public class MainActivity extends AppCompatActivity {
             gsBtnPickDir.setOnClickListener(v -> {
                 dialog.dismiss();
                 openDownloadDirPicker();
+            });
+        }
+
+        // 代理订阅管理（内置 sing-box）
+        TextView gsSubSummary = content.findViewById(R.id.gsSubSummary);
+        TextView gsBtnSubManage = content.findViewById(R.id.gsBtnSubManage);
+        ProxySubscriptionStore subStore = new ProxySubscriptionStore(this);
+        Runnable refreshSubSummary = () -> {
+            subStore.reload();
+            int subCnt = subStore.allSubscriptions().size();
+            int nodeCnt = subStore.totalNodeCount();
+            if (gsSubSummary != null) {
+                gsSubSummary.setText(nodeCnt > 0
+                        ? getString(R.string.gs_sub_sub_fmt, subCnt, nodeCnt)
+                        : getString(R.string.gs_sub_sub_empty));
+            }
+        };
+        refreshSubSummary.run();
+        if (gsBtnSubManage != null) {
+            gsBtnSubManage.setOnClickListener(v -> {
+                Account curAcct = store.findById(store.getCurrentId());
+                String curProxy = curAcct != null ? curAcct.proxy : "";
+                ProxySubscriptionDialogs.showManageDialog(
+                        this, subStore, store, curProxy, () -> {
+                            refreshSubSummary.run();
+                            Account latest = store.findById(store.getCurrentId());
+                            if (latest != null) ProxyHelper.applyForAccount(latest.id, latest.proxy);
+                        });
             });
         }
 
@@ -2393,6 +2422,7 @@ public class MainActivity extends AppCompatActivity {
             activeUpdateCancelFlag = null;
         }
         mainHandler.removeCallbacksAndMessages(null);
+        SingBoxBridge.stop();
         if (webContainer != null) webContainer.removeCallbacks(hideSplashRunnable);
         probeQueue = null;
         for (WebView popup : new ArrayList<>(transientPopups)) {

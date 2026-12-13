@@ -1,0 +1,361 @@
+package com.seekstars.muselauncher;
+
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertTrue;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+import org.junit.After;
+import org.junit.Test;
+
+import java.io.File;
+import java.nio.charset.StandardCharsets;
+import java.util.Base64;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+
+/**
+ * VLESS/多协议解析、多格式订阅解析（含原生 sing-box JSON / Clash YAML / Base64）、
+ * sing-box 无 VPN 配置生成、订阅持久化与同步、本地桥接状态机纯 JVM 单元测试。
+ */
+public class ProxySubscriptionAndBridgeTest {
+
+    private static final String VLESS_REALITY_URI =
+            "vless://11111111-1111-1111-1111-111111111111@us.example.com:443"
+                    + "?encryption=none&flow=xtls-rprx-vision&security=reality"
+                    + "&sni=www.microsoft.com&fp=chrome&pbk=PUBKEY123456&sid=01ab#US-Reality-01";
+
+    private static final String VLESS_WS_URI =
+            "vless://22222222-2222-2222-2222-222222222222@jp.example.com:443"
+                    + "?security=tls&type=ws&host=cdn.example.com&path=%2Fws%3Fed%3D2048#JP-WS";
+
+    private static final String TROJAN_URI =
+            "trojan://secretpass@sg.example.com:443?sni=sg.example.com&fp=firefox#SG-Trojan";
+
+    private static final String HY2_URI =
+            "hy2://hy2pass@kr.example.com:8443?sni=kr.example.com&obfs=salamander&obfs-password=obfspw#KR-Hy2";
+
+    @After
+    public void tearDown() {
+        SingBoxBridge.setEngineForTest(null, null);
+    }
+
+    // ---------- 1. ProxyUriParser ----------
+
+    @Test
+    public void parseVlessRealityAndConvertToSingBoxOutbound() throws Exception {
+        ProxyNode node = ProxyUriParser.parseNode(VLESS_REALITY_URI, "sub1");
+        assertNotNull(node);
+        assertEquals("vless", node.protocol);
+        assertEquals("VLESS", node.protocolDisplayLabel());
+        assertEquals("US-Reality-01", node.displayName());
+        assertEquals("us.example.com", node.server);
+        assertEquals(443, node.port);
+
+        JSONObject out = ProxyUriParser.toSingBoxOutbound(VLESS_REALITY_URI);
+        assertEquals("vless", out.getString("type"));
+        assertEquals("proxy", out.getString("tag"));
+        assertEquals("11111111-1111-1111-1111-111111111111", out.getString("uuid"));
+        assertEquals("xtls-rprx-vision", out.getString("flow"));
+
+        JSONObject tls = out.getJSONObject("tls");
+        assertTrue(tls.getBoolean("enabled"));
+        assertEquals("www.microsoft.com", tls.getString("server_name"));
+        assertEquals("chrome", tls.getJSONObject("utls").getString("fingerprint"));
+        JSONObject reality = tls.getJSONObject("reality");
+        assertTrue(reality.getBoolean("enabled"));
+        assertEquals("PUBKEY123456", reality.getString("public_key"));
+        assertEquals("01ab", reality.getString("short_id"));
+    }
+
+    @Test
+    public void parseVlessWsWithEarlyData() throws Exception {
+        JSONObject out = ProxyUriParser.toSingBoxOutbound(VLESS_WS_URI);
+        JSONObject tr = out.getJSONObject("transport");
+        assertEquals("ws", tr.getString("type"));
+        assertEquals("/ws", tr.getString("path"));
+        assertEquals(2048, tr.getInt("max_early_data"));
+        assertEquals("cdn.example.com", tr.getJSONObject("headers").getString("Host"));
+    }
+
+    @Test
+    public void parseTrojanSsHy2AndVmess() throws Exception {
+        JSONObject trojan = ProxyUriParser.toSingBoxOutbound(TROJAN_URI);
+        assertEquals("trojan", trojan.getString("type"));
+        assertEquals("secretpass", trojan.getString("password"));
+
+        String ssUser = Base64.getEncoder().encodeToString(
+                "aes-256-gcm:sspass".getBytes(StandardCharsets.UTF_8));
+        String ssUri = "ss://" + ssUser + "@hk.example.com:8388#HK-SS";
+        JSONObject ss = ProxyUriParser.toSingBoxOutbound(ssUri);
+        assertEquals("shadowsocks", ss.getString("type"));
+        assertEquals("aes-256-gcm", ss.getString("method"));
+        assertEquals("sspass", ss.getString("password"));
+
+        JSONObject hy2 = ProxyUriParser.toSingBoxOutbound(HY2_URI);
+        assertEquals("hysteria2", hy2.getString("type"));
+        assertEquals("hy2pass", hy2.getString("password"));
+        assertEquals("salamander", hy2.getJSONObject("obfs").getString("type"));
+        assertEquals("obfspw", hy2.getJSONObject("obfs").getString("password"));
+
+        String vmessJson = "{\"add\":\"tw.example.com\",\"port\":\"443\",\"id\":\"33333333-3333-3333-3333-333333333333\","
+                + "\"aid\":\"0\",\"net\":\"ws\",\"path\":\"/vm\",\"host\":\"tw.example.com\",\"tls\":\"tls\",\"ps\":\"TW-VMess\"}";
+        String vmessUri = "vmess://" + Base64.getEncoder().encodeToString(
+                vmessJson.getBytes(StandardCharsets.UTF_8));
+        ProxyNode vmNode = ProxyUriParser.parseNode(vmessUri, "sub1");
+        assertNotNull(vmNode);
+        assertEquals("TW-VMess", vmNode.displayName());
+        JSONObject vm = ProxyUriParser.toSingBoxOutbound(vmessUri);
+        assertEquals("vmess", vm.getString("type"));
+        assertEquals("/vm", vm.getJSONObject("transport").getString("path"));
+    }
+
+    // ---------- 2. SubscriptionParser (sing-box JSON / Clash YAML / Base64) ----------
+
+    @Test
+    public void parseNativeSingBoxJsonSubscriptionLosslessly() throws Exception {
+        String singBoxSub = "{\n"
+                + "  \"outbounds\": [\n"
+                + "    {\"type\": \"selector\", \"tag\": \"auto\", \"outbounds\": [\"US-AnyTLS\", \"WG-Home\"]},\n"
+                + "    {\"type\": \"direct\", \"tag\": \"direct\"},\n"
+                + "    {\"type\": \"block\", \"tag\": \"block\"},\n"
+                + "    {\"type\": \"dns\", \"tag\": \"dns-out\"},\n"
+                + "    {\"type\": \"vless\", \"tag\": \"US-Reality-SB\", \"server\": \"1.2.3.4\", \"server_port\": 443, \"uuid\": \"aaaa\", \"flow\": \"xtls-rprx-vision\"},\n"
+                + "    {\"type\": \"wireguard\", \"tag\": \"WG-Home\", \"server\": \"5.6.7.8\", \"server_port\": 51820, \"private_key\": \"priv\", \"peer_public_key\": \"pub\", \"local_address\": [\"10.0.0.2/32\"]}\n"
+                + "  ]\n"
+                + "}";
+        SubscriptionParser.ParseResult res = SubscriptionParser.parse(singBoxSub, "sub-sb");
+        assertEquals(SubscriptionParser.FORMAT_SINGBOX, res.format);
+        assertEquals(2, res.nodes.size());
+
+        ProxyNode first = res.nodes.get(0);
+        assertEquals("US-Reality-SB", first.displayName());
+        assertEquals("vless", first.protocol);
+        assertTrue(first.rawUri.startsWith(ProxyUriParser.SCHEME_SINGBOX));
+
+        ProxyNode wg = res.nodes.get(1);
+        assertEquals("WG-Home", wg.displayName());
+        assertEquals("wireguard", wg.protocol);
+        assertEquals("WG", wg.protocolDisplayLabel());
+
+        // 验证无损还原原始 sing-box 字段
+        JSONObject restoredWg = ProxyUriParser.toSingBoxOutbound(wg.rawUri);
+        assertEquals("wireguard", restoredWg.getString("type"));
+        assertEquals("proxy", restoredWg.getString("tag"));
+        assertEquals("priv", restoredWg.getString("private_key"));
+        assertEquals("pub", restoredWg.getString("peer_public_key"));
+    }
+
+    @Test
+    public void parseClashYamlFlowAndBlockProxies() throws Exception {
+        String yaml = "port: 7890\n"
+                + "proxies:\n"
+                + "  - {name: \"美国-Reality\", type: vless, server: us2.example.com, port: 443, uuid: u1, tls: true, flow: xtls-rprx-vision, servername: www.apple.com, client-fingerprint: chrome, reality-opts: {public-key: PK999, short-id: abcd}}\n"
+                + "  - name: \"日本-Trojan\"\n"
+                + "    type: trojan\n"
+                + "    server: jp2.example.com\n"
+                + "    port: 443\n"
+                + "    password: pw2\n"
+                + "    sni: jp2.example.com\n"
+                + "proxy-groups:\n"
+                + "  - name: PROXY\n";
+
+        SubscriptionParser.ParseResult res = SubscriptionParser.parse(yaml, "sub-clash");
+        assertEquals(SubscriptionParser.FORMAT_CLASH, res.format);
+        assertEquals(2, res.nodes.size());
+        assertEquals("美国-Reality", res.nodes.get(0).displayName());
+        assertEquals("vless", res.nodes.get(0).protocol);
+
+        JSONObject vlessOut = ProxyUriParser.toSingBoxOutbound(res.nodes.get(0).rawUri);
+        assertEquals("PK999", vlessOut.getJSONObject("tls").getJSONObject("reality").getString("public_key"));
+        assertEquals("日本-Trojan", res.nodes.get(1).displayName());
+        assertEquals("trojan", res.nodes.get(1).protocol);
+    }
+
+    @Test
+    public void parseBase64UriSubscriptionWithBadLineTolerance() {
+        String plain = VLESS_REALITY_URI + "\n" + "not-a-valid-line\n" + HY2_URI + "\n";
+        String b64 = Base64.getEncoder().encodeToString(plain.getBytes(StandardCharsets.UTF_8));
+
+        SubscriptionParser.ParseResult res = SubscriptionParser.parse(b64, "sub-b64");
+        assertEquals(SubscriptionParser.FORMAT_URI_LIST, res.format);
+        assertEquals(2, res.nodes.size());
+        assertEquals(1, res.skippedCount);
+        assertEquals("US-Reality-01", res.nodes.get(0).displayName());
+        assertEquals("KR-Hy2", res.nodes.get(1).displayName());
+    }
+
+    // ---------- 3. SingBoxConfigBuilder ----------
+
+    @Test
+    public void singBoxConfigHasLoopbackMixedInboundAndNoTun() throws Exception {
+        String json = SingBoxConfigBuilder.buildJson(VLESS_REALITY_URI, 18080);
+        JSONObject root = new JSONObject(json);
+
+        JSONArray inbounds = root.getJSONArray("inbounds");
+        assertEquals(1, inbounds.length());
+        JSONObject in0 = inbounds.getJSONObject(0);
+        assertEquals("mixed", in0.getString("type"));
+        assertEquals("127.0.0.1", in0.getString("listen"));
+        assertEquals(18080, in0.getInt("listen_port"));
+        assertFalse(json.contains("\"type\":\"tun\""));
+
+        JSONArray outbounds = root.getJSONArray("outbounds");
+        assertEquals("vless", outbounds.getJSONObject(0).getString("type"));
+        assertEquals("proxy", outbounds.getJSONObject(0).getString("tag"));
+        assertEquals("direct", outbounds.getJSONObject(1).getString("type"));
+        assertEquals("proxy", root.getJSONObject("route").getString("final"));
+    }
+
+    // ---------- 4. ProxySubscriptionStore + 加密 + 搜索匹配 + 账号同步 ----------
+
+    @Test
+    public void subscriptionStoreEncryptsMatchesAndSyncsAccounts() throws Exception {
+        InMemoryKv subKv = new InMemoryKv();
+        InMemoryKv acctKv = new InMemoryKv();
+        ProxyCrypto crypto = new ProxyCrypto(new ProxyCrypto.MemoryKeyProvider());
+
+        ProxySubscriptionStore subStore = new ProxySubscriptionStore(subKv, crypto);
+        AccountsStore acctStore = new AccountsStore(acctKv, crypto);
+
+        SubscriptionParser.ParseResult parsed = SubscriptionParser.parse(
+                VLESS_REALITY_URI + "\n" + VLESS_WS_URI + "\n" + HY2_URI, "subA");
+        ProxySubscription sub = new ProxySubscription(
+                "subA", "主力订阅", "https://sub.example.com/token=secret",
+                1000L, parsed.nodes.size(), parsed.format, "");
+        assertTrue(subStore.upsertSubscription(sub, parsed.nodes));
+
+        // 磁盘中不应出现明文订阅 token 或 UUID
+        assertFalse(subKv.getString("subscriptions", "").contains("token=secret"));
+        assertFalse(subKv.getString("nodes", "").contains("11111111-1111-1111-1111-111111111111"));
+
+        // 重载后可正常解密与多关键词搜索
+        ProxySubscriptionStore reloaded = new ProxySubscriptionStore(subKv, crypto);
+        assertEquals(3, reloaded.totalNodeCount());
+        List<ProxyNode> matched = reloaded.searchNodes("us vless", "subA");
+        assertEquals(1, matched.size());
+        assertEquals("US-Reality-01", matched.get(0).displayName());
+
+        // 绑定账号到 US-Reality-01
+        Account a = acctStore.addDefault();
+        a.proxy = matched.get(0).rawUri;
+        a.proxySubId = "subA";
+        a.proxyNodeName = "US-Reality-01";
+        acctStore.save();
+
+        // 模拟订阅刷新：US-Reality-01 换了新端口 8443
+        String updatedVless = VLESS_REALITY_URI.replace(":443?", ":8443?");
+        SubscriptionParser.ParseResult parsed2 = SubscriptionParser.parse(updatedVless, "subA");
+        reloaded.upsertSubscription(sub, parsed2.nodes);
+        int synced = reloaded.syncBoundAccounts(acctStore, "subA");
+        assertEquals(1, synced);
+        assertTrue(acctStore.findById(a.id).proxy.contains(":8443?"));
+    }
+
+    // ---------- 5. SingBoxBridge 状态机 ----------
+
+    @Test
+    public void bridgeReusesSameNodeAndRestartsOnNodeSwitch() {
+        FakeBridgeEngine fake = new FakeBridgeEngine();
+        SingBoxBridge.setEngineForTest(fake, new File("."));
+
+        String p1 = SingBoxBridge.ensureStarted(VLESS_REALITY_URI);
+        assertNotNull(p1);
+        assertTrue(p1.startsWith("http://127.0.0.1:"));
+        assertEquals(1, fake.startCount);
+
+        // 相同节点不重复重启
+        String p1Again = SingBoxBridge.ensureStarted(VLESS_REALITY_URI);
+        assertEquals(p1, p1Again);
+        assertEquals(1, fake.startCount);
+
+        // 切换不同节点触发重启
+        String p2 = SingBoxBridge.ensureStarted(HY2_URI);
+        assertNotNull(p2);
+        assertEquals(2, fake.startCount);
+        assertTrue(fake.lastConfigJson.contains("\"type\":\"hysteria2\""));
+
+        SingBoxBridge.stop();
+        assertFalse(fake.running);
+        assertEquals("", SingBoxBridge.getActiveLocalProxyUrl());
+    }
+
+    // ---------- 6. 脱敏 / 加密 / 协议标签 ----------
+
+    @Test
+    public void sanitizeStripAndProtocolLabelForBridgeProtocols() {
+        assertTrue(ProxyCrypto.hasCredentials(VLESS_REALITY_URI));
+        assertEquals("VLESS", ProxyProbe.protocolLabel(VLESS_REALITY_URI));
+        assertEquals("HY2", ProxyProbe.protocolLabel(HY2_URI));
+
+        String logSafe = ProxyHelper.sanitizeForLog(VLESS_REALITY_URI);
+        assertEquals("vless://us.example.com:443", logSafe);
+        assertFalse(logSafe.contains("11111111"));
+        assertFalse(logSafe.contains("PUBKEY123456"));
+
+        String stripped = AccountBackup.stripProxyCredentials(VLESS_REALITY_URI);
+        assertEquals("vless://us.example.com:443", stripped);
+        assertFalse(stripped.contains("11111111"));
+    }
+
+    // ---------- Helpers ----------
+
+    private static final class FakeBridgeEngine implements BridgeEngine {
+        boolean running;
+        int startCount;
+        String lastConfigJson;
+
+        @Override public boolean isAvailable() { return true; }
+
+        @Override
+        public void start(File baseDir, File workDir, File tempDir, String configJson) {
+            running = true;
+            startCount++;
+            lastConfigJson = configJson;
+        }
+
+        @Override public void stop() { running = false; }
+        @Override public boolean isRunning() { return running; }
+    }
+
+    private static final class InMemoryKv implements KeyValueStore {
+        private final Map<String, Object> data = new HashMap<>();
+
+        @Override
+        public String getString(String key, String def) {
+            Object v = data.get(key);
+            return v instanceof String ? (String) v : def;
+        }
+
+        @Override
+        public long getLong(String key, long def) {
+            Object v = data.get(key);
+            return v instanceof Long ? (Long) v : def;
+        }
+
+        @Override
+        public boolean getBoolean(String key, boolean def) {
+            Object v = data.get(key);
+            return v instanceof Boolean ? (Boolean) v : def;
+        }
+
+        @Override public void putString(String key, String value) { data.put(key, value); }
+        @Override public void putLong(String key, long value) { data.put(key, value); }
+        @Override public void putBoolean(String key, boolean value) { data.put(key, value); }
+
+        @Override
+        public void putAll(Map<String, Object> values) {
+            data.putAll(values);
+        }
+
+        @Override
+        public boolean commitAll(Map<String, Object> values) {
+            data.putAll(values);
+            return true;
+        }
+    }
+}
