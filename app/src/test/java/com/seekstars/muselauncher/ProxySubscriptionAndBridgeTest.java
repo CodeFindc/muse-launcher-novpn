@@ -203,6 +203,8 @@ public class ProxySubscriptionAndBridgeTest {
         assertEquals("127.0.0.1", in0.getString("listen"));
         assertEquals(18080, in0.getInt("listen_port"));
         assertFalse(json.contains("\"type\":\"tun\""));
+        assertFalse(json.contains("\"address\":\"local\""));
+        assertFalse(json.contains("\"auto_detect_interface\":true"));
 
         JSONArray outbounds = root.getJSONArray("outbounds");
         assertEquals("vless", outbounds.getJSONObject(0).getString("type"));

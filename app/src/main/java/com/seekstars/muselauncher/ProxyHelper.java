@@ -71,7 +71,6 @@ public class ProxyHelper {
                 } else {
                     ProxyConfig config = new ProxyConfig.Builder()
                             .addProxyRule(localProxy)
-                            .addDirect()
                             .build();
                     controller.setProxyOverride(config, EXEC, () -> {
                     });

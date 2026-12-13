@@ -30,28 +30,30 @@ public final class SingBoxConfigBuilder {
             log.put("timestamp", false);
             root.put("log", log);
 
-            // DNS：代理服务器域名走本地解析，业务流量域名走远端 DoH 防泄漏
+            // DNS：Android 无 /etc/resolv.conf，不能使用 "local"；
+            // 代理服务器域名走直连 223.5.5.5 解析，业务流量走代理内 1.1.1.1 防泄漏
             JSONObject dns = new JSONObject();
             JSONArray dnsServers = new JSONArray();
             JSONObject remoteDns = new JSONObject();
             remoteDns.put("tag", "dns-remote");
-            remoteDns.put("address", "https://1.1.1.1/dns-query");
+            remoteDns.put("address", "1.1.1.1");
             remoteDns.put("detour", "proxy");
             dnsServers.put(remoteDns);
 
-            JSONObject localDns = new JSONObject();
-            localDns.put("tag", "dns-local");
-            localDns.put("address", "local");
-            localDns.put("detour", "direct");
-            dnsServers.put(localDns);
+            JSONObject directDns = new JSONObject();
+            directDns.put("tag", "dns-direct");
+            directDns.put("address", "223.5.5.5");
+            directDns.put("detour", "direct");
+            dnsServers.put(directDns);
             dns.put("servers", dnsServers);
 
             JSONArray dnsRules = new JSONArray();
             JSONObject outboundDnsRule = new JSONObject();
             outboundDnsRule.put("outbound", "any");
-            outboundDnsRule.put("server", "dns-local");
+            outboundDnsRule.put("server", "dns-direct");
             dnsRules.put(outboundDnsRule);
             dns.put("rules", dnsRules);
+            dns.put("final", "dns-remote");
             dns.put("strategy", "prefer_ipv4");
             root.put("dns", dns);
 
@@ -74,7 +76,7 @@ public final class SingBoxConfigBuilder {
             outbounds.put(directOut);
             root.put("outbounds", outbounds);
 
-            // Route（sing-box 1.11+ rule action 语法）
+            // Route（无 VPN 模式下不要开启 auto_detect_interface，交由 Android 默认网络栈路由）
             JSONObject route = new JSONObject();
             JSONArray rules = new JSONArray();
             JSONObject sniffRule = new JSONObject();
@@ -93,7 +95,6 @@ public final class SingBoxConfigBuilder {
 
             route.put("rules", rules);
             route.put("final", "proxy");
-            route.put("auto_detect_interface", true);
             root.put("route", route);
 
             return root.toString();

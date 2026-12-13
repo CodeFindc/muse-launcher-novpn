@@ -51,7 +51,13 @@ public final class LibboxEngine implements BridgeEngine {
         Object platformProxy = createNoVpnPlatformInterface(platformIface);
 
         Method newService = libboxClass.getMethod("newService", String.class, platformIface);
-        Object service = newService.invoke(null, configJson, platformProxy);
+        Object service;
+        try {
+            service = newService.invoke(null, configJson, platformProxy);
+        } catch (java.lang.reflect.InvocationTargetException ite) {
+            Throwable cause = ite.getTargetException() != null ? ite.getTargetException() : ite;
+            throw new IllegalStateException("newService failed: " + cause.getMessage(), cause);
+        }
         if (service == null) {
             throw new IllegalStateException("Libbox.newService returned null");
         }
@@ -60,6 +66,10 @@ public final class LibboxEngine implements BridgeEngine {
             startMethod.invoke(service);
             activeService = service;
             Log.i(TAG, "sing-box local bridge started");
+        } catch (java.lang.reflect.InvocationTargetException ite) {
+            closeQuietly(service);
+            Throwable cause = ite.getTargetException() != null ? ite.getTargetException() : ite;
+            throw new IllegalStateException("start failed: " + cause.getMessage(), cause);
         } catch (Exception e) {
             closeQuietly(service);
             throw e;
@@ -132,6 +142,11 @@ public final class LibboxEngine implements BridgeEngine {
             if ("equals".equals(name)) return proxy == (args != null && args.length > 0 ? args[0] : null);
             if ("hashCode".equals(name)) return System.identityHashCode(proxy);
             if ("toString".equals(name)) return "MuseNoVpnPlatformInterface";
+            if ("writeLog".equals(name) && args != null && args.length > 0) {
+                Log.d(TAG, String.valueOf(args[0]));
+                return null;
+            }
+            if ("openTun".equals(name)) return -1;
 
             Class<?> ret = method.getReturnType();
             if (ret == boolean.class || ret == Boolean.class) return false;

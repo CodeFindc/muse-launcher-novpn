@@ -594,6 +594,13 @@ public class AccountConfigActivity extends AppCompatActivity {
                 testStatus.setText(R.string.config_proxy_bridge_missing);
                 return;
             }
+            String localProxy = SingBoxBridge.ensureStarted(proxy);
+            if (localProxy == null || localProxy.isEmpty()) {
+                String err = SingBoxBridge.getLastError();
+                testStatus.setText(getString(R.string.config_proxy_fail)
+                        + "（" + (err.isEmpty() ? "bridge start failed" : err) + "）");
+                return;
+            }
         }
         testing = true;
         testBtn.setEnabled(false);
