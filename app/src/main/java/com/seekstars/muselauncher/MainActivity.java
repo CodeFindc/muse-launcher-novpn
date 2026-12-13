@@ -359,6 +359,19 @@ public class MainActivity extends AppCompatActivity {
         }
     };
 
+    private final Map<Long, RailRowRef> railRowRefs = new HashMap<>();
+    private boolean drawerAccountsDirty;
+    private static final class RailRowRef {
+        final View bar;
+        final FrameLayout wrap;
+        final View tile;
+        RailRowRef(View bar, FrameLayout wrap, View tile) {
+            this.bar = bar;
+            this.wrap = wrap;
+            this.tile = tile;
+        }
+    }
+
     private long editId = -1;
     private long confirmDelId = -1;
     private EditText renameInput;
@@ -605,6 +618,10 @@ public class MainActivity extends AppCompatActivity {
         drawerLayout.addDrawerListener(new DrawerLayout.SimpleDrawerListener() {
             @Override
             public void onDrawerOpened(@NonNull View drawerView) {
+                if (drawerView == drawerContent && drawerAccountsDirty) {
+                    drawerAccountsDirty = false;
+                    renderAccounts();
+                }
                 if (drawerView == drawerContent && taskBoardEnabled && showingTaskTab && taskListDirty) {
                     renderTaskBoard(true);
                 }
@@ -1149,7 +1166,11 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private boolean shouldKeepInactiveWebViewAlive(long accountId) {
-        return autoApproveLevel >= AutoApproveHelper.LEVEL_MULTI_ACCOUNT
+        // 前台使用期间，所有 LRU 常驻池内的账号保持活跃（不调用 onPause、不设 View.GONE），
+        // 保证切号后其他账号的流式回复、WebSocket 与 Muse 动态头像持续运行，且切回 0ms 瞬开；
+        // 仅在 App 整体退到后台时才由 onPause / onStop 统一休眠省电。
+        return !inBackground
+                || autoApproveLevel >= AutoApproveHelper.LEVEL_MULTI_ACCOUNT
                 || (taskBoardEnabled && taskBoard.hasRunningTask(accountId));
     }
 
@@ -2242,6 +2263,12 @@ public class MainActivity extends AppCompatActivity {
         cancelDelayedEviction();
         resumeWebViewTimersIfNeeded();
         if (currentWebView != null) currentWebView.onResume();
+        for (Map.Entry<Long, WebView> en : webViews.snapshot().entrySet()) {
+            WebView wv = en.getValue();
+            if (wv != null && wv != currentWebView && shouldKeepInactiveWebViewAlive(en.getKey())) {
+                wv.onResume();
+            }
+        }
         // 元数据刷新不能依赖 Cookie 状态发生变化。
         store.reload();
         checkStoreNotice();
@@ -2254,8 +2281,10 @@ public class MainActivity extends AppCompatActivity {
 
     @Override
     protected void onPause() {
-        if (currentWebView != null && autoApproveLevel < AutoApproveHelper.LEVEL_FULL_BACKGROUND) {
-            currentWebView.onPause();
+        if (autoApproveLevel < AutoApproveHelper.LEVEL_FULL_BACKGROUND) {
+            for (WebView wv : webViews.snapshot().values()) {
+                if (wv != null) wv.onPause();
+            }
         }
         // 只刷新存在存活 WebView 的账号 Cookie，避免遍历全部账号造成主线程无谓 IPC 与磁盘刷写
         try {
@@ -3944,6 +3973,11 @@ public class MainActivity extends AppCompatActivity {
     private boolean switchTo(long id, boolean animate) {
         Account a = store.findById(id);
         if (a == null) return false;
+        WebView existing = webViews.get(id);
+        if (id == store.getCurrentId() && currentWebView != null && currentWebView == existing) {
+            drawerLayout.closeDrawer(drawerContent);
+            return true;
+        }
         Account previous = store.findById(store.getCurrentId());
         ProxyHelper.applyForAccount(a.id, a.proxy);
         WebView target = getOrCreateWebView(a);
@@ -3954,28 +3988,55 @@ public class MainActivity extends AppCompatActivity {
         }
         // 目标准备成功后才发布选中账号，避免失败时画面/代理/账号互相错位。
         store.setCurrent(id);
-        renderAccounts();
+        if (!updateRailSelectionInPlace(id)) {
+            renderAccounts();
+        }
         renderSharedSpace(false);
         refreshMergedPoolBar();
-        if (currentWebView != null && currentWebView != target) {
-            currentWebView.evaluateJavascript(MergedPoolBridgeHelper.buildSetPausedScript(true), null);
+        final WebView prevWebView = currentWebView;
+        if (prevWebView != null && prevWebView != target) {
+            prevWebView.evaluateJavascript(MergedPoolBridgeHelper.buildSetPausedScript(true), null);
             if (previous == null || !shouldKeepInactiveWebViewAlive(previous.id)) {
-                currentWebView.onPause();
+                prevWebView.onPause();
             }
         }
 
+        boolean reloadingAfterError = false;
+        if (webErrored.get((int) a.id, false)) {
+            webErrored.put((int) a.id, false);
+            reloadingAfterError = true;
+            loadStartAt.put((int) a.id, SystemClock.uptimeMillis());
+            Log.i("MusePerf", "load reload-on-switch id=" + a.id);
+            target.reload();
+        }
+        boolean alreadyLoaded = Boolean.TRUE.equals(webLoaded.get((int) a.id)) && !reloadingAfterError;
+
+        target.animate().cancel();
         target.setVisibility(View.VISIBLE);
         target.bringToFront();
         target.onResume();
         currentWebView = target;
         syncWebViewPoolBridge(target, a.id);
         target.evaluateJavascript(MergedPoolBridgeHelper.buildSetPausedScript(false), null);
-        for (Map.Entry<Long, WebView> en : webViews.snapshot().entrySet()) {
-            if (en.getValue() != target) {
-                en.getValue().setVisibility(
-                        shouldKeepInactiveWebViewAlive(en.getKey()) ? View.INVISIBLE : View.GONE);
-            }
+
+        // 已加载账号做 110ms 轻量 GPU 淡入（底层保留旧画面零闪白），彻底移除 450ms 全屏遮罩卡顿
+        if (animate && alreadyLoaded && prevWebView != null && prevWebView != target) {
+            target.setAlpha(0f);
+            target.animate()
+                    .alpha(1f)
+                    .setDuration(110)
+                    .withEndAction(() -> {
+                        if (currentWebView == target) {
+                            target.setAlpha(1f);
+                            syncInactiveWebViewsVisibility(target);
+                        }
+                    })
+                    .start();
+        } else {
+            target.setAlpha(1f);
+            syncInactiveWebViewsVisibility(target);
         }
+
         // M4: LRU 驱逐超出上限的旧账号页面（Profile 数据保留，仅页面状态丢弃）
         boolean markedEvicted = false;
         for (long evictedId : webViews.touchAndEvict(a.id, target)) {
@@ -3992,19 +4053,49 @@ public class MainActivity extends AppCompatActivity {
         }
         if (markedEvicted) renderTaskBoard();
 
-        // 目标页面若处于错误态：自动重新加载，避免停留在无法恢复的错误页（问题 1）
-        if (webErrored.get((int) a.id, false)) {
-            webErrored.put((int) a.id, false);
-            loadStartAt.put((int) a.id, SystemClock.uptimeMillis());
-            Log.i("MusePerf", "load reload-on-switch id=" + a.id);
-            target.reload();
-        }
         hideErrorOverlay();
         resetPageLoadProgress();
         updateBackToMuseButton();
 
-        if (animate) showSplashFor(a);
+        if (animate && !alreadyLoaded) {
+            showSplashFor(a);
+        } else {
+            hideSplash();
+        }
         drawerLayout.closeDrawer(drawerContent);
+        return true;
+    }
+
+    private void syncInactiveWebViewsVisibility(WebView active) {
+        for (Map.Entry<Long, WebView> en : webViews.snapshot().entrySet()) {
+            WebView wv = en.getValue();
+            if (wv != null && wv != active) {
+                wv.setVisibility(shouldKeepInactiveWebViewAlive(en.getKey()) ? View.INVISIBLE : View.GONE);
+            }
+        }
+    }
+
+    /** 原地更新左侧栏选中高亮（不销毁重建 View 与 MuseVideoAvatarView，切号零闪烁、零卡顿）。 */
+    private boolean updateRailSelectionInPlace(long activeId) {
+        if (railRowRefs.isEmpty() || !railRowRefs.containsKey(activeId)) return false;
+        Context tc = themedContext();
+        float inactiveAlpha = darkTheme ? 0.68f : 0.82f;
+        for (Map.Entry<Long, RailRowRef> en : railRowRefs.entrySet()) {
+            boolean active = en.getKey() == activeId;
+            RailRowRef ref = en.getValue();
+            if (ref.bar != null) {
+                ref.bar.setVisibility(active ? View.VISIBLE : View.INVISIBLE);
+            }
+            if (ref.wrap != null) {
+                ref.wrap.setBackground(ContextCompat.getDrawable(tc,
+                        active ? R.drawable.bg_rail_active : R.drawable.bg_rail_btn));
+            }
+            if (ref.tile != null) {
+                ref.tile.setAlpha(active ? 1f : inactiveAlpha);
+            }
+        }
+        drawerAccountsDirty = true;
+        updateBackToMuseButton();
         return true;
     }
 
@@ -4133,6 +4224,8 @@ public class MainActivity extends AppCompatActivity {
     private void renderAccounts() {
         if (railAvatars == null || accountList == null) return;
         Context tc = themedContext();
+        railRowRefs.clear();
+        drawerAccountsDirty = false;
         railAvatars.removeAllViews();
         accountList.removeAllViews();
         String q = query();
@@ -4492,16 +4585,15 @@ public class MainActivity extends AppCompatActivity {
         rlp.bottomMargin = dp(2);
         row.setLayoutParams(rlp);
 
-        // 左侧边缘高对比选中指示条（类似 Discord / Slack，收缩态一眼辨认当前会话）
-        if (active) {
-            View bar = new View(this);
-            bar.setBackground(ContextCompat.getDrawable(tc, R.drawable.bg_rail_indicator));
-            FrameLayout.LayoutParams blp = new FrameLayout.LayoutParams(
-                    Math.max(dp(4), Math.round(getResources().getDisplayMetrics().density * 3.5f)),
-                    dp(24),
-                    Gravity.START | Gravity.CENTER_VERTICAL);
-            row.addView(bar, blp);
-        }
+        // 左侧边缘高对比选中指示条（常驻 View，切号仅切换可见性，避免增删子视图引发重排）
+        View bar = new View(this);
+        bar.setBackground(ContextCompat.getDrawable(tc, R.drawable.bg_rail_indicator));
+        bar.setVisibility(active ? View.VISIBLE : View.INVISIBLE);
+        FrameLayout.LayoutParams blp = new FrameLayout.LayoutParams(
+                Math.max(dp(4), Math.round(getResources().getDisplayMetrics().density * 3.5f)),
+                dp(24),
+                Gravity.START | Gravity.CENTER_VERTICAL);
+        row.addView(bar, blp);
 
         // 外框 44dp + 内头像 36dp，留出完整 2dp 蓝环 + 2dp 呼吸间距，不再被头像本体遮挡
         FrameLayout wrap = new FrameLayout(this);
@@ -4514,6 +4606,7 @@ public class MainActivity extends AppCompatActivity {
             tile.setAlpha(darkTheme ? 0.68f : 0.82f);
         }
         wrap.addView(tile, new FrameLayout.LayoutParams(dp(36), dp(36), Gravity.CENTER));
+        railRowRefs.put(a.id, new RailRowRef(bar, wrap, tile));
 
         View dot = new View(this);
         dot.setBackground(ContextCompat.getDrawable(tc,

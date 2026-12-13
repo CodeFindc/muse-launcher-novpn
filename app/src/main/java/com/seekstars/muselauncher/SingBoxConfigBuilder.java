@@ -3,14 +3,17 @@ package com.seekstars.muselauncher;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.util.LinkedHashMap;
+import java.util.Map;
+
 /**
- * 将代理节点构建为 sing-box 1.11+ 纯本地代理配置（无 TUN / 不开系统 VPN）。
+ * 将代理节点构建为 sing-box 1.11+/1.14+ 纯本地代理配置（无 TUN / 不开系统 VPN）。
  *
- * 生成的配置结构：
- * - inbounds：仅一个 mixed inbound 监听 127.0.0.1:<localPort>
- * - outbounds：目标节点（tag="proxy"）+ direct（tag="direct"）
- * - dns：远端 DoH（经 proxy）+ 本地回退（仅用于解析代理服务器域名）
- * - route：sniff + 私有地址直连 + 默认全部走 proxy
+ * 支持单节点与多节点并行（每节点一个独立本地 mixed inbound + route 精确分流）：
+ * - inbounds：127.0.0.1:<port_i> -> mixed-i
+ * - outbounds：各目标节点（tag="proxy" 或 "proxy-i"）+ direct（tag="direct"）
+ * - dns：远端 UDP DNS（经主代理）+ 直连 DNS（用于解析代理服务器域名）
+ * - route：sniff + 私有地址直连 + 按 inbound 精确路由至对应节点 outbound
  */
 public final class SingBoxConfigBuilder {
 
@@ -21,7 +24,19 @@ public final class SingBoxConfigBuilder {
         if (localPort <= 0 || localPort > 65535) {
             throw new IllegalArgumentException("Invalid localPort: " + localPort);
         }
-        JSONObject proxyOutbound = ProxyUriParser.toSingBoxOutbound(proxyUri);
+        LinkedHashMap<String, Integer> single = new LinkedHashMap<>();
+        single.put(proxyUri, localPort);
+        return buildMultiNodeJson(single);
+    }
+
+    /**
+     * 构建多节点并行本地代理配置：每个节点绑定独立本地回环端口，
+     * 使不同账号可同时保持活跃且切号零重载。
+     */
+    public static String buildMultiNodeJson(Map<String, Integer> uriToPort) {
+        if (uriToPort == null || uriToPort.isEmpty()) {
+            throw new IllegalArgumentException("uriToPort is empty");
+        }
         try {
             JSONObject root = new JSONObject();
 
@@ -30,6 +45,54 @@ public final class SingBoxConfigBuilder {
             log.put("timestamp", false);
             root.put("log", log);
 
+            JSONArray inbounds = new JSONArray();
+            JSONArray outbounds = new JSONArray();
+            JSONArray endpoints = new JSONArray();
+            JSONArray inboundRules = new JSONArray();
+
+            boolean singleMode = uriToPort.size() == 1;
+            String defaultProxyTag = "proxy";
+            int idx = 0;
+            for (Map.Entry<String, Integer> entry : uriToPort.entrySet()) {
+                String uri = entry.getKey();
+                int port = entry.getValue() != null ? entry.getValue() : -1;
+                if (port <= 0 || port > 65535) {
+                    throw new IllegalArgumentException("Invalid localPort: " + port);
+                }
+                String inTag = singleMode ? "mixed-in" : ("mixed-" + idx);
+                String outTag = singleMode ? "proxy" : ("proxy-" + idx);
+                if (idx == 0) {
+                    defaultProxyTag = outTag;
+                }
+
+                JSONObject proxyOutbound = ProxyUriParser.toSingBoxOutbound(uri);
+                proxyOutbound.put("tag", outTag);
+
+                JSONObject mixedIn = new JSONObject();
+                mixedIn.put("type", "mixed");
+                mixedIn.put("tag", inTag);
+                mixedIn.put("listen", "127.0.0.1");
+                mixedIn.put("listen_port", port);
+                inbounds.put(mixedIn);
+
+                String outType = proxyOutbound.optString("type", "").toLowerCase();
+                if ("wireguard".equals(outType) && proxyOutbound.has("address")) {
+                    endpoints.put(proxyOutbound);
+                } else {
+                    outbounds.put(proxyOutbound);
+                }
+
+                if (!singleMode) {
+                    JSONObject rule = new JSONObject();
+                    JSONArray inArr = new JSONArray();
+                    inArr.put(inTag);
+                    rule.put("inbound", inArr);
+                    rule.put("outbound", outTag);
+                    inboundRules.put(rule);
+                }
+                idx++;
+            }
+
             // DNS（sing-box 1.12+/1.14+ 新格式：typed udp server + route.default_domain_resolver）
             JSONObject dns = new JSONObject();
             JSONArray dnsServers = new JSONArray();
@@ -37,7 +100,7 @@ public final class SingBoxConfigBuilder {
             remoteDns.put("type", "udp");
             remoteDns.put("tag", "dns-remote");
             remoteDns.put("server", "1.1.1.1");
-            remoteDns.put("detour", "proxy");
+            remoteDns.put("detour", defaultProxyTag);
             dnsServers.put(remoteDns);
 
             JSONObject directDns = new JSONObject();
@@ -50,25 +113,9 @@ public final class SingBoxConfigBuilder {
             dns.put("strategy", "prefer_ipv4");
             root.put("dns", dns);
 
-            // Inbound：仅本地回环 mixed（同时支持 HTTP 与 SOCKS5），严禁创建 tun
-            JSONArray inbounds = new JSONArray();
-            JSONObject mixedIn = new JSONObject();
-            mixedIn.put("type", "mixed");
-            mixedIn.put("tag", "mixed-in");
-            mixedIn.put("listen", "127.0.0.1");
-            mixedIn.put("listen_port", localPort);
-            inbounds.put(mixedIn);
             root.put("inbounds", inbounds);
-
-            // Outbounds / Endpoints（sing-box 1.11+/1.14+ 中 wireguard endpoint 放在 endpoints 段）
-            JSONArray outbounds = new JSONArray();
-            String outType = proxyOutbound.optString("type", "").toLowerCase();
-            if ("wireguard".equals(outType) && proxyOutbound.has("address")) {
-                JSONArray endpoints = new JSONArray();
-                endpoints.put(proxyOutbound);
+            if (endpoints.length() > 0) {
                 root.put("endpoints", endpoints);
-            } else {
-                outbounds.put(proxyOutbound);
             }
             JSONObject directOut = new JSONObject();
             directOut.put("type", "direct");
@@ -93,12 +140,18 @@ public final class SingBoxConfigBuilder {
             privateDirect.put("outbound", "direct");
             rules.put(privateDirect);
 
+            for (int i = 0; i < inboundRules.length(); i++) {
+                rules.put(inboundRules.get(i));
+            }
+
             route.put("rules", rules);
             route.put("default_domain_resolver", "dns-direct");
-            route.put("final", "proxy");
+            route.put("final", defaultProxyTag);
             root.put("route", route);
 
             return root.toString();
+        } catch (IllegalArgumentException e) {
+            throw e;
         } catch (Exception e) {
             throw new IllegalStateException("Failed to build sing-box config", e);
         }

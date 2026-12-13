@@ -81,9 +81,10 @@ public class ProxyHelper {
         }
         String trimmed = proxy == null ? "" : proxy.trim();
         String target = trimmed.isEmpty() ? "" : normalize(trimmed);
-        if (target.equals(lastApplied) && accountId == lastAppliedAccountId) {
+        if (target.equals(lastApplied)) {
             if (!ProxyUriParser.isBridgeProtocol(target)
                     || SingBoxBridge.peekRunningLocalProxyUrl(target) != null) {
+                lastAppliedAccountId = accountId;
                 if (onApplied != null) onApplied.run();
                 return;
             }
@@ -91,7 +92,7 @@ public class ProxyHelper {
         try {
             if (controller == null) controller = ProxyController.getInstance();
             if (target.isEmpty()) {
-                SingBoxBridge.stopAsync();
+                // 不主动停掉 SingBoxBridge，避免中断其他后台活跃账号的既有代理连接
                 controller.clearProxyOverride(EXEC, () -> {
                     if (onApplied != null) postMain(onApplied);
                 });
@@ -121,7 +122,7 @@ public class ProxyHelper {
                     }));
                 }
             } else {
-                SingBoxBridge.stopAsync();
+                // 不主动停掉 SingBoxBridge，保留其他后台活跃账号的代理隧道
                 ProxyConfig config = new ProxyConfig.Builder()
                         .addProxyRule(target)
                         .addDirect()

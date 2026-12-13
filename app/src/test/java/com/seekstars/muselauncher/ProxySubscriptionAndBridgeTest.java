@@ -275,11 +275,17 @@ public class ProxySubscriptionAndBridgeTest {
         assertEquals(p1, p1Again);
         assertEquals(1, fake.startCount);
 
-        // 切换不同节点触发重启
+        // 切换不同节点：加入多节点并行池，重载一次且同时保留两个节点端口
         String p2 = SingBoxBridge.ensureStarted(HY2_URI);
         assertNotNull(p2);
         assertEquals(2, fake.startCount);
         assertTrue(fake.lastConfigJson.contains("\"type\":\"hysteria2\""));
+        assertTrue(fake.lastConfigJson.contains("\"type\":\"vless\""));
+
+        // 切回第一个节点：命中并行端口池，0ms 复用不触发重载
+        String p1Back = SingBoxBridge.ensureStarted(VLESS_REALITY_URI);
+        assertEquals(p1, p1Back);
+        assertEquals(2, fake.startCount);
 
         SingBoxBridge.stop();
         assertFalse(fake.running);
