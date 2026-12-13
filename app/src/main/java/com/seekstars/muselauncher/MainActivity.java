@@ -2831,9 +2831,15 @@ public class MainActivity extends AppCompatActivity {
                     staticChanged = AvatarStore.persistMuseFromRaw(getApplicationContext(), accountId, staticBytes);
                 }
 
-                // 2. 480x480 24fps MP4/WebM 状态视频（命中缓存 0ms 切换，否则下载后缓存）
+                // 2. 480x480 24fps MP4/WebM 状态视频（支持 blob: 内联数据与 https:// URL，按内容/URL 去重缓存）
                 String activeVideoPath = null;
-                if (!payload.videoUrl.isEmpty()) {
+                if (!payload.videoDataUrl.isEmpty()) {
+                    byte[] vidBytes = MuseAvatarHelper.decodeDataUrlVideo(payload.videoDataUrl);
+                    if (vidBytes != null && vidBytes.length > 0) {
+                        activeVideoPath = AvatarStore.persistMuseVideoByBytes(
+                                getApplicationContext(), accountId, payload.videoMime, vidBytes);
+                    }
+                } else if (!payload.videoUrl.isEmpty()) {
                     activeVideoPath = AvatarStore.activateCachedMuseVideoIfExists(
                             getApplicationContext(), accountId, payload.videoUrl);
                     if (activeVideoPath == null) {
@@ -2847,12 +2853,15 @@ public class MainActivity extends AppCompatActivity {
 
                 final String finalVideoPath = activeVideoPath;
                 final boolean finalStaticChanged = staticChanged;
+                final int startPosMs = payload.currentTimeMs;
+                final int transitionMs = payload.transitionMs;
                 if (finalVideoPath != null || finalStaticChanged) {
                     mainHandler.post(() -> {
                         if (isFinishing() || isDestroyed()) return;
                         if (finalVideoPath != null
-                                && AvatarTile.updateLiveVideoTile(getApplicationContext(), accountId, finalVideoPath)) {
-                            return; // 已原地无缝切换状态视频，无需重建左侧栏
+                                && AvatarTile.updateLiveVideoTile(getApplicationContext(), accountId,
+                                        finalVideoPath, startPosMs, transitionMs)) {
+                            return; // 已原地双槽交叉淡入切换状态视频，无需重建左侧栏
                         }
                         renderAccounts();
                     });

@@ -308,18 +308,27 @@ public class ProxySubscriptionAndBridgeTest {
     public void museAvatarHelperParsesPayloadAndDecodesDataUrl() {
         String script = MuseAvatarHelper.buildExtractScript();
         assertTrue(script.contains("window.MuseAvatar.onMuseAvatar"));
+        assertTrue(script.contains("data-hatch-media-owner"));
+        assertTrue(script.contains("data-hatch-avatar-slot"));
 
         byte[] sample = new byte[]{(byte) 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A};
         String b64 = Base64.getEncoder().encodeToString(sample);
-        String json = "{\"sig\":\"VID:https://cdn.muse.ai/idle.mp4|IMG:https://cdn.muse.ai/static.webp\","
+        byte[] fakeMp4 = new byte[]{0x00, 0x00, 0x00, 0x18, 'f', 't', 'y', 'p'};
+        String mp4B64 = Base64.getEncoder().encodeToString(fakeMp4);
+        String json = "{\"sig\":\"VIDEO|blob:https://muse.ai/19c5768a|\",\"videoUrl\":\"\","
+                + "\"videoDataUrl\":\"data:video/mp4;base64," + mp4B64 + "\","
+                + "\"videoMime\":\"video/mp4\",\"currentTimeMs\":1240,\"transitionMs\":500,"
                 + "\"dataUrl\":\"data:image/png;base64," + b64 + "\","
-                + "\"url\":\"https://cdn.muse.ai/static.webp\","
-                + "\"videoUrl\":\"https://cdn.muse.ai/idle.mp4\"}";
+                + "\"url\":\"https://cdn.muse.ai/static.webp\"}";
         MuseAvatarHelper.AvatarPayload p = MuseAvatarHelper.parsePayload(json);
         assertNotNull(p);
-        assertEquals("VID:https://cdn.muse.ai/idle.mp4|IMG:https://cdn.muse.ai/static.webp", p.signature);
-        assertEquals("https://cdn.muse.ai/idle.mp4", p.videoUrl);
+        assertEquals("VIDEO|blob:https://muse.ai/19c5768a|", p.signature);
+        assertEquals(1240, p.currentTimeMs);
+        assertEquals(500, p.transitionMs);
         assertEquals("https://cdn.muse.ai/static.webp", p.url);
+        byte[] decodedVid = MuseAvatarHelper.decodeDataUrlVideo(p.videoDataUrl);
+        assertNotNull(decodedVid);
+        assertEquals(fakeMp4.length, decodedVid.length);
         byte[] decoded = MuseAvatarHelper.decodeDataUrlPng(p.dataUrl);
         assertNotNull(decoded);
         assertEquals(sample.length, decoded.length);

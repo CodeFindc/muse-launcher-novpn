@@ -47,12 +47,13 @@ final class AvatarTile {
     private static final java.util.Map<Long, java.lang.ref.WeakReference<MuseVideoAvatarView>> LIVE_VIDEO_TILES =
             new java.util.concurrent.ConcurrentHashMap<>();
 
-    /** 状态变化时原地无缝切换已挂载的 Muse 视频头像，不触发整栏重建。 */
-    static boolean updateLiveVideoTile(Context c, long accountId, String videoPath) {
+    /** 状态变化时原地双槽交叉淡入切换已挂载的 Muse 视频头像，不触发整栏重建。 */
+    static boolean updateLiveVideoTile(Context c, long accountId, String videoPath,
+                                       int startPosMs, int transitionMs) {
         java.lang.ref.WeakReference<MuseVideoAvatarView> ref = LIVE_VIDEO_TILES.get(accountId);
         MuseVideoAvatarView v = ref != null ? ref.get() : null;
         if (v == null || !v.isAttachedToWindow()) return false;
-        v.switchVideo(videoPath, AvatarStore.loadMuse(c, accountId));
+        v.switchVideo(videoPath, AvatarStore.loadMuse(c, accountId), startPosMs, transitionMs);
         return true;
     }
 

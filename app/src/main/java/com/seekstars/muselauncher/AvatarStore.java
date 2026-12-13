@@ -107,6 +107,35 @@ final class AvatarStore {
             return null;
         }
         File target = museVideoCacheFile(c, videoUrl);
+        return writeAndActivateMuseVideo(c, id, target, videoBytes);
+    }
+
+    /**
+     * 按视频内容 SHA-256 去重缓存（用于 blob:https://muse.ai/... 这类每次刷新 URL 都会变的视频源）：
+     * 若相同内容的视频已在本地缓存，0 磁盘写入直接切换活跃指针，并清理旧版多帧 PNG。
+     */
+    static String persistMuseVideoByBytes(Context c, long id, String mimeHint, byte[] videoBytes) {
+        if (videoBytes == null || videoBytes.length < 256 || videoBytes.length > MuseAvatarHelper.MAX_VIDEO_BYTES) {
+            return null;
+        }
+        String hash = sha256HexPrefix(videoBytes);
+        boolean isWebm = (mimeHint != null && mimeHint.toLowerCase(Locale.ROOT).contains("webm"))
+                || (videoBytes.length >= 4
+                && (videoBytes[0] & 0xFF) == 0x1A
+                && (videoBytes[1] & 0xFF) == 0x45
+                && (videoBytes[2] & 0xFF) == 0xDF
+                && (videoBytes[3] & 0xFF) == 0xA3);
+        String ext = isWebm ? ".webm" : ".mp4";
+        File target = new File(new File(c.getFilesDir(), "avatars"), "muse_vid_" + hash + ext);
+        if (target.exists() && target.length() == videoBytes.length) {
+            setActiveMuseVideoPath(c, id, target.getAbsolutePath());
+            clearLegacyMuseFrames(c, id);
+            return target.getAbsolutePath();
+        }
+        return writeAndActivateMuseVideo(c, id, target, videoBytes);
+    }
+
+    private static String writeAndActivateMuseVideo(Context c, long id, File target, byte[] videoBytes) {
         File parent = target.getParentFile();
         if (parent != null && !parent.exists()) parent.mkdirs();
         AtomicFile atomic = new AtomicFile(target);
@@ -117,12 +146,37 @@ final class AvatarStore {
             atomic.finishWrite(out);
             out = null;
             setActiveMuseVideoPath(c, id, target.getAbsolutePath());
+            clearLegacyMuseFrames(c, id);
             pruneOldVideoCache(parent);
             return target.getAbsolutePath();
         } catch (IOException | RuntimeException e) {
             return null;
         } finally {
             if (out != null) atomic.failWrite(out);
+        }
+    }
+
+    private static void clearLegacyMuseFrames(Context c, long id) {
+        MUSE_FRAME_CACHE.remove(id);
+        for (int i = 1; i < MuseAvatarHelper.MAX_ANIM_FRAMES; i++) {
+            File old = museFrameFile(c, id, i);
+            if (old.exists()) {
+                new AtomicFile(old).delete();
+            }
+        }
+    }
+
+    private static String sha256HexPrefix(byte[] data) {
+        try {
+            java.security.MessageDigest md = java.security.MessageDigest.getInstance("SHA-256");
+            byte[] dig = md.digest(data);
+            StringBuilder sb = new StringBuilder(16);
+            for (int i = 0; i < 8 && i < dig.length; i++) {
+                sb.append(String.format(Locale.ROOT, "%02x", dig[i] & 0xFF));
+            }
+            return sb.toString();
+        } catch (Exception e) {
+            return Integer.toHexString(java.util.Arrays.hashCode(data));
         }
     }
 

@@ -16,11 +16,13 @@ import java.util.List;
 import java.util.Locale;
 
 /**
- * 对接 muse.ai 顶部居中的 Muse 状态机视频头像（MP4/WebM + WebP 静态兜底）：
- * - 实时监听页面顶部当前可见的 <video>（支持 src 切换与多 <video> 显隐切换），
- *   当状态在 idle / working / making_something 或日夜模式间切换时立刻同步最新视频 URL；
- * - 原生端按 URL 哈希缓存 MP4，在左侧栏用 TextureView + MediaPlayer 24fps 硬解循环播放，
- *   旁聊页面隐藏顶部 Muse 时左侧图标依然保持动态联动。
+ * 对接 muse.ai 的 Muse 状态机视频头像（MP4/WebM + WebP 静态兜底）：
+ * - 优先精准匹配 muse.ai 官方 Hatch 头像 DOM：
+ *   video[data-hatch-media-owner="avatar-layer"][data-hatch-avatar-slot="current"][data-hatch-avatar-layer="ready"]；
+ * - 完整支持 blob:https://muse.ai/... 视频源（页内 fetch(blobUrl) -> FileReader 转 Base64 回传原生）
+ *   以及常规 https:// 视频源；
+ * - 通过 MutationObserver 实时监听状态切换（idle / working / making_something）并带回当前播放进度与
+ *   data-hatch-avatar-transition-duration-ms（默认 500ms），原生端双层 TextureView 交叉淡入淡出无缝切换。
  */
 public final class MuseAvatarHelper {
 
@@ -34,13 +36,22 @@ public final class MuseAvatarHelper {
     public static final class AvatarPayload {
         public final String signature;
         public final String videoUrl;
+        public final String videoDataUrl;
+        public final String videoMime;
+        public final int currentTimeMs;
+        public final int transitionMs;
         public final String dataUrl;
         public final String url;
         public final List<String> frames;
 
-        public AvatarPayload(String signature, String videoUrl, String dataUrl, String url, List<String> frames) {
+        public AvatarPayload(String signature, String videoUrl, String videoDataUrl, String videoMime,
+                             int currentTimeMs, int transitionMs, String dataUrl, String url, List<String> frames) {
             this.signature = signature == null ? "" : signature;
             this.videoUrl = videoUrl == null ? "" : videoUrl;
+            this.videoDataUrl = videoDataUrl == null ? "" : videoDataUrl;
+            this.videoMime = videoMime == null ? "" : videoMime;
+            this.currentTimeMs = Math.max(0, currentTimeMs);
+            this.transitionMs = transitionMs > 0 ? Math.min(transitionMs, 1500) : 500;
             this.dataUrl = dataUrl == null ? "" : dataUrl;
             this.url = url == null ? "" : url;
             this.frames = frames != null ? frames : new ArrayList<>();
@@ -49,19 +60,44 @@ public final class MuseAvatarHelper {
 
     /**
      * 注入 muse.ai 页面：
-     * 1. 精准匹配顶部居中、当前可见的 Muse <video>（排除聊天消息图片与隐藏的预加载视频）；
-     * 2. 同时提取同容器内的静态兜底 <img>（WebP）URL 或首帧 dataUrl；
-     * 3. 安装轻量级状态监听器（每 1.2s 检查一次当前可见 <video> 的 src，页面隐藏时零消耗），
-     *    一旦 Muse 切换状态视频（idle -> working -> making_something）或换装/换主题，立即回传最新 videoUrl。
+     * 1. 优先匹配 [data-hatch-media-owner="avatar-layer"] / [data-hatch-avatar-interaction="true"] 下的当前活跃 <video>
+     *    （支持 data-hatch-avatar-slot="current" + data-hatch-avatar-layer="ready" 识别工作状态切换）；
+     * 2. 若 video.src 为 blob: URL，在页面上下文直接 fetch(blob) 读取二进制并回传原生，零网络耗时、无 CORS 问题；
+     * 3. 安装 MutationObserver（120ms 防抖）+ 1.5s 兜底轮询，Muse 状态一变立刻同步。
      */
     public static String buildExtractScript() {
         return "(function(){"
                 + "if(!window.MuseAvatar||!window.MuseAvatar.onMuseAvatar)return;"
                 + "function isVisible(el,r){"
-                + "  if(!r||r.width<28||r.height<28)return false;"
+                + "  if(!r||r.width<24||r.height<24)return false;"
                 + "  var st=window.getComputedStyle(el);"
-                + "  if(!st||st.display==='none'||st.visibility==='hidden'||parseFloat(st.opacity||'1')<0.1)return false;"
+                + "  if(!st||st.display==='none'||st.visibility==='hidden'||parseFloat(st.opacity||'1')<0.05)return false;"
                 + "  return true;"
+                + "}"
+                + "function videoSrcOf(el){"
+                + "  return el.currentSrc||el.src||(el.querySelector('source')&&el.querySelector('source').src)||'';"
+                + "}"
+                + "function findHatchAvatarVideo(){"
+                + "  var list=document.querySelectorAll('video[data-hatch-media-owner=\"avatar-layer\"], [data-hatch-avatar-interaction=\"true\"] video, .hatch-muse-charm-media video, [aria-label=\"Muse\"] video');"
+                + "  var best=null,bestScore=-1;"
+                + "  for(var i=0;i<list.length;i++){"
+                + "    var el=list[i];"
+                + "    try{"
+                + "      var vsrc=videoSrcOf(el);"
+                + "      if(!vsrc)continue;"
+                + "      var r=el.getBoundingClientRect();"
+                + "      if(!isVisible(el,r))continue;"
+                + "      var st=window.getComputedStyle(el);"
+                + "      var op=parseFloat(st.opacity||'1');"
+                + "      var sc=50;"
+                + "      if(el.getAttribute('data-hatch-avatar-slot')==='current')sc+=120;"
+                + "      if(el.getAttribute('data-hatch-avatar-layer')==='ready')sc+=50;"
+                + "      if(op>=0.5)sc+=40; else sc-=30;"
+                + "      if(!el.paused&&el.readyState>=2)sc+=25;"
+                + "      if(sc>bestScore){bestScore=sc;best=el;}"
+                + "    }catch(e){}"
+                + "  }"
+                + "  return best;"
                 + "}"
                 + "function hasMuseLabelNear(el){"
                 + "  var p=el;"
@@ -86,8 +122,7 @@ public final class MuseAvatarHelper {
                 + "  if(Math.abs(cx-vw/2)<vw*0.14)s+=35;"
                 + "  if(r.top>=0&&r.top<=120)s+=25;"
                 + "  if(tag==='VIDEO'){"
-                + "    var vsrc=el.currentSrc||el.src||(el.querySelector('source')&&el.querySelector('source').src)||'';"
-                + "    if(!vsrc)return -1;"
+                + "    if(!videoSrcOf(el))return -1;"
                 + "    s+=50;"
                 + "    if(!el.paused)s+=20;"
                 + "  }"
@@ -101,7 +136,7 @@ public final class MuseAvatarHelper {
                 + "}"
                 + "function findSiblingStaticImg(el){"
                 + "  var p=el.parentElement;"
-                + "  for(var d=0;d<3&&p;d++){"
+                + "  for(var d=0;d<4&&p;d++){"
                 + "    var imgs=p.getElementsByTagName('IMG');"
                 + "    for(var i=0;i<imgs.length;i++){"
                 + "      var im=imgs[i];"
@@ -124,41 +159,99 @@ public final class MuseAvatarHelper {
                 + "    return c.toDataURL('image/png');"
                 + "  }catch(e){return '';}"
                 + "}"
+                + "function emitPayload(sig,videoUrl,videoDataUrl,videoMime,curMs,transMs,staticUrl,dataUrl){"
+                + "  window.__museAvatarLastSig=sig;"
+                + "  window.__museAvatarPendingSig='';"
+                + "  window.MuseAvatar.onMuseAvatar(JSON.stringify({"
+                + "    sig:sig,videoUrl:videoUrl,videoDataUrl:videoDataUrl,videoMime:videoMime,"
+                + "    currentTimeMs:curMs,transitionMs:transMs,url:staticUrl,dataUrl:dataUrl"
+                + "  }));"
+                + "}"
                 + "function scanOnce(){"
                 + "  if(document.hidden)return;"
-                + "  var best=null,bestScore=-1,bestTag='';"
-                + "  ['VIDEO','IMG'].forEach(function(tag){"
-                + "    var list=document.getElementsByTagName(tag);"
-                + "    for(var i=0;i<list.length;i++){"
-                + "      var el=list[i];"
-                + "      try{"
-                + "        var r=el.getBoundingClientRect();"
-                + "        var sc=scoreTopMuse(el,r,tag);"
-                + "        if(sc>bestScore){bestScore=sc;best=el;bestTag=tag;}"
-                + "      }catch(e){}"
-                + "    }"
-                + "  });"
-                + "  if(!best||bestScore<65)return;"
-                + "  var videoUrl='';"
+                + "  var best=findHatchAvatarVideo();"
+                + "  var bestTag=best?'VIDEO':'';"
+                + "  if(!best){"
+                + "    var bestScore=-1;"
+                + "    ['VIDEO','IMG'].forEach(function(tag){"
+                + "      var list=document.getElementsByTagName(tag);"
+                + "      for(var i=0;i<list.length;i++){"
+                + "        var el=list[i];"
+                + "        try{"
+                + "          var r=el.getBoundingClientRect();"
+                + "          var sc=scoreTopMuse(el,r,tag);"
+                + "          if(sc>bestScore){bestScore=sc;best=el;bestTag=tag;}"
+                + "        }catch(e){}"
+                + "      }"
+                + "    });"
+                + "    if(!best||bestScore<65)return;"
+                + "  }"
+                + "  var rawVideoSrc='';"
                 + "  var staticUrl='';"
+                + "  var curMs=0;"
+                + "  var transMs=500;"
                 + "  if(bestTag==='VIDEO'){"
-                + "    videoUrl=best.currentSrc||best.src||(best.querySelector('source')&&best.querySelector('source').src)||'';"
+                + "    rawVideoSrc=videoSrcOf(best);"
                 + "    staticUrl=best.poster||findSiblingStaticImg(best);"
+                + "    curMs=Math.round((best.currentTime||0)*1000);"
+                + "    transMs=parseInt(best.getAttribute('data-hatch-avatar-transition-duration-ms')||'500',10)||500;"
                 + "  }else{"
                 + "    staticUrl=best.currentSrc||best.src||'';"
                 + "  }"
-                + "  if(!/^https?:\\/\\//i.test(videoUrl))videoUrl='';"
                 + "  if(!/^https?:\\/\\//i.test(staticUrl))staticUrl='';"
-                + "  var sig=bestTag+'|'+videoUrl+'|'+staticUrl;"
-                + "  if(sig===window.__museAvatarLastSig)return;"
+                + "  var sig=bestTag+'|'+rawVideoSrc+'|'+staticUrl;"
+                + "  if(sig===window.__museAvatarLastSig||sig===window.__museAvatarPendingSig)return;"
                 + "  var dataUrl=staticUrl?'':grabPosterDataUrl(best,bestTag);"
-                + "  if(!videoUrl&&!staticUrl&&!dataUrl)return;"
-                + "  window.__museAvatarLastSig=sig;"
-                + "  window.MuseAvatar.onMuseAvatar(JSON.stringify({sig:sig,videoUrl:videoUrl,url:staticUrl,dataUrl:dataUrl}));"
+                + "  if(rawVideoSrc&&/^blob:/i.test(rawVideoSrc)){"
+                + "    window.__museAvatarPendingSig=sig;"
+                + "    fetch(rawVideoSrc).then(function(resp){return resp.blob();}).then(function(blob){"
+                + "      if(!blob||blob.size<256||blob.size>8*1024*1024){"
+                + "        window.__museAvatarPendingSig='';"
+                + "        if(staticUrl||dataUrl)emitPayload(sig,'','','',curMs,transMs,staticUrl,dataUrl);"
+                + "        return;"
+                + "      }"
+                + "      var fr=new FileReader();"
+                + "      fr.onloadend=function(){"
+                + "        var vdata=typeof fr.result==='string'?fr.result:'';"
+                + "        var liveCurMs=Math.round((best.currentTime||0)*1000);"
+                + "        emitPayload(sig,'',vdata,blob.type||'video/mp4',liveCurMs,transMs,staticUrl,dataUrl);"
+                + "      };"
+                + "      fr.onerror=function(){window.__museAvatarPendingSig='';};"
+                + "      fr.readAsDataURL(blob);"
+                + "    }).catch(function(){window.__museAvatarPendingSig='';});"
+                + "    return;"
+                + "  }"
+                + "  var httpVideoUrl=/^https?:\\/\\//i.test(rawVideoSrc)?rawVideoSrc:'';"
+                + "  if(!httpVideoUrl&&!staticUrl&&!dataUrl)return;"
+                + "  emitPayload(sig,httpVideoUrl,'','',curMs,transMs,staticUrl,dataUrl);"
+                + "}"
+                + "var debounceTimer=null;"
+                + "function scheduleScan(){"
+                + "  if(debounceTimer)clearTimeout(debounceTimer);"
+                + "  debounceTimer=setTimeout(scanOnce,120);"
                 + "}"
                 + "scanOnce();"
+                + "if(!window.__museAvatarObserver&&typeof MutationObserver!=='undefined'&&document.body){"
+                + "  try{"
+                + "    window.__museAvatarObserver=new MutationObserver(function(muts){"
+                + "      for(var i=0;i<muts.length;i++){"
+                + "        var t=muts[i].target;"
+                + "        if(t&&t.nodeType===1&&("
+                + "          t.tagName==='VIDEO'||"
+                + "          t.hasAttribute('data-hatch-avatar-slot')||"
+                + "          t.hasAttribute('data-hatch-media-owner')||"
+                + "          (t.className&&typeof t.className==='string'&&t.className.indexOf('hatch-muse-charm')>=0)"
+                + "        )){scheduleScan();return;}"
+                + "      }"
+                + "    });"
+                + "    window.__museAvatarObserver.observe(document.body,{"
+                + "      subtree:true,childList:true,attributes:true,"
+                + "      attributeFilter:['src','data-hatch-avatar-slot','data-hatch-avatar-layer','style']"
+                + "    });"
+                + "  }catch(e){}"
+                + "}"
                 + "if(!window.__museAvatarWatcherTimer){"
-                + "  window.__museAvatarWatcherTimer=setInterval(scanOnce,1200);"
+                + "  window.__museAvatarWatcherTimer=setInterval(scanOnce,1500);"
                 + "}"
                 + "})();";
     }
@@ -169,6 +262,10 @@ public final class MuseAvatarHelper {
             JSONObject o = new JSONObject(json);
             String sig = o.optString("sig", "").trim();
             String videoUrl = o.optString("videoUrl", "").trim();
+            String videoDataUrl = o.optString("videoDataUrl", "").trim();
+            String videoMime = o.optString("videoMime", "").trim();
+            int currentTimeMs = o.optInt("currentTimeMs", 0);
+            int transitionMs = o.optInt("transitionMs", 500);
             String dataUrl = o.optString("dataUrl", "").trim();
             String url = o.optString("url", "").trim();
             List<String> frames = new ArrayList<>();
@@ -183,8 +280,11 @@ public final class MuseAvatarHelper {
             if (frames.isEmpty() && !dataUrl.isEmpty()) {
                 frames.add(dataUrl);
             }
-            if (videoUrl.isEmpty() && frames.isEmpty() && url.isEmpty()) return null;
-            return new AvatarPayload(sig, videoUrl, dataUrl, url, frames);
+            if (videoUrl.isEmpty() && videoDataUrl.isEmpty() && frames.isEmpty() && url.isEmpty()) {
+                return null;
+            }
+            return new AvatarPayload(sig, videoUrl, videoDataUrl, videoMime,
+                    currentTimeMs, transitionMs, dataUrl, url, frames);
         } catch (Exception e) {
             return null;
         }
@@ -192,15 +292,32 @@ public final class MuseAvatarHelper {
 
     public static byte[] decodeDataUrlPng(String dataUrl) {
         if (dataUrl == null || !dataUrl.startsWith("data:image/")) return null;
+        return decodeBase64DataUrl(dataUrl, MAX_AVATAR_BYTES);
+    }
+
+    /** 解码从页面 blob: 视频转换来的 data:video/...;base64,... 数据。 */
+    public static byte[] decodeDataUrlVideo(String dataUrl) {
+        if (dataUrl == null || !dataUrl.startsWith("data:")) return null;
+        int comma = dataUrl.indexOf(',');
+        if (comma < 0) return null;
+        String meta = dataUrl.substring(0, comma).toLowerCase(Locale.ROOT);
+        if (!meta.contains(";base64")) return null;
+        if (!meta.startsWith("data:video/") && !meta.startsWith("data:application/octet-stream")) {
+            return null;
+        }
+        return decodeBase64DataUrl(dataUrl, MAX_VIDEO_BYTES);
+    }
+
+    private static byte[] decodeBase64DataUrl(String dataUrl, int maxBytes) {
         int comma = dataUrl.indexOf(',');
         if (comma < 0) return null;
         String meta = dataUrl.substring(0, comma).toLowerCase(Locale.ROOT);
         if (!meta.contains(";base64")) return null;
         String b64 = dataUrl.substring(comma + 1).trim();
-        if (b64.isEmpty() || b64.length() > MAX_AVATAR_BYTES * 2) return null;
+        if (b64.isEmpty() || b64.length() > maxBytes * 2) return null;
         try {
             byte[] decoded = Base64.getDecoder().decode(b64);
-            return decoded.length > 0 && decoded.length <= MAX_AVATAR_BYTES ? decoded : null;
+            return decoded.length > 0 && decoded.length <= maxBytes ? decoded : null;
         } catch (Exception e) {
             return null;
         }

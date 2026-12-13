@@ -16,26 +16,26 @@ import android.widget.ImageView;
 import java.io.File;
 
 /**
- * 硬件解码循环播放 Muse 480x480 24fps MP4/WebM 动态头像的圆角磁贴视图：
- * - 底层垫静态 WebP/PNG 兜底图（首帧解码前或状态切换时零黑屏闪烁）；
- * - 顶层 TextureView + MediaPlayer 静音循环硬解，不抢音频焦点，GPU 合成极低 CPU 开销；
- * - 支持状态变化（idle / working / making_something）时原地无缝切换视频文件，无需重建左侧栏；
- * - 窗口不可见时自动暂停、销毁时自动释放 MediaPlayer 句柄。
+ * 与 muse.ai 官方 Hatch 头像渲染机制一致的双槽交叉淡入淡出硬件解码视图：
+ * - 底层垫静态 WebP/PNG 兜底图（首帧解码前零黑屏）；
+ * - 上层双 TextureView 槽位（current / incoming）：切换状态视频（idle -> working -> making_something）时，
+ *   旧视频继续 24fps 播放不中断，新视频在备用槽位预解码就绪后按页面同款 500ms 交叉淡入，
+ *   淡入完成再释放旧 MediaPlayer，彻底消除切视频时的卡顿、黑屏与闪回静态图；
+ * - 支持同步页面视频当前播放相位（currentTimeMs），与主页面 Muse 动作自然一致。
  */
-final class MuseVideoAvatarView extends FrameLayout implements TextureView.SurfaceTextureListener {
+final class MuseVideoAvatarView extends FrameLayout {
 
     private final ImageView fallbackImage;
-    private final TextureView textureView;
-    private String videoPath;
-    private MediaPlayer mediaPlayer;
-    private Surface surface;
-    private int videoWidth;
-    private int videoHeight;
+    private final VideoSlot slotA;
+    private final VideoSlot slotB;
+    private VideoSlot activeSlot;
+    private VideoSlot pendingSlot;
+    private String currentVideoPath;
     private boolean windowVisible = true;
 
     MuseVideoAvatarView(Context context, int sizePx, String videoPath, Bitmap fallbackBitmap) {
         super(context);
-        this.videoPath = videoPath;
+        this.currentVideoPath = videoPath;
 
         GradientDrawable bg = new GradientDrawable();
         bg.setColor(0xFFFFFFFF);
@@ -52,166 +52,292 @@ final class MuseVideoAvatarView extends FrameLayout implements TextureView.Surfa
         addView(fallbackImage, new LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
-        textureView = new TextureView(context);
-        textureView.setOpaque(false);
-        textureView.setAlpha(0f); // 首帧渲染前保持透明，露出静态兜底图防黑屏
-        textureView.setSurfaceTextureListener(this);
-        addView(textureView, new LayoutParams(
+        slotA = new VideoSlot(context);
+        slotB = new VideoSlot(context);
+        addView(slotA.view, new LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        addView(slotB.view, new LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        activeSlot = slotA;
+        slotA.load(videoPath, 0, 220, true);
     }
 
-    /** 原地切换视频源（如 idle.mp4 -> working.mp4），避免整栏重绘与黑屏闪烁。 */
-    void switchVideo(String newVideoPath, Bitmap newFallback) {
+    /** 原地双槽交叉淡入切换状态视频（默认 500ms，与 muse.ai 一致）。 */
+    void switchVideo(String newVideoPath, Bitmap newFallback, int startPosMs, int transitionMs) {
         if (newFallback != null && !newFallback.isRecycled()) {
             fallbackImage.setImageBitmap(newFallback);
         }
         if (newVideoPath == null || newVideoPath.isEmpty()) return;
-        if (newVideoPath.equals(videoPath) && mediaPlayer != null) return;
-        videoPath = newVideoPath;
-        if (surface != null) {
-            startPlayback();
+        if (newVideoPath.equals(currentVideoPath) && activeSlot != null && activeSlot.isPlayingOrPreparing()) {
+            return;
         }
+        currentVideoPath = newVideoPath;
+        int dur = transitionMs > 0 ? Math.min(transitionMs, 1500) : 500;
+
+        // 若当前槽位尚未起播，直接在当前槽位播放；否则在备用槽位预加载并交叉淡入
+        if (activeSlot == null || !activeSlot.hasRenderedFirstFrame) {
+            VideoSlot target = activeSlot != null ? activeSlot : slotA;
+            activeSlot = target;
+            pendingSlot = null;
+            target.load(newVideoPath, startPosMs, dur, true);
+            return;
+        }
+
+        VideoSlot incoming = (activeSlot == slotA) ? slotB : slotA;
+        if (pendingSlot != null && pendingSlot != activeSlot && pendingSlot != incoming) {
+            pendingSlot.releasePlayer();
+        }
+        pendingSlot = incoming;
+        incoming.view.animate().cancel();
+        incoming.view.setAlpha(0f);
+        incoming.view.bringToFront();
+        incoming.load(newVideoPath, startPosMs, dur, false);
     }
 
-    @Override
-    public void onSurfaceTextureAvailable(SurfaceTexture st, int width, int height) {
-        releaseSurface();
-        surface = new Surface(st);
-        startPlayback();
-    }
-
-    @Override
-    public void onSurfaceTextureSizeChanged(SurfaceTexture st, int width, int height) {
-        applyCenterCropTransform(width, height);
-    }
-
-    @Override
-    public boolean onSurfaceTextureDestroyed(SurfaceTexture st) {
-        releasePlayer();
-        releaseSurface();
-        return true;
-    }
-
-    @Override
-    public void onSurfaceTextureUpdated(SurfaceTexture st) {
+    private void onSlotFirstFrameRendered(VideoSlot slot, int transitionMs, boolean immediate) {
+        if (slot == activeSlot) {
+            slot.view.animate().cancel();
+            if (immediate || slot.view.getAlpha() >= 0.99f) {
+                slot.view.setAlpha(1f);
+            } else {
+                slot.view.animate().alpha(1f).setDuration(Math.min(transitionMs, 300)).start();
+            }
+            return;
+        }
+        if (slot != pendingSlot) {
+            slot.releasePlayer();
+            return;
+        }
+        final VideoSlot outgoing = activeSlot;
+        activeSlot = slot;
+        pendingSlot = null;
+        slot.view.animate().cancel();
+        slot.view.animate()
+                .alpha(1f)
+                .setDuration(transitionMs)
+                .withEndAction(() -> {
+                    if (outgoing != null && outgoing != activeSlot) {
+                        outgoing.view.animate().cancel();
+                        outgoing.view.setAlpha(0f);
+                        outgoing.releasePlayer();
+                    }
+                })
+                .start();
     }
 
     @Override
     protected void onWindowVisibilityChanged(int visibility) {
         super.onWindowVisibilityChanged(visibility);
         windowVisible = (visibility == View.VISIBLE);
-        if (mediaPlayer == null) return;
-        try {
-            if (windowVisible) {
-                if (!mediaPlayer.isPlaying()) mediaPlayer.start();
-            } else {
-                if (mediaPlayer.isPlaying()) mediaPlayer.pause();
-            }
-        } catch (Exception ignored) {
-        }
+        if (activeSlot != null) activeSlot.setWindowVisible(windowVisible);
+        if (pendingSlot != null) pendingSlot.setWindowVisible(windowVisible);
     }
 
     @Override
     protected void onDetachedFromWindow() {
-        releasePlayer();
-        releaseSurface();
+        slotA.releaseAll();
+        slotB.releaseAll();
+        pendingSlot = null;
         super.onDetachedFromWindow();
     }
 
-    private void startPlayback() {
-        releasePlayer();
-        if (surface == null || videoPath == null || videoPath.isEmpty()) return;
-        File f = new File(videoPath);
-        if (!f.exists() || f.length() <= 0) return;
+    private final class VideoSlot implements TextureView.SurfaceTextureListener {
+        final TextureView view;
+        private Surface surface;
+        private MediaPlayer player;
+        private String targetPath;
+        private int targetStartPosMs;
+        private int targetTransitionMs = 500;
+        private boolean targetImmediate;
+        private int videoWidth;
+        private int videoHeight;
+        private boolean prepared;
+        boolean hasRenderedFirstFrame;
 
-        MediaPlayer mp = new MediaPlayer();
-        try {
-            mp.setSurface(surface);
-            mp.setDataSource(videoPath);
-            mp.setLooping(true);
-            mp.setVolume(0f, 0f);
-            mp.setOnVideoSizeChangedListener((player, w, h) -> {
-                videoWidth = w;
-                videoHeight = h;
-                applyCenterCropTransform(textureView.getWidth(), textureView.getHeight());
-            });
-            mp.setOnInfoListener((player, what, extra) -> {
-                if (what == MediaPlayer.MEDIA_INFO_VIDEO_RENDERING_START) {
-                    textureView.setAlpha(1f);
+        VideoSlot(Context context) {
+            view = new TextureView(context);
+            view.setOpaque(false);
+            view.setAlpha(0f);
+            view.setSurfaceTextureListener(this);
+        }
+
+        boolean isPlayingOrPreparing() {
+            return player != null;
+        }
+
+        void load(String path, int startPosMs, int transitionMs, boolean immediate) {
+            this.targetPath = path;
+            this.targetStartPosMs = Math.max(0, startPosMs);
+            this.targetTransitionMs = transitionMs > 0 ? transitionMs : 500;
+            this.targetImmediate = immediate;
+            this.hasRenderedFirstFrame = false;
+            if (surface != null) {
+                startPlayback();
+            }
+        }
+
+        void setWindowVisible(boolean visible) {
+            if (player == null || !prepared) return;
+            try {
+                if (visible) {
+                    if (!player.isPlaying()) player.start();
+                } else {
+                    if (player.isPlaying()) player.pause();
                 }
-                return false;
-            });
-            mp.setOnPreparedListener(player -> {
-                if (player != mediaPlayer) return;
-                videoWidth = player.getVideoWidth();
-                videoHeight = player.getVideoHeight();
-                applyCenterCropTransform(textureView.getWidth(), textureView.getHeight());
-                if (windowVisible) {
+            } catch (Exception ignored) {
+            }
+        }
+
+        @Override
+        public void onSurfaceTextureAvailable(SurfaceTexture st, int width, int height) {
+            releaseSurface();
+            surface = new Surface(st);
+            if (targetPath != null && !targetPath.isEmpty()) {
+                startPlayback();
+            }
+        }
+
+        @Override
+        public void onSurfaceTextureSizeChanged(SurfaceTexture st, int width, int height) {
+            applyCenterCropTransform(width, height);
+        }
+
+        @Override
+        public boolean onSurfaceTextureDestroyed(SurfaceTexture st) {
+            releasePlayer();
+            releaseSurface();
+            return true;
+        }
+
+        @Override
+        public void onSurfaceTextureUpdated(SurfaceTexture st) {
+        }
+
+        private void startPlayback() {
+            releasePlayer();
+            if (surface == null || targetPath == null || targetPath.isEmpty()) return;
+            File f = new File(targetPath);
+            if (!f.exists() || f.length() <= 0) return;
+
+            final int startMs = targetStartPosMs;
+            final int transMs = targetTransitionMs;
+            final boolean immediate = targetImmediate;
+
+            MediaPlayer mp = new MediaPlayer();
+            try {
+                mp.setSurface(surface);
+                mp.setDataSource(targetPath);
+                mp.setLooping(true);
+                mp.setVolume(0f, 0f);
+                mp.setOnVideoSizeChangedListener((p, w, h) -> {
+                    videoWidth = w;
+                    videoHeight = h;
+                    applyCenterCropTransform(view.getWidth(), view.getHeight());
+                });
+                mp.setOnInfoListener((p, what, extra) -> {
+                    if (p == player && what == MediaPlayer.MEDIA_INFO_VIDEO_RENDERING_START) {
+                        hasRenderedFirstFrame = true;
+                        onSlotFirstFrameRendered(this, transMs, immediate);
+                    }
+                    return false;
+                });
+                mp.setOnPreparedListener(p -> {
+                    if (p != player) return;
+                    prepared = true;
+                    videoWidth = p.getVideoWidth();
+                    videoHeight = p.getVideoHeight();
+                    applyCenterCropTransform(view.getWidth(), view.getHeight());
                     try {
-                        player.start();
+                        int dur = p.getDuration();
+                        if (startMs > 50 && dur > 300) {
+                            p.seekTo(startMs % dur);
+                        }
+                        if (windowVisible) {
+                            p.start();
+                        }
                     } catch (Exception ignored) {
                     }
+                });
+                mp.setOnCompletionListener(p -> {
+                    if (p != player || !windowVisible) return;
+                    try {
+                        p.seekTo(0);
+                        p.start();
+                    } catch (Exception ignored) {
+                    }
+                });
+                mp.setOnErrorListener((p, what, extra) -> {
+                    if (p == player) {
+                        view.animate().cancel();
+                        view.setAlpha(0f);
+                        releasePlayer();
+                    }
+                    return true;
+                });
+                player = mp;
+                mp.prepareAsync();
+            } catch (Exception e) {
+                try {
+                    mp.release();
+                } catch (Exception ignored) {
                 }
-            });
-            mp.setOnErrorListener((player, what, extra) -> {
-                textureView.setAlpha(0f);
-                releasePlayer();
-                return true;
-            });
-            mediaPlayer = mp;
-            mp.prepareAsync();
-        } catch (Exception e) {
-            try {
-                mp.release();
-            } catch (Exception ignored) {
-            }
-            textureView.setAlpha(0f);
-        }
-    }
-
-    private void applyCenterCropTransform(int viewW, int viewH) {
-        if (viewW <= 0 || viewH <= 0 || videoWidth <= 0 || videoHeight <= 0) return;
-        float viewRatio = (float) viewW / viewH;
-        float videoRatio = (float) videoWidth / videoHeight;
-        float scaleX = 1f;
-        float scaleY = 1f;
-        if (videoRatio > viewRatio) {
-            scaleX = videoRatio / viewRatio;
-        } else {
-            scaleY = viewRatio / videoRatio;
-        }
-        Matrix m = new Matrix();
-        m.setScale(scaleX, scaleY, viewW / 2f, viewH / 2f);
-        textureView.setTransform(m);
-    }
-
-    private void releasePlayer() {
-        MediaPlayer mp = mediaPlayer;
-        mediaPlayer = null;
-        if (mp != null) {
-            try {
-                mp.setSurface(null);
-            } catch (Exception ignored) {
-            }
-            try {
-                mp.stop();
-            } catch (Exception ignored) {
-            }
-            try {
-                mp.release();
-            } catch (Exception ignored) {
+                view.setAlpha(0f);
             }
         }
-    }
 
-    private void releaseSurface() {
-        Surface s = surface;
-        surface = null;
-        if (s != null) {
-            try {
-                s.release();
-            } catch (Exception ignored) {
+        private void applyCenterCropTransform(int viewW, int viewH) {
+            if (viewW <= 0 || viewH <= 0 || videoWidth <= 0 || videoHeight <= 0) return;
+            float viewRatio = (float) viewW / viewH;
+            float videoRatio = (float) videoWidth / videoHeight;
+            float scaleX = 1f;
+            float scaleY = 1f;
+            if (videoRatio > viewRatio) {
+                scaleX = videoRatio / viewRatio;
+            } else {
+                scaleY = viewRatio / videoRatio;
             }
+            Matrix m = new Matrix();
+            m.setScale(scaleX, scaleY, viewW / 2f, viewH / 2f);
+            view.setTransform(m);
+        }
+
+        void releasePlayer() {
+            prepared = false;
+            hasRenderedFirstFrame = false;
+            MediaPlayer mp = player;
+            player = null;
+            if (mp != null) {
+                try {
+                    mp.setSurface(null);
+                } catch (Exception ignored) {
+                }
+                try {
+                    mp.stop();
+                } catch (Exception ignored) {
+                }
+                try {
+                    mp.release();
+                } catch (Exception ignored) {
+                }
+            }
+        }
+
+        void releaseSurface() {
+            Surface s = surface;
+            surface = null;
+            if (s != null) {
+                try {
+                    s.release();
+                } catch (Exception ignored) {
+                }
+            }
+        }
+
+        void releaseAll() {
+            view.animate().cancel();
+            releasePlayer();
+            releaseSurface();
         }
     }
 }
