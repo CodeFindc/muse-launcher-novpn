@@ -216,6 +216,14 @@ public final class LibboxEngine implements BridgeEngine {
             if (ret.isInterface() && ret.getSimpleName().endsWith("Iterator")) {
                 return createSafeProxy(ret, label + "." + ret.getSimpleName());
             }
+            // sing-box v1.14 service.go 在 err==nil 时直接解引用 ConnectionOwner / PlatformUser 字段，不能返回 null
+            if ("findConnectionOwner".equals(name) || "lookupUser".equals(name)) {
+                try {
+                    return ret.getDeclaredConstructor().newInstance();
+                } catch (Throwable ignored) {
+                    throw new UnsupportedOperationException(name + " not supported in no-VPN mode");
+                }
+            }
             return null;
         };
         return Proxy.newProxyInstance(
