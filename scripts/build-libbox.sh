@@ -8,7 +8,7 @@ set -euo pipefail
 
 SING_BOX_VERSION="${SING_BOX_VERSION:-v1.14.9}"
 TARGETS="${TARGETS:-android/arm64}"
-TAGS="with_gvisor,with_quic,with_dhcp,with_wireguard,with_utls,with_acme,with_clash_api,badlinkname,tfogo_checklinkname0"
+TAGS="with_gvisor,with_quic,with_wireguard,with_utls,with_clash_api,with_tailscale,ts_omit_logtail,ts_omit_ssh,ts_omit_drive,ts_omit_taildrop,ts_omit_webclient,ts_omit_doctor,ts_omit_capture,ts_omit_kube,ts_omit_aws,ts_omit_synology,ts_omit_bird,with_usbip,with_openvpn,with_openconnect,badlinkname,tfogo_checklinkname0"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -33,7 +33,10 @@ else
 fi
 gomobile init
 
-echo "==> Building libbox.aar (${SING_BOX_VERSION}, targets=${TARGETS}, tags=${TAGS})..."
+VERSION_NUM="${SING_BOX_VERSION#v}"
+LDFLAGS="-X github.com/sagernet/sing-box/constant.Version=${VERSION_NUM} -X runtime.godebugDefault=multipathtcp=0,tlssha1=1 -checklinkname=0 -s -w -buildid="
+
+echo "==> Building libbox.aar (${SING_BOX_VERSION}, targets=${TARGETS})..."
 gomobile bind -v \
   -androidapi 29 \
   -target="${TARGETS}" \
@@ -42,7 +45,7 @@ gomobile bind -v \
   -tags="${TAGS}" \
   -trimpath \
   -buildvcs=false \
-  -ldflags="-s -w -buildid=" \
+  -ldflags="${LDFLAGS}" \
   -o "${OUT_DIR}/libbox.aar" \
   ./experimental/libbox
 
