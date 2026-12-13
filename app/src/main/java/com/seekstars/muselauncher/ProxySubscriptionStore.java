@@ -51,8 +51,11 @@ public class ProxySubscriptionStore {
     private void load() {
         subscriptions.clear();
         nodes.clear();
-        String subsJson = prefs.getString(KEY_SUBS, "[]");
-        String nodesJson = prefs.getString(KEY_NODES, "[]");
+        // 支持整块加密（新格式：1次 AES/GCM）并向下兼容旧版逐条加密格式
+        String subsJson = decryptIfNeeded(prefs.getString(KEY_SUBS, "[]"));
+        String nodesJson = decryptIfNeeded(prefs.getString(KEY_NODES, "[]"));
+        if (subsJson.isEmpty()) subsJson = "[]";
+        if (nodesJson.isEmpty()) nodesJson = "[]";
         try {
             JSONArray arr = new JSONArray(subsJson);
             for (int i = 0; i < arr.length(); i++) {
@@ -101,7 +104,7 @@ public class ProxySubscriptionStore {
                 JSONObject o = new JSONObject();
                 o.put("id", s.id);
                 o.put("name", s.name);
-                o.put("url", encryptSensitive(s.url));
+                o.put("url", s.url);
                 o.put("updatedAtMs", s.updatedAtMs);
                 o.put("nodeCount", s.nodeCount);
                 o.put("format", s.format);
@@ -117,12 +120,13 @@ public class ProxySubscriptionStore {
                 o.put("protocol", n.protocol);
                 o.put("server", n.server);
                 o.put("port", n.port);
-                o.put("rawUri", encryptSensitive(n.rawUri));
+                o.put("rawUri", n.rawUri);
                 nodeArr.put(o);
             }
+            // 整块 AES/GCM 加密（仅 2 次加解密，避免 200+ 节点逐条走硬件 Keystore 造成主线程卡死）
             Map<String, Object> vals = new HashMap<>();
-            vals.put(KEY_SUBS, subArr.toString());
-            vals.put(KEY_NODES, nodeArr.toString());
+            vals.put(KEY_SUBS, encryptSensitive(subArr.toString()));
+            vals.put(KEY_NODES, encryptSensitive(nodeArr.toString()));
             return prefs.commitAll(vals);
         } catch (Exception e) {
             return false;

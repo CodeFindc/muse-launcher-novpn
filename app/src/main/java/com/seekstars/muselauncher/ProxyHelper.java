@@ -1,5 +1,7 @@
 package com.seekstars.muselauncher;
 
+import android.os.Handler;
+import android.os.Looper;
 import android.util.Log;
 
 import androidx.webkit.ProxyConfig;
@@ -21,6 +23,27 @@ public class ProxyHelper {
 
     private static ProxyController controller;
     private static final Executor EXEC = Runnable::run;
+    private static volatile Handler mainHandler;
+
+    private static void postMain(Runnable r) {
+        if (r == null) return;
+        try {
+            Handler h = mainHandler;
+            if (h == null) {
+                Looper looper = Looper.getMainLooper();
+                if (looper != null) {
+                    h = new Handler(looper);
+                    mainHandler = h;
+                }
+            }
+            if (h != null) {
+                h.post(r);
+                return;
+            }
+        } catch (Throwable ignored) {
+        }
+        r.run();
+    }
     /** 记录最近一次已下发给 ProxyController 的归一化值，避免 onResume 重复重置网络栈 */
     private static String lastApplied;
     /** 最近一次应用代理的账号 id（-1 表示未指定账号的通用调用） */
@@ -34,61 +57,101 @@ public class ProxyHelper {
     }
 
     public static void apply(String proxy) {
-        applyForAccount(-1L, proxy);
+        applyForAccount(-1L, proxy, null);
+    }
+
+    public static void apply(String proxy, Runnable onApplied) {
+        applyForAccount(-1L, proxy, onApplied);
+    }
+
+    public static void applyForAccount(long accountId, String proxy) {
+        applyForAccount(accountId, proxy, null);
     }
 
     /**
      * 按账号应用代理：先设代理，再由调用方加载/激活该账号的 WebView。
-     * 若代理是 VLESS/Trojan/SS/Hy2/VMess/TUIC/sing-box 协议，则先通过本地 SingBoxBridge
-     * 建立无 VPN 本地回环代理，再把 127.0.0.1:<port> 下发给 WebView ProxyController。
-     * 记一条脱敏日志（账号 id + 协议/主机/端口，绝不含账密/UUID/密钥）。
+     * 若代理是 VLESS/Trojan/SS/Hy2/VMess/TUIC/AnyTLS/sing-box 协议：
+     * - 同节点已在运行时 0ms 立即下发 ProxyController；
+     * - 否则通过 SingBoxBridge 2MB 栈专用后台线程启动/热重载后再回主线程下发，绝不阻塞或撑爆主线程。
      */
-    public static void applyForAccount(long accountId, String proxy) {
-        if (!supported()) return;
+    public static void applyForAccount(long accountId, String proxy, Runnable onApplied) {
+        if (!supported()) {
+            if (onApplied != null) onApplied.run();
+            return;
+        }
         String trimmed = proxy == null ? "" : proxy.trim();
         String target = trimmed.isEmpty() ? "" : normalize(trimmed);
         if (target.equals(lastApplied) && accountId == lastAppliedAccountId) {
             if (!ProxyUriParser.isBridgeProtocol(target)
-                    || !SingBoxBridge.getActiveLocalProxyUrl().isEmpty()) {
+                    || SingBoxBridge.peekRunningLocalProxyUrl(target) != null) {
+                if (onApplied != null) onApplied.run();
                 return;
             }
         }
         try {
             if (controller == null) controller = ProxyController.getInstance();
             if (target.isEmpty()) {
-                SingBoxBridge.stop();
+                SingBoxBridge.stopAsync();
                 controller.clearProxyOverride(EXEC, () -> {
+                    if (onApplied != null) postMain(onApplied);
                 });
                 lastApplied = "";
+                lastAppliedAccountId = accountId;
+                Log.i("MuseProxy", "apply id=" + accountId + " proxy=(direct)");
             } else if (ProxyUriParser.isBridgeProtocol(target)) {
-                String localProxy = SingBoxBridge.ensureStarted(target);
-                if (localProxy == null || localProxy.isEmpty()) {
-                    Log.w("MuseProxy", "bridge unavailable for id=" + accountId
-                            + " err=" + SingBoxBridge.getLastError());
-                    controller.clearProxyOverride(EXEC, () -> {
-                    });
-                    lastApplied = "";
+                String cachedLocal = SingBoxBridge.peekRunningLocalProxyUrl(target);
+                if (cachedLocal != null) {
+                    applyLocalBridgeOverride(accountId, target, cachedLocal, onApplied);
                 } else {
-                    ProxyConfig config = new ProxyConfig.Builder()
-                            .addProxyRule(localProxy)
-                            .build();
-                    controller.setProxyOverride(config, EXEC, () -> {
-                    });
-                    lastApplied = target;
+                    SingBoxBridge.ensureStartedAsync(target, (localProxy, err) -> postMain(() -> {
+                        if (localProxy == null || localProxy.isEmpty()) {
+                            Log.w("MuseProxy", "bridge unavailable for id=" + accountId + " err=" + err);
+                            try {
+                                controller.clearProxyOverride(EXEC, () -> {
+                                    if (onApplied != null) postMain(onApplied);
+                                });
+                            } catch (Throwable ignored) {
+                                if (onApplied != null) onApplied.run();
+                            }
+                            lastApplied = "";
+                            lastAppliedAccountId = accountId;
+                        } else {
+                            applyLocalBridgeOverride(accountId, target, localProxy, onApplied);
+                        }
+                    }));
                 }
             } else {
-                SingBoxBridge.stop();
+                SingBoxBridge.stopAsync();
                 ProxyConfig config = new ProxyConfig.Builder()
                         .addProxyRule(target)
                         .addDirect()
                         .build();
                 controller.setProxyOverride(config, EXEC, () -> {
+                    if (onApplied != null) postMain(onApplied);
                 });
                 lastApplied = target;
+                lastAppliedAccountId = accountId;
+                Log.i("MuseProxy", "apply id=" + accountId + " proxy=" + sanitizeForLog(target));
             }
+        } catch (Throwable ignored) {
+            if (onApplied != null) onApplied.run();
+        }
+    }
+
+    private static void applyLocalBridgeOverride(long accountId, String target, String localProxy, Runnable onApplied) {
+        try {
+            if (controller == null) controller = ProxyController.getInstance();
+            ProxyConfig config = new ProxyConfig.Builder()
+                    .addProxyRule(localProxy)
+                    .build();
+            controller.setProxyOverride(config, EXEC, () -> {
+                if (onApplied != null) postMain(onApplied);
+            });
+            lastApplied = target;
             lastAppliedAccountId = accountId;
             Log.i("MuseProxy", "apply id=" + accountId + " proxy=" + sanitizeForLog(target));
         } catch (Throwable ignored) {
+            if (onApplied != null) onApplied.run();
         }
     }
 

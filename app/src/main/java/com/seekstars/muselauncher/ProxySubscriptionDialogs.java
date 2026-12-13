@@ -3,6 +3,9 @@ package com.seekstars.muselauncher;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.graphics.Typeface;
+import android.graphics.drawable.ColorDrawable;
+import android.os.Handler;
+import android.os.Looper;
 import android.text.Editable;
 import android.text.InputType;
 import android.text.TextUtils;
@@ -11,9 +14,11 @@ import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
+import android.widget.BaseAdapter;
 import android.widget.EditText;
 import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
+import android.widget.ListView;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
@@ -21,6 +26,7 @@ import android.widget.Toast;
 import androidx.core.content.ContextCompat;
 
 import java.text.SimpleDateFormat;
+import java.util.ArrayList;
 import java.util.Date;
 import java.util.HashMap;
 import java.util.List;
@@ -60,12 +66,39 @@ public final class ProxySubscriptionDialogs {
 
         TextView btnAdd = makePillButton(activity, activity.getString(R.string.sub_btn_add), true);
         TextView btnRefreshAll = makePillButton(activity, activity.getString(R.string.sub_btn_refresh_all), false);
+        TextView btnCrashLog = makePillButton(activity, "日志", false);
         LinearLayout.LayoutParams lpRefresh = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         lpRefresh.leftMargin = dp(activity, 8);
         btnRefreshAll.setLayoutParams(lpRefresh);
+        LinearLayout.LayoutParams lpLog = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lpLog.leftMargin = dp(activity, 8);
+        btnCrashLog.setLayoutParams(lpLog);
+        btnCrashLog.setOnClickListener(v -> {
+            String report = CrashLogHelper.readCombinedReport(activity);
+            if (report.isEmpty()) {
+                Toast.makeText(activity, "暂无崩溃或内核错误日志", Toast.LENGTH_SHORT).show();
+                return;
+            }
+            new AlertDialog.Builder(activity)
+                    .setTitle("内核 / 崩溃诊断日志")
+                    .setMessage(report)
+                    .setPositiveButton("复制", (d, w) -> {
+                        android.content.ClipboardManager cm =
+                                (android.content.ClipboardManager) activity.getSystemService(android.content.Context.CLIPBOARD_SERVICE);
+                        if (cm != null) {
+                            cm.setPrimaryClip(android.content.ClipData.newPlainText("muse-crash-log", report));
+                            Toast.makeText(activity, "已复制到剪贴板", Toast.LENGTH_SHORT).show();
+                        }
+                    })
+                    .setNeutralButton("清空", (d, w) -> CrashLogHelper.clear(activity))
+                    .setNegativeButton(R.string.gs_done, null)
+                    .show();
+        });
         topBar.addView(btnAdd);
         topBar.addView(btnRefreshAll);
+        topBar.addView(btnCrashLog);
         root.addView(topBar);
 
         // 内核状态提示
@@ -425,15 +458,105 @@ public final class ProxySubscriptionDialogs {
         countLabel.setPadding(0, 0, 0, dp(activity, 6));
         root.addView(countLabel);
 
-        // 节点列表
-        ScrollView listScroll = new ScrollView(activity);
-        LinearLayout listBox = new LinearLayout(activity);
-        listBox.setOrientation(LinearLayout.VERTICAL);
-        listScroll.addView(listBox);
-        root.addView(listScroll, new LinearLayout.LayoutParams(
+        // 节点列表（ListView 视图复用，支持上千节点零卡顿）
+        TextView emptyView = new TextView(activity);
+        emptyView.setTextColor(ContextCompat.getColor(activity, R.color.text_muted));
+        emptyView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
+        emptyView.setPadding(0, dp(activity, 24), 0, dp(activity, 24));
+        emptyView.setGravity(Gravity.CENTER);
+        emptyView.setVisibility(View.GONE);
+        root.addView(emptyView);
+
+        final List<ProxyNode> displayedNodes = new ArrayList<>();
+        final Map<String, String> subNameMap = new HashMap<>();
+
+        BaseAdapter adapter = new BaseAdapter() {
+            @Override public int getCount() { return displayedNodes.size(); }
+            @Override public ProxyNode getItem(int position) { return displayedNodes.get(position); }
+            @Override public long getItemId(int position) { return position; }
+
+            @Override
+            public View getView(int position, View convertView, ViewGroup parent) {
+                LinearLayout item;
+                TextView badge;
+                TextView nameTv;
+                TextView epTv;
+                if (convertView instanceof LinearLayout && convertView.getTag() instanceof TextView[]) {
+                    item = (LinearLayout) convertView;
+                    TextView[] views = (TextView[]) convertView.getTag();
+                    badge = views[0];
+                    nameTv = views[1];
+                    epTv = views[2];
+                } else {
+                    item = new LinearLayout(activity);
+                    item.setOrientation(LinearLayout.HORIZONTAL);
+                    item.setGravity(Gravity.CENTER_VERTICAL);
+                    item.setBackground(ContextCompat.getDrawable(activity, R.drawable.bg_card));
+                    int ip = dp(activity, 10);
+                    item.setPadding(ip, dp(activity, 8), ip, dp(activity, 8));
+
+                    badge = new TextView(activity);
+                    badge.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
+                    badge.setTypeface(null, Typeface.BOLD);
+                    badge.setTextColor(ContextCompat.getColor(activity, R.color.blue));
+                    badge.setBackground(ContextCompat.getDrawable(activity, R.drawable.bg_editbtn));
+                    badge.setPadding(dp(activity, 6), dp(activity, 3), dp(activity, 6), dp(activity, 3));
+                    item.addView(badge);
+
+                    LinearLayout textCol = new LinearLayout(activity);
+                    textCol.setOrientation(LinearLayout.VERTICAL);
+                    LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(
+                            0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+                    tlp.leftMargin = dp(activity, 8);
+                    textCol.setLayoutParams(tlp);
+
+                    nameTv = new TextView(activity);
+                    nameTv.setTextColor(ContextCompat.getColor(activity, R.color.text_primary));
+                    nameTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
+                    nameTv.setTypeface(null, Typeface.BOLD);
+                    nameTv.setMaxLines(1);
+                    nameTv.setEllipsize(TextUtils.TruncateAt.END);
+                    textCol.addView(nameTv);
+
+                    epTv = new TextView(activity);
+                    epTv.setTextColor(ContextCompat.getColor(activity, R.color.text_muted));
+                    epTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
+                    epTv.setMaxLines(1);
+                    epTv.setEllipsize(TextUtils.TruncateAt.END);
+                    textCol.addView(epTv);
+
+                    item.addView(textCol);
+                    item.setTag(new TextView[]{badge, nameTv, epTv});
+                }
+
+                ProxyNode node = displayedNodes.get(position);
+                badge.setText(node.protocolDisplayLabel());
+                nameTv.setText(node.displayName());
+                String subName = subNameMap.get(node.subscriptionId);
+                String ep = node.endpointSummary();
+                String subText = subName != null && !subName.isEmpty()
+                        ? (ep.isEmpty() ? subName : ep + " · " + subName)
+                        : ep;
+                if (subText.isEmpty()) {
+                    epTv.setVisibility(View.GONE);
+                } else {
+                    epTv.setText(subText);
+                    epTv.setVisibility(View.VISIBLE);
+                }
+                return item;
+            }
+        };
+
+        ListView listView = new ListView(activity);
+        listView.setAdapter(adapter);
+        listView.setDivider(new ColorDrawable(0x00000000));
+        listView.setDividerHeight(dp(activity, 6));
+        listView.setSelector(android.R.color.transparent);
+        root.addView(listView, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(activity, 320)));
 
         final String[] activeSubId = {""};
+        final Handler debounceHandler = new Handler(Looper.getMainLooper());
 
         AlertDialog dialog = new AlertDialog.Builder(activity)
                 .setTitle(R.string.sub_picker_title)
@@ -442,19 +565,45 @@ public final class ProxySubscriptionDialogs {
                 .setNegativeButton(R.string.btn_cancel, null)
                 .create();
 
-        Runnable[] refreshUi = new Runnable[1];
-        refreshUi[0] = () -> {
+        listView.setOnItemClickListener((parent, view, position, id) -> {
+            if (position < 0 || position >= displayedNodes.size()) return;
+            ProxyNode picked = displayedNodes.get(position);
+            dialog.dismiss();
+            if (callback != null) callback.onNodePicked(picked);
+        });
+
+        Runnable refreshListOnly = () -> {
+            String query = searchInput.getText().toString();
+            List<ProxyNode> matched = subStore.searchNodes(query, activeSubId[0]);
+            countLabel.setText(activity.getString(R.string.sub_picker_count_fmt,
+                    matched.size(), subStore.totalNodeCount()));
+            displayedNodes.clear();
+            displayedNodes.addAll(matched);
+            adapter.notifyDataSetChanged();
+            if (matched.isEmpty()) {
+                emptyView.setText(subStore.totalNodeCount() == 0
+                        ? R.string.sub_picker_empty_no_subs
+                        : R.string.sub_picker_empty_no_match);
+                emptyView.setVisibility(View.VISIBLE);
+                listView.setVisibility(View.GONE);
+            } else {
+                emptyView.setVisibility(View.GONE);
+                listView.setVisibility(View.VISIBLE);
+            }
+        };
+
+        Runnable[] refreshAll = new Runnable[1];
+        refreshAll[0] = () -> {
             List<ProxySubscription> subs = subStore.allSubscriptions();
-            Map<String, String> subNameMap = new HashMap<>();
+            subNameMap.clear();
             for (ProxySubscription s : subs) subNameMap.put(s.id, s.name);
 
-            // 渲染订阅筛选 Chips
             chipRow.removeAllViews();
             TextView allChip = makePillButton(activity, activity.getString(R.string.sub_filter_all),
                     activeSubId[0].isEmpty());
             allChip.setOnClickListener(v -> {
                 activeSubId[0] = "";
-                refreshUi[0].run();
+                refreshAll[0].run();
             });
             chipRow.addView(allChip);
             for (ProxySubscription s : subs) {
@@ -466,109 +615,30 @@ public final class ProxySubscriptionDialogs {
                 c.setLayoutParams(lp);
                 c.setOnClickListener(v -> {
                     activeSubId[0] = s.id;
-                    refreshUi[0].run();
+                    refreshAll[0].run();
                 });
                 chipRow.addView(c);
             }
-
-            // 渲染匹配节点列表
-            String query = searchInput.getText().toString();
-            List<ProxyNode> matched = subStore.searchNodes(query, activeSubId[0]);
-            countLabel.setText(activity.getString(R.string.sub_picker_count_fmt,
-                    matched.size(), subStore.totalNodeCount()));
-            listBox.removeAllViews();
-
-            if (matched.isEmpty()) {
-                TextView empty = new TextView(activity);
-                empty.setText(subStore.totalNodeCount() == 0
-                        ? R.string.sub_picker_empty_no_subs
-                        : R.string.sub_picker_empty_no_match);
-                empty.setTextColor(ContextCompat.getColor(activity, R.color.text_muted));
-                empty.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
-                empty.setPadding(0, dp(activity, 24), 0, dp(activity, 24));
-                empty.setGravity(Gravity.CENTER);
-                listBox.addView(empty);
-                return;
-            }
-
-            int maxRender = Math.min(matched.size(), 200);
-            for (int i = 0; i < maxRender; i++) {
-                ProxyNode node = matched.get(i);
-                LinearLayout item = new LinearLayout(activity);
-                item.setOrientation(LinearLayout.HORIZONTAL);
-                item.setGravity(Gravity.CENTER_VERTICAL);
-                item.setBackground(ContextCompat.getDrawable(activity, R.drawable.bg_card));
-                int ip = dp(activity, 10);
-                item.setPadding(ip, dp(activity, 8), ip, dp(activity, 8));
-                LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-                ilp.bottomMargin = dp(activity, 6);
-                item.setLayoutParams(ilp);
-
-                TextView badge = new TextView(activity);
-                badge.setText(node.protocolDisplayLabel());
-                badge.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
-                badge.setTypeface(null, Typeface.BOLD);
-                badge.setTextColor(ContextCompat.getColor(activity, R.color.blue));
-                badge.setBackground(ContextCompat.getDrawable(activity, R.drawable.bg_editbtn));
-                badge.setPadding(dp(activity, 6), dp(activity, 3), dp(activity, 6), dp(activity, 3));
-                item.addView(badge);
-
-                LinearLayout textCol = new LinearLayout(activity);
-                textCol.setOrientation(LinearLayout.VERTICAL);
-                LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(
-                        0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-                tlp.leftMargin = dp(activity, 8);
-                textCol.setLayoutParams(tlp);
-
-                TextView nameTv = new TextView(activity);
-                nameTv.setText(node.displayName());
-                nameTv.setTextColor(ContextCompat.getColor(activity, R.color.text_primary));
-                nameTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
-                nameTv.setTypeface(null, Typeface.BOLD);
-                nameTv.setMaxLines(1);
-                nameTv.setEllipsize(TextUtils.TruncateAt.END);
-                textCol.addView(nameTv);
-
-                String subName = subNameMap.get(node.subscriptionId);
-                String ep = node.endpointSummary();
-                String subText = subName != null && !subName.isEmpty()
-                        ? (ep.isEmpty() ? subName : ep + " · " + subName)
-                        : ep;
-                if (!subText.isEmpty()) {
-                    TextView epTv = new TextView(activity);
-                    epTv.setText(subText);
-                    epTv.setTextColor(ContextCompat.getColor(activity, R.color.text_muted));
-                    epTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
-                    epTv.setMaxLines(1);
-                    epTv.setEllipsize(TextUtils.TruncateAt.END);
-                    textCol.addView(epTv);
-                }
-                item.addView(textCol);
-
-                item.setOnClickListener(v -> {
-                    dialog.dismiss();
-                    if (callback != null) callback.onNodePicked(node);
-                });
-                listBox.addView(item);
-            }
+            refreshListOnly.run();
         };
 
         searchInput.addTextChangedListener(new TextWatcher() {
             @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
             @Override public void onTextChanged(CharSequence s, int start, int before, int count) {}
             @Override public void afterTextChanged(Editable s) {
-                refreshUi[0].run();
+                debounceHandler.removeCallbacks(refreshListOnly);
+                debounceHandler.postDelayed(refreshListOnly, 150L);
             }
         });
 
+        dialog.setOnDismissListener(d -> debounceHandler.removeCallbacksAndMessages(null));
         dialog.setOnShowListener(di -> dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener(v ->
                 showManageDialog(activity, subStore, accountsStore, currentProxy, () -> {
                     subStore.reload();
-                    refreshUi[0].run();
+                    refreshAll[0].run();
                 })));
 
-        refreshUi[0].run();
+        refreshAll[0].run();
         dialog.show();
     }
 

@@ -394,6 +394,7 @@ public class MainActivity extends AppCompatActivity {
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
+        CrashLogHelper.install(this);
         SingBoxBridge.init(this);
         store = new AccountsStore(this);
         darkTheme = store.isDarkTheme();
@@ -1082,8 +1083,7 @@ public class MainActivity extends AppCompatActivity {
         TextView gsSubSummary = content.findViewById(R.id.gsSubSummary);
         TextView gsBtnSubManage = content.findViewById(R.id.gsBtnSubManage);
         ProxySubscriptionStore subStore = new ProxySubscriptionStore(this);
-        Runnable refreshSubSummary = () -> {
-            subStore.reload();
+        Runnable updateSubSummaryView = () -> {
             int subCnt = subStore.allSubscriptions().size();
             int nodeCnt = subStore.totalNodeCount();
             if (gsSubSummary != null) {
@@ -1092,14 +1092,15 @@ public class MainActivity extends AppCompatActivity {
                         : getString(R.string.gs_sub_sub_empty));
             }
         };
-        refreshSubSummary.run();
+        updateSubSummaryView.run();
         if (gsBtnSubManage != null) {
             gsBtnSubManage.setOnClickListener(v -> {
                 Account curAcct = store.findById(store.getCurrentId());
                 String curProxy = curAcct != null ? curAcct.proxy : "";
                 ProxySubscriptionDialogs.showManageDialog(
                         this, subStore, store, curProxy, () -> {
-                            refreshSubSummary.run();
+                            subStore.reload();
+                            updateSubSummaryView.run();
                             Account latest = store.findById(store.getCurrentId());
                             if (latest != null) ProxyHelper.applyForAccount(latest.id, latest.proxy);
                         });

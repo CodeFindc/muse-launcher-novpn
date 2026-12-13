@@ -37,30 +37,41 @@ public class ProxyCrypto {
         SecretKey getOrCreateKey() throws Exception;
     }
 
-    /** 默认：Android Keystore 里的 AES 密钥（不存在则生成）。 */
+    /** 默认：Android Keystore 里的 AES 密钥（不存在则生成，进程内缓存避免反复走硬件 TEE IPC）。 */
     public static final class KeystoreKeyProvider implements KeyProvider {
+        private static volatile SecretKey cachedKey;
+
         @Override
         public SecretKey getOrCreateKey() throws Exception {
-            KeyStore ks = KeyStore.getInstance(ANDROID_KEYSTORE);
-            ks.load(null);
-            if (ks.containsAlias(KEY_ALIAS)) {
-                java.security.Key key = ks.getKey(KEY_ALIAS, null);
-                if (key instanceof SecretKey) return (SecretKey) key;
+            SecretKey hit = cachedKey;
+            if (hit != null) return hit;
+            synchronized (KeystoreKeyProvider.class) {
+                if (cachedKey != null) return cachedKey;
+                KeyStore ks = KeyStore.getInstance(ANDROID_KEYSTORE);
+                ks.load(null);
+                if (ks.containsAlias(KEY_ALIAS)) {
+                    java.security.Key key = ks.getKey(KEY_ALIAS, null);
+                    if (key instanceof SecretKey) {
+                        cachedKey = (SecretKey) key;
+                        return cachedKey;
+                    }
+                }
+                KeyGenerator gen = KeyGenerator.getInstance(
+                        "AES", ANDROID_KEYSTORE);
+                android.security.keystore.KeyGenParameterSpec spec =
+                        new android.security.keystore.KeyGenParameterSpec.Builder(
+                                KEY_ALIAS,
+                                android.security.keystore.KeyProperties.PURPOSE_ENCRYPT
+                                        | android.security.keystore.KeyProperties.PURPOSE_DECRYPT)
+                                .setBlockModes(android.security.keystore.KeyProperties.BLOCK_MODE_GCM)
+                                .setEncryptionPaddings(
+                                        android.security.keystore.KeyProperties.ENCRYPTION_PADDING_NONE)
+                                .setRandomizedEncryptionRequired(true)
+                                .build();
+                gen.init(spec);
+                cachedKey = gen.generateKey();
+                return cachedKey;
             }
-            KeyGenerator gen = KeyGenerator.getInstance(
-                    "AES", ANDROID_KEYSTORE);
-            android.security.keystore.KeyGenParameterSpec spec =
-                    new android.security.keystore.KeyGenParameterSpec.Builder(
-                            KEY_ALIAS,
-                            android.security.keystore.KeyProperties.PURPOSE_ENCRYPT
-                                    | android.security.keystore.KeyProperties.PURPOSE_DECRYPT)
-                            .setBlockModes(android.security.keystore.KeyProperties.BLOCK_MODE_GCM)
-                            .setEncryptionPaddings(
-                                    android.security.keystore.KeyProperties.ENCRYPTION_PADDING_NONE)
-                            .setRandomizedEncryptionRequired(true)
-                            .build();
-            gen.init(spec);
-            return gen.generateKey();
         }
     }
 

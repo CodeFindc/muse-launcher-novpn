@@ -7,19 +7,33 @@ import java.io.File;
 import java.io.IOException;
 import java.net.InetAddress;
 import java.net.ServerSocket;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * 本地 sing-box 无 VPN 桥接管理器（单例，线程安全）。
  *
  * 职责：
- * - 接管 vless://、trojan://、ss://、hy2://、vmess://、tuic://、singbox:// 等协议；
- * - 动态分配 127.0.0.1 空闲端口，生成无 TUN 的 sing-box 配置并启动本地 mixed 代理；
- * - 命中相同节点时零重启复用；切回普通代理/直连时自动停机释放资源；
+ * - 接管 vless://、trojan://、ss://、hy2://、vmess://、tuic://、anytls://、singbox:// 等协议；
+ * - 使用 2MB 大栈空间专用后台线程执行 libbox 启动/重载/停机，绝不阻塞或撑爆 Android 主线程栈；
+ * - 命中相同节点时 0ms 零重启直接复用；切回普通代理/直连时自动停机释放资源；
  * - 支持测试环境注入自定义 BridgeEngine，无需原生 .so 即可单元测试。
  */
 public final class SingBoxBridge {
 
+    public interface StartCallback {
+        void onResult(String localProxyUrl, String error);
+    }
+
     private static final String TAG = "MuseSingBoxBridge";
+    private static final long WORKER_STACK_BYTES = 2L * 1024 * 1024;
+    private static final AtomicInteger GENERATION = new AtomicInteger(0);
+    private static final ExecutorService WORKER = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(null, r, "singbox-worker", WORKER_STACK_BYTES);
+        t.setDaemon(true);
+        return t;
+    });
 
     private static volatile File baseDir;
     private static volatile File workDir;
@@ -65,6 +79,40 @@ public final class SingBoxBridge {
             return "http://127.0.0.1:" + activeLocalPort;
         }
         return "";
+    }
+
+    /** 若当前已在运行完全相同的节点，立即返回本地代理地址（0ms，不阻塞）；否则返回 null。 */
+    public static synchronized String peekRunningLocalProxyUrl(String proxyUri) {
+        if (proxyUri == null || proxyUri.trim().isEmpty()) return null;
+        if (proxyUri.trim().equals(activeNodeUri) && activeLocalPort > 0
+                && engine != null && engine.isRunning()) {
+            return "http://127.0.0.1:" + activeLocalPort;
+        }
+        return null;
+    }
+
+    /** 在 2MB 栈专用后台线程异步启动/重载节点，按代次丢弃过期回调。 */
+    public static void ensureStartedAsync(String proxyUri, StartCallback callback) {
+        String cached = peekRunningLocalProxyUrl(proxyUri);
+        if (cached != null) {
+            if (callback != null) callback.onResult(cached, "");
+            return;
+        }
+        final int gen = GENERATION.incrementAndGet();
+        WORKER.execute(() -> {
+            if (gen != GENERATION.get()) return;
+            String url = ensureStarted(proxyUri);
+            if (gen != GENERATION.get()) return;
+            if (callback != null) {
+                callback.onResult(url, url == null ? getLastError() : "");
+            }
+        });
+    }
+
+    /** 异步停止本地桥接（不阻塞主线程）。 */
+    public static void stopAsync() {
+        GENERATION.incrementAndGet();
+        WORKER.execute(SingBoxBridge::stop);
     }
 
     /**

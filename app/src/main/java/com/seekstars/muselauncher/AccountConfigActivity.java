@@ -82,6 +82,8 @@ public class AccountConfigActivity extends AppCompatActivity {
     private WebView testWebView;
     private boolean testing = false;
     private boolean detecting = false;
+    private boolean didTestProxy = false;
+    private boolean didSaveConfig = false;
     /** 测活两阶段：generate_204 通过后，第二阶段在同一 WebView 加载出口 IP 查询页 */
     private boolean ipLookupStage = false;
     /** proxy_save 调试模式：测活通过后自动入库（免触摸配置代理） */
@@ -253,10 +255,13 @@ public class AccountConfigActivity extends AppCompatActivity {
             testWebView = null;
         }
         handler.removeCallbacksAndMessages(null);
-        // 恢复当前账号的代理（测活时临时改过全局代理）
-        Account cur = store.findById(store.getCurrentId());
-        if (cur != null) ProxyHelper.applyForAccount(cur.id, cur.proxy);
-        else ProxyHelper.apply("");
+        // 仅在测活改动过全局代理且未保存时恢复原账号代理，避免保存返回时与 MainActivity 重复切换
+        if (didTestProxy && !didSaveConfig) {
+            store.reload();
+            Account cur = store.findById(store.getCurrentId());
+            if (cur != null) ProxyHelper.applyForAccount(cur.id, cur.proxy);
+            else ProxyHelper.apply("");
+        }
         super.onDestroy();
     }
 
@@ -439,7 +444,10 @@ public class AccountConfigActivity extends AppCompatActivity {
     }
 
     private void save() {
-        if (persist()) finish();
+        if (persist()) {
+            didSaveConfig = true;
+            finish();
+        }
     }
 
     /** 图片先原子写入，元数据失败时恢复旧图片；只有两者成功才清除草稿。 */
@@ -605,40 +613,28 @@ public class AccountConfigActivity extends AppCompatActivity {
                 testStatus.setText(R.string.config_proxy_bridge_missing);
                 return;
             }
-            // 必须在后台线程启动 libbox（避免 Android 主线程栈限制与 Go runtime 阻塞导致崩溃退出）
+            // 通过 SingBoxBridge 2MB 栈专用后台线程启动/热重载（绝不阻塞或撑爆 Android 主线程栈）
             testing = true;
+            didTestProxy = true;
             testBtn.setEnabled(false);
             testBtn.setText(R.string.config_proxy_testing);
             testStatus.setText("");
-            new Thread(() -> {
-                String localProxy = null;
-                String err = "";
-                try {
-                    localProxy = SingBoxBridge.ensureStarted(proxy);
-                    if (localProxy == null || localProxy.isEmpty()) {
-                        err = SingBoxBridge.getLastError();
-                    }
-                } catch (Throwable t) {
-                    err = t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName();
+            SingBoxBridge.ensureStartedAsync(proxy, (localProxy, err) -> runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed() || !testing) return;
+                if (localProxy == null || localProxy.isEmpty()) {
+                    testing = false;
+                    testBtn.setEnabled(true);
+                    testBtn.setText(R.string.config_proxy_test);
+                    testStatus.setText(getString(R.string.config_proxy_fail)
+                            + "（" + (err == null || err.isEmpty() ? "bridge start failed" : err) + "）");
+                    return;
                 }
-                final String finalLocal = localProxy;
-                final String finalErr = err;
-                runOnUiThread(() -> {
-                    if (isFinishing() || isDestroyed() || !testing) return;
-                    if (finalLocal == null || finalLocal.isEmpty()) {
-                        testing = false;
-                        testBtn.setEnabled(true);
-                        testBtn.setText(R.string.config_proxy_test);
-                        testStatus.setText(getString(R.string.config_proxy_fail)
-                                + "（" + (finalErr.isEmpty() ? "bridge start failed" : finalErr) + "）");
-                        return;
-                    }
-                    runWebViewProbe(proxy);
-                });
-            }, "singbox-test-start").start();
+                runWebViewProbe(proxy);
+            }));
             return;
         }
         testing = true;
+        didTestProxy = true;
         testBtn.setEnabled(false);
         testBtn.setText(R.string.config_proxy_testing);
         testStatus.setText("");
@@ -646,8 +642,6 @@ public class AccountConfigActivity extends AppCompatActivity {
     }
 
     private void runWebViewProbe(final String proxy) {
-        // 临时应用被测代理
-        ProxyHelper.apply(proxy);
         testCreds = parseProxyCreds(proxy);
         final long start = SystemClock.uptimeMillis();
         ipLookupStage = false;
@@ -702,7 +696,11 @@ public class AccountConfigActivity extends AppCompatActivity {
             }
         };
         handler.postDelayed(timeoutRunnable, TEST_TIMEOUT_MS);
-        testWebView.loadUrl(TEST_URL);
+        // 等待 ProxyController.setProxyOverride 确认生效后再 loadUrl，避免竞态直连
+        ProxyHelper.apply(proxy, () -> {
+            if (!testing || isFinishing() || isDestroyed() || testWebView == null) return;
+            testWebView.loadUrl(TEST_URL);
+        });
     }
 
     /** evaluateJavascript 回调值是 JSON 字符串字面量（带双引号、转义），还原成原文 */
