@@ -55,6 +55,104 @@ final class AvatarStore {
         return new File(new File(c.getFilesDir(), "avatars"), "muse_v2_" + id + "_f" + index + ".png");
     }
 
+    /** 按视频 URL 哈希缓存的 MP4/WebM 文件（同账号切换 idle/working/making_something 零重复下载） */
+    static File museVideoCacheFile(Context c, String videoUrl) {
+        String ext = (videoUrl != null && videoUrl.toLowerCase(Locale.ROOT).contains(".webm")) ? ".webm" : ".mp4";
+        String hash = ProxyUriParser.stableId("vid", videoUrl == null ? "" : videoUrl);
+        return new File(new File(c.getFilesDir(), "avatars"), "muse_vid_" + hash + ext);
+    }
+
+    static File museActiveVideoPointerFile(Context c, long id) {
+        return new File(new File(c.getFilesDir(), "avatars"), "muse_vid_active_" + id + ".txt");
+    }
+
+    private static final java.util.Map<Long, String> ACTIVE_VIDEO_PATH_CACHE =
+            new java.util.concurrent.ConcurrentHashMap<>();
+
+    /** 获取该账号当前活跃的本地缓存 Muse 视频路径；不存在返回 null。 */
+    static String loadMuseVideoPath(Context c, long id) {
+        String cached = ACTIVE_VIDEO_PATH_CACHE.get(id);
+        if (cached != null) {
+            if (!cached.isEmpty() && new File(cached).exists()) return cached;
+            if (cached.isEmpty()) return null;
+        }
+        File ptr = museActiveVideoPointerFile(c, id);
+        if (!ptr.exists()) {
+            ACTIVE_VIDEO_PATH_CACHE.put(id, "");
+            return null;
+        }
+        try (InputStream in = new AtomicFile(ptr).openRead()) {
+            String path = new String(readAll(in), StandardCharsets.UTF_8).trim();
+            if (!path.isEmpty() && new File(path).exists()) {
+                ACTIVE_VIDEO_PATH_CACHE.put(id, path);
+                return path;
+            }
+        } catch (Exception ignored) {
+        }
+        ACTIVE_VIDEO_PATH_CACHE.put(id, "");
+        return null;
+    }
+
+    /** 检查该 URL 是否已缓存到本地；若已缓存直接切指针返回路径（0ms）。 */
+    static String activateCachedMuseVideoIfExists(Context c, long id, String videoUrl) {
+        File target = museVideoCacheFile(c, videoUrl);
+        if (!target.exists() || target.length() <= 0) return null;
+        setActiveMuseVideoPath(c, id, target.getAbsolutePath());
+        return target.getAbsolutePath();
+    }
+
+    /** 原子写入下载好的 MP4/WebM 视频字节并设为该账号当前活跃视频，返回本地路径。 */
+    static String persistMuseVideo(Context c, long id, String videoUrl, byte[] videoBytes) {
+        if (videoBytes == null || videoBytes.length < 256 || videoBytes.length > MuseAvatarHelper.MAX_VIDEO_BYTES) {
+            return null;
+        }
+        File target = museVideoCacheFile(c, videoUrl);
+        File parent = target.getParentFile();
+        if (parent != null && !parent.exists()) parent.mkdirs();
+        AtomicFile atomic = new AtomicFile(target);
+        FileOutputStream out = null;
+        try {
+            out = atomic.startWrite();
+            out.write(videoBytes);
+            atomic.finishWrite(out);
+            out = null;
+            setActiveMuseVideoPath(c, id, target.getAbsolutePath());
+            pruneOldVideoCache(parent);
+            return target.getAbsolutePath();
+        } catch (IOException | RuntimeException e) {
+            return null;
+        } finally {
+            if (out != null) atomic.failWrite(out);
+        }
+    }
+
+    private static void setActiveMuseVideoPath(Context c, long id, String absPath) {
+        ACTIVE_VIDEO_PATH_CACHE.put(id, absPath);
+        AtomicFile atomic = new AtomicFile(museActiveVideoPointerFile(c, id));
+        FileOutputStream out = null;
+        try {
+            out = atomic.startWrite();
+            out.write(absPath.getBytes(StandardCharsets.UTF_8));
+            atomic.finishWrite(out);
+            out = null;
+        } catch (IOException | RuntimeException ignored) {
+        } finally {
+            if (out != null) atomic.failWrite(out);
+        }
+    }
+
+    private static void pruneOldVideoCache(File dir) {
+        if (dir == null || !dir.isDirectory()) return;
+        File[] vids = dir.listFiles((d, name) -> name.startsWith("muse_vid_")
+                && (name.endsWith(".mp4") || name.endsWith(".webm")));
+        if (vids == null || vids.length <= 16) return;
+        java.util.Arrays.sort(vids, (a, b) -> Long.compare(b.lastModified(), a.lastModified()));
+        for (int i = 16; i < vids.length; i++) {
+            //noinspection ResultOfMethodCallIgnored
+            vids[i].delete();
+        }
+    }
+
     private static final java.util.Map<Long, java.util.List<Bitmap>> MUSE_FRAME_CACHE =
             new java.util.concurrent.ConcurrentHashMap<>();
 
@@ -117,10 +215,12 @@ final class AvatarStore {
 
     static void clearMuse(Context c, long id) {
         MUSE_FRAME_CACHE.remove(id);
+        ACTIVE_VIDEO_PATH_CACHE.remove(id);
         synchronized (CACHE) {
             CACHE.remove(museFile(c, id).getAbsolutePath());
         }
         new AtomicFile(museFile(c, id)).delete();
+        new AtomicFile(museActiveVideoPointerFile(c, id)).delete();
         for (int i = 1; i < MuseAvatarHelper.MAX_ANIM_FRAMES; i++) {
             new AtomicFile(museFrameFile(c, id, i)).delete();
         }

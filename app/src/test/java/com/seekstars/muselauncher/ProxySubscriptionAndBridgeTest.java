@@ -311,11 +311,15 @@ public class ProxySubscriptionAndBridgeTest {
 
         byte[] sample = new byte[]{(byte) 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A};
         String b64 = Base64.getEncoder().encodeToString(sample);
-        String json = "{\"sig\":\"IMG:https://muse.ai/a.png\",\"dataUrl\":\"data:image/png;base64,"
-                + b64 + "\",\"url\":\"https://muse.ai/a.png\"}";
+        String json = "{\"sig\":\"VID:https://cdn.muse.ai/idle.mp4|IMG:https://cdn.muse.ai/static.webp\","
+                + "\"dataUrl\":\"data:image/png;base64," + b64 + "\","
+                + "\"url\":\"https://cdn.muse.ai/static.webp\","
+                + "\"videoUrl\":\"https://cdn.muse.ai/idle.mp4\"}";
         MuseAvatarHelper.AvatarPayload p = MuseAvatarHelper.parsePayload(json);
         assertNotNull(p);
-        assertEquals("IMG:https://muse.ai/a.png", p.signature);
+        assertEquals("VID:https://cdn.muse.ai/idle.mp4|IMG:https://cdn.muse.ai/static.webp", p.signature);
+        assertEquals("https://cdn.muse.ai/idle.mp4", p.videoUrl);
+        assertEquals("https://cdn.muse.ai/static.webp", p.url);
         byte[] decoded = MuseAvatarHelper.decodeDataUrlPng(p.dataUrl);
         assertNotNull(decoded);
         assertEquals(sample.length, decoded.length);

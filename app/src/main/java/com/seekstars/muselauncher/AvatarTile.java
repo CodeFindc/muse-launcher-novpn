@@ -44,16 +44,45 @@ final class AvatarTile {
         FIT_CACHE.evictAll();
     }
 
-    /** 组合入口：用户手动上传图片优先，否则回退页面同步的 Muse 动态/静态形象，再回退文字磁贴 */
+    private static final java.util.Map<Long, java.lang.ref.WeakReference<MuseVideoAvatarView>> LIVE_VIDEO_TILES =
+            new java.util.concurrent.ConcurrentHashMap<>();
+
+    /** 状态变化时原地无缝切换已挂载的 Muse 视频头像，不触发整栏重建。 */
+    static boolean updateLiveVideoTile(Context c, long accountId, String videoPath) {
+        java.lang.ref.WeakReference<MuseVideoAvatarView> ref = LIVE_VIDEO_TILES.get(accountId);
+        MuseVideoAvatarView v = ref != null ? ref.get() : null;
+        if (v == null || !v.isAttachedToWindow()) return false;
+        v.switchVideo(videoPath, AvatarStore.loadMuse(c, accountId));
+        return true;
+    }
+
+    /** 组合入口（默认静态兜底，不占用硬件视频解码器；左侧栏传 allowVideo=true 启用 24fps MP4 动态头像） */
     static View create(Context c, int sizePx, float maxTextSp, Account a) {
+        return create(c, sizePx, maxTextSp, a, false);
+    }
+
+    /** 组合入口：用户手动上传图片优先，否则左侧栏优先 24fps 硬件解码 Muse MP4 动态头像，再回退静态 Muse 图与文字磁贴 */
+    static View create(Context c, int sizePx, float maxTextSp, Account a, boolean allowVideo) {
         if (a != null) {
             if (a.hasImage) {
                 Bitmap bmp = AvatarStore.load(c, a.id);
                 if (bmp != null) return image(c, sizePx, bmp);
             } else {
-                java.util.List<Bitmap> frames = AvatarStore.loadMuseFrames(c, a.id);
-                if (frames.size() > 1) return animatedImage(c, sizePx, frames);
-                if (frames.size() == 1) return image(c, sizePx, frames.get(0));
+                if (allowVideo) {
+                    String vidPath = AvatarStore.loadMuseVideoPath(c, a.id);
+                    if (vidPath != null && !vidPath.isEmpty()) {
+                        Bitmap fallback = AvatarStore.loadMuse(c, a.id);
+                        MuseVideoAvatarView vidView = new MuseVideoAvatarView(c, sizePx, vidPath, fallback);
+                        LIVE_VIDEO_TILES.put(a.id, new java.lang.ref.WeakReference<>(vidView));
+                        return vidView;
+                    }
+                    java.util.List<Bitmap> frames = AvatarStore.loadMuseFrames(c, a.id);
+                    if (frames.size() > 1) return animatedImage(c, sizePx, frames);
+                    if (frames.size() == 1) return image(c, sizePx, frames.get(0));
+                } else {
+                    Bitmap staticMuse = AvatarStore.loadMuse(c, a.id);
+                    if (staticMuse != null) return image(c, sizePx, staticMuse);
+                }
             }
         }
         return text(c, sizePx, maxTextSp, a == null ? null : a.avatar);
@@ -83,6 +112,12 @@ final class AvatarTile {
     /** 合并工作组头像磁贴：优先使用工作组自定义图片/文字头像，未配置时回退至当前活跃子号头像 */
     static View createForPool(Context c, int sizePx, float maxTextSp,
                               MergedPoolStore.MergedAccountPool pool, Account fallbackMember) {
+        return createForPool(c, sizePx, maxTextSp, pool, fallbackMember, false);
+    }
+
+    static View createForPool(Context c, int sizePx, float maxTextSp,
+                              MergedPoolStore.MergedAccountPool pool, Account fallbackMember,
+                              boolean allowVideo) {
         if (pool != null) {
             if (pool.hasImage) {
                 Bitmap bmp = AvatarStore.loadPool(c, pool.id);
@@ -92,7 +127,7 @@ final class AvatarTile {
                 return text(c, sizePx, maxTextSp, pool.avatar);
             }
         }
-        return create(c, sizePx, maxTextSp, fallbackMember);
+        return create(c, sizePx, maxTextSp, fallbackMember, allowVideo);
     }
 
     static TextView text(Context c, int sizePx, float maxTextSp, String raw) {

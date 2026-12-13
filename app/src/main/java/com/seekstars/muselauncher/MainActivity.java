@@ -2808,29 +2808,52 @@ public class MainActivity extends AppCompatActivity {
             if (acct == null || acct.hasImage) return;
             final String acctProxy = acct.proxy;
             downloadExecutor.execute(() -> {
-                java.util.List<byte[]> decodedFrames = new java.util.ArrayList<>();
-                for (String f : payload.frames) {
-                    byte[] b = MuseAvatarHelper.decodeDataUrlPng(f);
-                    if (b != null && b.length > 0) decodedFrames.add(b);
-                }
-                if (decodedFrames.isEmpty() && !payload.url.isEmpty()) {
-                    String cookie = null;
+                String cookie = null;
+                String cookieTarget = !payload.videoUrl.isEmpty() ? payload.videoUrl : payload.url;
+                if (!cookieTarget.isEmpty()) {
                     try {
                         Profile prof = profileStore != null
                                 ? profileStore.getProfile("acct_" + accountId) : null;
                         if (prof != null && prof.getCookieManager() != null) {
-                            cookie = prof.getCookieManager().getCookie(payload.url);
+                            cookie = prof.getCookieManager().getCookie(cookieTarget);
                         }
                     } catch (Throwable ignored) {
                     }
-                    byte[] fetched = MuseAvatarHelper.fetchAvatarUrl(payload.url, cookie, acctProxy);
-                    if (fetched != null && fetched.length > 0) decodedFrames.add(fetched);
                 }
-                if (decodedFrames.isEmpty()) return;
-                boolean changed = AvatarStore.persistMuseFrames(getApplicationContext(), accountId, decodedFrames);
-                if (changed) {
+
+                // 1. 静态兜底图（WebP / PNG）
+                boolean staticChanged = false;
+                byte[] staticBytes = MuseAvatarHelper.decodeDataUrlPng(payload.dataUrl);
+                if (staticBytes == null && !payload.url.isEmpty()) {
+                    staticBytes = MuseAvatarHelper.fetchAvatarUrl(payload.url, cookie, acctProxy);
+                }
+                if (staticBytes != null && staticBytes.length > 0) {
+                    staticChanged = AvatarStore.persistMuseFromRaw(getApplicationContext(), accountId, staticBytes);
+                }
+
+                // 2. 480x480 24fps MP4/WebM 状态视频（命中缓存 0ms 切换，否则下载后缓存）
+                String activeVideoPath = null;
+                if (!payload.videoUrl.isEmpty()) {
+                    activeVideoPath = AvatarStore.activateCachedMuseVideoIfExists(
+                            getApplicationContext(), accountId, payload.videoUrl);
+                    if (activeVideoPath == null) {
+                        byte[] vidBytes = MuseAvatarHelper.fetchVideoUrl(payload.videoUrl, cookie, acctProxy);
+                        if (vidBytes != null && vidBytes.length > 0) {
+                            activeVideoPath = AvatarStore.persistMuseVideo(
+                                    getApplicationContext(), accountId, payload.videoUrl, vidBytes);
+                        }
+                    }
+                }
+
+                final String finalVideoPath = activeVideoPath;
+                final boolean finalStaticChanged = staticChanged;
+                if (finalVideoPath != null || finalStaticChanged) {
                     mainHandler.post(() -> {
                         if (isFinishing() || isDestroyed()) return;
+                        if (finalVideoPath != null
+                                && AvatarTile.updateLiveVideoTile(getApplicationContext(), accountId, finalVideoPath)) {
+                            return; // 已原地无缝切换状态视频，无需重建左侧栏
+                        }
                         renderAccounts();
                     });
                 }
@@ -4477,7 +4500,7 @@ public class MainActivity extends AppCompatActivity {
                 active ? R.drawable.bg_rail_active : R.drawable.bg_rail_btn));
         row.addView(wrap, new FrameLayout.LayoutParams(dp(44), dp(44), Gravity.CENTER));
 
-        View tile = makeTile(tc, a, dp(36), 19f);
+        View tile = makeTile(tc, a, dp(36), 19f, true);
         if (!active) {
             tile.setAlpha(darkTheme ? 0.68f : 0.82f);
         }
@@ -4866,7 +4889,11 @@ public class MainActivity extends AppCompatActivity {
 
     /** 账号头像磁贴：图片头像（圆角位图）优先，否则文字磁贴（按字宽自动缩放，双字不换行不裁切） */
     private View makeTile(Context tc, Account a, int sizePx, float textSp) {
-        return AvatarTile.create(tc, sizePx, textSp, a);
+        return AvatarTile.create(tc, sizePx, textSp, a, false);
+    }
+
+    private View makeTile(Context tc, Account a, int sizePx, float textSp, boolean allowVideo) {
+        return AvatarTile.create(tc, sizePx, textSp, a, allowVideo);
     }
 
     private ImageButton makeIconBtn(Context tc, int icon, int tint, int bg, String cd,
@@ -7279,7 +7306,7 @@ public class MainActivity extends AppCompatActivity {
         lp.bottomMargin = dp(2);
         wrap.setLayoutParams(lp);
 
-        View tile = AvatarTile.createForPool(tc, dp(36), 17f, pool, activeMember);
+        View tile = AvatarTile.createForPool(tc, dp(36), 17f, pool, activeMember, true);
         FrameLayout.LayoutParams tlp = new FrameLayout.LayoutParams(dp(36), dp(36), Gravity.CENTER);
         tile.setLayoutParams(tlp);
         wrap.addView(tile);
