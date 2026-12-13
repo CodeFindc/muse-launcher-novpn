@@ -38,6 +38,11 @@ android {
                 storePassword System.getenv("KEYSTORE_PASSWORD")
                 keyAlias System.getenv("KEY_ALIAS") ?: "androiddebugkey"
                 keyPassword System.getenv("KEY_PASSWORD")
+            } else if (file("muse-novpn-release.keystore").exists()) {
+                storeFile file("muse-novpn-release.keystore")
+                storePassword "musenovpn2026"
+                keyAlias "musenovpn"
+                keyPassword "musenovpn2026"
             }
         }
     }
@@ -47,7 +52,7 @@ android {
             minifyEnabled true
             shrinkResources true
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
-            signingConfig System.getenv("KEYSTORE_PATH") ? signingConfigs.release : signingConfigs.debug
+            signingConfig = (System.getenv("KEYSTORE_PATH") || file("muse-novpn-release.keystore").exists()) ? signingConfigs.release : signingConfigs.debug
         }
     }
 

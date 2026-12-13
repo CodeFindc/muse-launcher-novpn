@@ -4,6 +4,7 @@ import android.util.Log;
 
 import java.io.File;
 import java.lang.reflect.InvocationHandler;
+import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
 
@@ -12,7 +13,8 @@ import java.lang.reflect.Proxy;
  *
  * 特点：
  * - 不申请 Android VpnService、不创建 TUN，仅在本地回环启动 mixed/http 代理；
- * - 通过反射兼容 sing-box 1.10（4 参数 setup）与 1.11+/1.12+（SetupOptions setup）两种 API；
+ * - 兼容 sing-box v1.14+（Libbox.newCommandServer + CommandServer.startOrReloadService）
+ *   以及旧版 v1.10–v1.13（Libbox.newService + BoxService.start）；
  * - 若构建未内置 app/libs/libbox.aar，isAvailable() 返回 false 并优雅降级，不引发 NoClassDefFoundError。
  */
 public final class LibboxEngine implements BridgeEngine {
@@ -21,9 +23,13 @@ public final class LibboxEngine implements BridgeEngine {
     private static final String LIBBOX_CLASS = "io.nekohasekai.libbox.Libbox";
     private static final String SETUP_OPTIONS_CLASS = "io.nekohasekai.libbox.SetupOptions";
     private static final String PLATFORM_INTERFACE_CLASS = "io.nekohasekai.libbox.PlatformInterface";
+    private static final String COMMAND_HANDLER_CLASS = "io.nekohasekai.libbox.CommandServerHandler";
+    private static final String OVERRIDE_OPTIONS_CLASS = "io.nekohasekai.libbox.OverrideOptions";
 
     private volatile boolean setupDone = false;
-    private volatile Object activeService;
+    private volatile Object commandServer;
+    private volatile Object legacyService;
+    private volatile boolean running = false;
 
     @Override
     public boolean isAvailable() {
@@ -37,7 +43,6 @@ public final class LibboxEngine implements BridgeEngine {
 
     @Override
     public synchronized void start(File baseDir, File workDir, File tempDir, String configJson) throws Exception {
-        stop();
         Class<?> libboxClass;
         try {
             libboxClass = Class.forName(LIBBOX_CLASS);
@@ -48,13 +53,22 @@ public final class LibboxEngine implements BridgeEngine {
         ensureSetup(libboxClass, baseDir, workDir, tempDir);
 
         Class<?> platformIface = Class.forName(PLATFORM_INTERFACE_CLASS);
-        Object platformProxy = createNoVpnPlatformInterface(platformIface);
+        Object platformProxy = createSafeProxy(platformIface, "MuseNoVpnPlatformInterface");
 
+        // 优先走 sing-box v1.14+ API：Libbox.newCommandServer(handler, platformInterface) + startOrReloadService
+        Method newCommandServer = findMethod(libboxClass, "newCommandServer");
+        if (newCommandServer != null) {
+            startWithCommandServer(newCommandServer, platformProxy, configJson);
+            return;
+        }
+
+        // 回退旧版 sing-box v1.10–v1.13 API：Libbox.newService(configJson, platformInterface)
+        stop();
         Method newService = libboxClass.getMethod("newService", String.class, platformIface);
         Object service;
         try {
             service = newService.invoke(null, configJson, platformProxy);
-        } catch (java.lang.reflect.InvocationTargetException ite) {
+        } catch (InvocationTargetException ite) {
             Throwable cause = ite.getTargetException() != null ? ite.getTargetException() : ite;
             throw new IllegalStateException("newService failed: " + cause.getMessage(), cause);
         }
@@ -64,30 +78,67 @@ public final class LibboxEngine implements BridgeEngine {
         try {
             Method startMethod = service.getClass().getMethod("start");
             startMethod.invoke(service);
-            activeService = service;
-            Log.i(TAG, "sing-box local bridge started");
-        } catch (java.lang.reflect.InvocationTargetException ite) {
-            closeQuietly(service);
+            legacyService = service;
+            running = true;
+            Log.i(TAG, "sing-box local bridge started (legacy BoxService)");
+        } catch (InvocationTargetException ite) {
+            closeQuietly(service, "close");
             Throwable cause = ite.getTargetException() != null ? ite.getTargetException() : ite;
             throw new IllegalStateException("start failed: " + cause.getMessage(), cause);
         } catch (Exception e) {
-            closeQuietly(service);
+            closeQuietly(service, "close");
             throw e;
+        }
+    }
+
+    private void startWithCommandServer(Method newCommandServer, Object platformProxy, String configJson)
+            throws Exception {
+        if (commandServer == null) {
+            Class<?> handlerIface = Class.forName(COMMAND_HANDLER_CLASS);
+            Object handlerProxy = createSafeProxy(handlerIface, "MuseNoVpnCommandHandler");
+            try {
+                commandServer = newCommandServer.invoke(null, handlerProxy, platformProxy);
+            } catch (InvocationTargetException ite) {
+                Throwable cause = ite.getTargetException() != null ? ite.getTargetException() : ite;
+                throw new IllegalStateException("newCommandServer failed: " + cause.getMessage(), cause);
+            }
+            if (commandServer == null) {
+                throw new IllegalStateException("Libbox.newCommandServer returned null");
+            }
+        }
+
+        Class<?> overrideClass = Class.forName(OVERRIDE_OPTIONS_CLASS);
+        Object overrideOpts = overrideClass.getDeclaredConstructor().newInstance();
+        Method startOrReload = commandServer.getClass()
+                .getMethod("startOrReloadService", String.class, overrideClass);
+        try {
+            startOrReload.invoke(commandServer, configJson, overrideOpts);
+            running = true;
+            Log.i(TAG, "sing-box local bridge started/reloaded (v1.14 CommandServer)");
+        } catch (InvocationTargetException ite) {
+            running = false;
+            Throwable cause = ite.getTargetException() != null ? ite.getTargetException() : ite;
+            throw new IllegalStateException("startOrReloadService failed: " + cause.getMessage(), cause);
         }
     }
 
     @Override
     public synchronized void stop() {
-        if (activeService != null) {
-            closeQuietly(activeService);
-            activeService = null;
-            Log.i(TAG, "sing-box local bridge stopped");
+        running = false;
+        if (commandServer != null) {
+            closeQuietly(commandServer, "closeService");
+            Log.i(TAG, "sing-box CommandServer service closed");
+        }
+        if (legacyService != null) {
+            closeQuietly(legacyService, "close");
+            legacyService = null;
+            Log.i(TAG, "sing-box legacy service stopped");
         }
     }
 
     @Override
     public boolean isRunning() {
-        return activeService != null;
+        return running && (commandServer != null || legacyService != null);
     }
 
     private void ensureSetup(Class<?> libboxClass, File baseDir, File workDir, File tempDir) throws Exception {
@@ -101,7 +152,6 @@ public final class LibboxEngine implements BridgeEngine {
         String tmp = tempDir != null ? tempDir.getAbsolutePath() : work;
 
         try {
-            // sing-box 1.11+ / 1.12+: Libbox.setup(SetupOptions)
             Class<?> optsClass = Class.forName(SETUP_OPTIONS_CLASS);
             Object opts = optsClass.getDeclaredConstructor().newInstance();
             invokeIfPresent(opts, "setBasePath", base);
@@ -114,11 +164,17 @@ public final class LibboxEngine implements BridgeEngine {
         } catch (ClassNotFoundException | NoSuchMethodException ignored) {
         }
 
-        // sing-box 1.10 fallback: Libbox.setup(String, String, String, boolean)
         Method legacySetup = libboxClass.getMethod(
                 "setup", String.class, String.class, String.class, boolean.class);
         legacySetup.invoke(null, base, work, tmp, false);
         setupDone = true;
+    }
+
+    private static Method findMethod(Class<?> cls, String name) {
+        for (Method m : cls.getMethods()) {
+            if (name.equals(m.getName())) return m;
+        }
+        return null;
     }
 
     private static void invokeIfPresent(Object target, String methodName, String arg) {
@@ -129,20 +185,13 @@ public final class LibboxEngine implements BridgeEngine {
         }
     }
 
-    /**
-     * 提供纯代理模式（无 VPN/TUN）的 PlatformInterface 动态代理实现：
-     * - usePlatformAutoDetectInterfaceControl() -> false
-     * - useProcFS() -> false
-     * - autoDetectInterfaceControl(fd) -> no-op
-     * - 其余查询返回安全零值，避免空指针。
-     */
-    private static Object createNoVpnPlatformInterface(Class<?> platformIface) {
+    private static Object createSafeProxy(Class<?> iface, String label) {
         InvocationHandler handler = (proxy, method, args) -> {
             String name = method.getName();
             if ("equals".equals(name)) return proxy == (args != null && args.length > 0 ? args[0] : null);
             if ("hashCode".equals(name)) return System.identityHashCode(proxy);
-            if ("toString".equals(name)) return "MuseNoVpnPlatformInterface";
-            if ("writeLog".equals(name) && args != null && args.length > 0) {
+            if ("toString".equals(name)) return label;
+            if (("writeLog".equals(name) || "writeDebugMessage".equals(name)) && args != null && args.length > 0) {
                 Log.d(TAG, String.valueOf(args[0]));
                 return null;
             }
@@ -156,15 +205,15 @@ public final class LibboxEngine implements BridgeEngine {
             return null;
         };
         return Proxy.newProxyInstance(
-                platformIface.getClassLoader(),
-                new Class<?>[]{platformIface},
+                iface.getClassLoader(),
+                new Class<?>[]{iface},
                 handler);
     }
 
-    private static void closeQuietly(Object service) {
+    private static void closeQuietly(Object target, String methodName) {
         try {
-            Method close = service.getClass().getMethod("close");
-            close.invoke(service);
+            Method m = target.getClass().getMethod(methodName);
+            m.invoke(target);
         } catch (Exception ignored) {
         }
     }
