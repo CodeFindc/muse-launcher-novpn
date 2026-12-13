@@ -88,7 +88,7 @@ public class ProxyHelper {
             }
             lastAppliedAccountId = accountId;
             Log.i("MuseProxy", "apply id=" + accountId + " proxy=" + sanitizeForLog(target));
-        } catch (Exception ignored) {
+        } catch (Throwable ignored) {
         }
     }
 

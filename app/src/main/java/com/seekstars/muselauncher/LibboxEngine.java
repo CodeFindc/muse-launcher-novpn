@@ -157,6 +157,8 @@ public final class LibboxEngine implements BridgeEngine {
             invokeIfPresent(opts, "setBasePath", base);
             invokeIfPresent(opts, "setWorkingPath", work);
             invokeIfPresent(opts, "setTempPath", tmp);
+            invokeIfPresent(opts, "setCrashReportSource", "muse");
+            invokeBoolIfPresent(opts, "setFixAndroidStack", true);
             Method setupMethod = libboxClass.getMethod("setup", optsClass);
             setupMethod.invoke(null, opts);
             setupDone = true;
@@ -185,6 +187,14 @@ public final class LibboxEngine implements BridgeEngine {
         }
     }
 
+    private static void invokeBoolIfPresent(Object target, String methodName, boolean arg) {
+        try {
+            Method m = target.getClass().getMethod(methodName, boolean.class);
+            m.invoke(target, arg);
+        } catch (Exception ignored) {
+        }
+    }
+
     private static Object createSafeProxy(Class<?> iface, String label) {
         InvocationHandler handler = (proxy, method, args) -> {
             String name = method.getName();
@@ -202,6 +212,10 @@ public final class LibboxEngine implements BridgeEngine {
             if (ret == int.class || ret == Integer.class) return 0;
             if (ret == long.class || ret == Long.class) return 0L;
             if (ret == String.class) return "";
+            // 避免 Go 侧对返回的 Iterator 接口触发 typed-nil 解引用 panic
+            if (ret.isInterface() && ret.getSimpleName().endsWith("Iterator")) {
+                return createSafeProxy(ret, label + "." + ret.getSimpleName());
+            }
             return null;
         };
         return Proxy.newProxyInstance(

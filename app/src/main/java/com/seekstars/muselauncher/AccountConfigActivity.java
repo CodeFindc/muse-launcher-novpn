@@ -605,19 +605,47 @@ public class AccountConfigActivity extends AppCompatActivity {
                 testStatus.setText(R.string.config_proxy_bridge_missing);
                 return;
             }
-            String localProxy = SingBoxBridge.ensureStarted(proxy);
-            if (localProxy == null || localProxy.isEmpty()) {
-                String err = SingBoxBridge.getLastError();
-                testStatus.setText(getString(R.string.config_proxy_fail)
-                        + "（" + (err.isEmpty() ? "bridge start failed" : err) + "）");
-                return;
-            }
+            // 必须在后台线程启动 libbox（避免 Android 主线程栈限制与 Go runtime 阻塞导致崩溃退出）
+            testing = true;
+            testBtn.setEnabled(false);
+            testBtn.setText(R.string.config_proxy_testing);
+            testStatus.setText("");
+            new Thread(() -> {
+                String localProxy = null;
+                String err = "";
+                try {
+                    localProxy = SingBoxBridge.ensureStarted(proxy);
+                    if (localProxy == null || localProxy.isEmpty()) {
+                        err = SingBoxBridge.getLastError();
+                    }
+                } catch (Throwable t) {
+                    err = t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName();
+                }
+                final String finalLocal = localProxy;
+                final String finalErr = err;
+                runOnUiThread(() -> {
+                    if (isFinishing() || isDestroyed() || !testing) return;
+                    if (finalLocal == null || finalLocal.isEmpty()) {
+                        testing = false;
+                        testBtn.setEnabled(true);
+                        testBtn.setText(R.string.config_proxy_test);
+                        testStatus.setText(getString(R.string.config_proxy_fail)
+                                + "（" + (finalErr.isEmpty() ? "bridge start failed" : finalErr) + "）");
+                        return;
+                    }
+                    runWebViewProbe(proxy);
+                });
+            }, "singbox-test-start").start();
+            return;
         }
         testing = true;
         testBtn.setEnabled(false);
         testBtn.setText(R.string.config_proxy_testing);
         testStatus.setText("");
+        runWebViewProbe(proxy);
+    }
 
+    private void runWebViewProbe(final String proxy) {
         // 临时应用被测代理
         ProxyHelper.apply(proxy);
         testCreds = parseProxyCreds(proxy);
