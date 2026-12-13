@@ -8,7 +8,7 @@ set -euo pipefail
 
 SING_BOX_VERSION="${SING_BOX_VERSION:-v1.14.9}"
 TARGETS="${TARGETS:-android/arm64}"
-TAGS="with_gvisor,with_quic,with_dhcp,with_wireguard,with_utls,with_acme,with_clash_api"
+TAGS="with_gvisor,with_quic,with_dhcp,with_wireguard,with_utls,with_acme,with_clash_api,badlinkname,tfogo_checklinkname0"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -28,10 +28,10 @@ echo "==> Installing matching sagernet gomobile..."
 if make lib_install; then
   echo "make lib_install succeeded"
 else
-  go install -v github.com/sagernet/gomobile/cmd/gomobile@latest
-  go install -v github.com/sagernet/gomobile/cmd/gobind@latest
-  gomobile init
+  go install -v github.com/sagernet/gomobile/cmd/gomobile@v0.1.13
+  go install -v github.com/sagernet/gomobile/cmd/gobind@v0.1.13
 fi
+gomobile init
 
 echo "==> Building libbox.aar (${SING_BOX_VERSION}, targets=${TARGETS}, tags=${TAGS})..."
 gomobile bind -v \

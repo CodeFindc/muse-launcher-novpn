@@ -7,7 +7,7 @@ $ErrorActionPreference = "Stop"
 
 # Build full-featured sing-box libbox.aar (retaining all sing-box capabilities)
 # Output: app\libs\libbox.aar
-$Tags = "with_gvisor,with_quic,with_dhcp,with_wireguard,with_utls,with_acme,with_clash_api"
+$Tags = "with_gvisor,with_quic,with_dhcp,with_wireguard,with_utls,with_acme,with_clash_api,badlinkname,tfogo_checklinkname0"
 $RootDir = Split-Path -Parent $PSScriptRoot
 $OutDir = Join-Path $RootDir "app\libs"
 $WorkDir = Join-Path $RootDir ".build-libbox"
@@ -20,8 +20,8 @@ if (-not (Test-Path $RepoDir)) {
 }
 
 Write-Host "==> Installing sagernet gomobile..."
-go install -v github.com/sagernet/gomobile/cmd/gomobile@v0.1.5
-go install -v github.com/sagernet/gomobile/cmd/gobind@v0.1.5
+go install -v github.com/sagernet/gomobile/cmd/gomobile@v0.1.13
+go install -v github.com/sagernet/gomobile/cmd/gobind@v0.1.13
 $GoBin = Join-Path (go env GOPATH) "bin"
 $env:PATH = "$GoBin;$env:PATH"
 
