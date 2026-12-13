@@ -7,7 +7,7 @@ android {
     compileSdk 34
 
     defaultConfig {
-        applicationId "com.seekstars.muselauncher"
+        applicationId "com.seekstars.muselauncher.novpn"
         minSdk 29
         targetSdk 34
         versionCode 9

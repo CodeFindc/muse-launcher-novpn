@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">Muse 登录器</string>
+    <string name="app_name">Muse 登录器 NoVPN</string>
     <string name="drawer_title">Muse 账号</string>
     <string name="accounts_count_fmt">%d 个账号 · 相互隔离</string>
     <string name="add_account">添加 Muse 账号</string>

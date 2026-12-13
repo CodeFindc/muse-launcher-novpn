@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">Muse Launcher</string>
+    <string name="app_name">Muse NoVPN</string>
     <string name="drawer_title">Muse Accounts</string>
     <string name="accounts_count_fmt">%d accounts · Isolated</string>
     <string name="add_account">Add Muse Account</string>

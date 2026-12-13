@@ -1670,6 +1670,9 @@ public class MainActivity extends AppCompatActivity {
                         view.evaluateJavascript(TaskProbeHelper.buildStartScript(), null);
                     }
                     onWebViewPoolPageFinished(view, a.id, url);
+                    if (!a.hasImage) {
+                        scheduleMuseAvatarSync(view, a.id);
+                    }
                 }
                 view.evaluateJavascript(MediaDownloadHelper.buildRevokeObjectUrlGuardScript(), null);
                 if (a.id != store.getCurrentId()) return;
@@ -1816,6 +1819,7 @@ public class MainActivity extends AppCompatActivity {
         wv.addJavascriptInterface(new MuseDownloadBridge(), "MuseDownload");
         wv.addJavascriptInterface(new MuseTaskBridge(a.id), "MuseTask");
         wv.addJavascriptInterface(new MusePoolBridge(a.id), "MusePool");
+        wv.addJavascriptInterface(new MuseAvatarBridge(a.id), "MuseAvatar");
         final WebView downloadWebView = wv;
         wv.setDownloadListener((url, userAgent, contentDisposition, mimeType, length) ->
                 handleWebDownload(downloadWebView, a.id, url, userAgent, contentDisposition, mimeType));
@@ -2769,6 +2773,62 @@ public class MainActivity extends AppCompatActivity {
             hideDownloadBannerAnimated();
         }
         toast(getString(R.string.toast_download_cancelled));
+    }
+
+    private void scheduleMuseAvatarSync(WebView view, long accountId) {
+        if (view == null) return;
+        Runnable runExtract = () -> {
+            if (isFinishing() || isDestroyed()) return;
+            Account acct = store.findById(accountId);
+            if (acct == null || acct.hasImage) return;
+            WebView active = webViews.snapshot().get(accountId);
+            if (active != view) return;
+            String u = view.getUrl();
+            if (u != null && !u.isEmpty() && !MuseUrlHelper.isMusePage(u)) return;
+            view.evaluateJavascript(MuseAvatarHelper.buildExtractScript(), null);
+        };
+        mainHandler.postDelayed(runExtract, 1500L);
+        mainHandler.postDelayed(runExtract, 4500L);
+    }
+
+    private final class MuseAvatarBridge {
+        private final long accountId;
+
+        MuseAvatarBridge(long accountId) {
+            this.accountId = accountId;
+        }
+
+        @JavascriptInterface
+        public void onMuseAvatar(String json) {
+            MuseAvatarHelper.AvatarPayload payload = MuseAvatarHelper.parsePayload(json);
+            if (payload == null) return;
+            Account acct = store.findById(accountId);
+            if (acct == null || acct.hasImage) return;
+            final String acctProxy = acct.proxy;
+            downloadExecutor.execute(() -> {
+                byte[] raw = MuseAvatarHelper.decodeDataUrlPng(payload.dataUrl);
+                if (raw == null && !payload.url.isEmpty()) {
+                    String cookie = null;
+                    try {
+                        Profile prof = profileStore != null
+                                ? profileStore.getProfile("acct_" + accountId) : null;
+                        if (prof != null && prof.getCookieManager() != null) {
+                            cookie = prof.getCookieManager().getCookie(payload.url);
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                    raw = MuseAvatarHelper.fetchAvatarUrl(payload.url, cookie, acctProxy);
+                }
+                if (raw == null || raw.length == 0) return;
+                boolean changed = AvatarStore.persistMuseFromRaw(getApplicationContext(), accountId, raw);
+                if (changed) {
+                    mainHandler.post(() -> {
+                        if (isFinishing() || isDestroyed()) return;
+                        renderAccounts();
+                    });
+                }
+            });
+        }
     }
 
     private final class MuseTaskBridge {
@@ -3959,6 +4019,7 @@ public class MainActivity extends AppCompatActivity {
         }
         // 同步清理：头像图片文件 + 桌面上残留的快捷方式（置灰失效）
         AvatarStore.clear(this, id);
+        AvatarStore.clearMuse(this, id);
         ShortcutsHelper.disable(this, id);
         editId = -1;
         confirmDelId = -1;

@@ -42,10 +42,12 @@ final class AvatarTile {
         FIT_CACHE.evictAll();
     }
 
-    /** 组合入口：图片头像优先，否则文字磁贴 */
+    /** 组合入口：用户手动上传图片优先，否则回退页面同步的 Muse 形象，再回退文字磁贴 */
     static View create(Context c, int sizePx, float maxTextSp, Account a) {
-        Bitmap bmp = a != null && a.hasImage ? AvatarStore.load(c, a.id) : null;
-        if (bmp != null) return image(c, sizePx, bmp);
+        if (a != null) {
+            Bitmap bmp = a.hasImage ? AvatarStore.load(c, a.id) : AvatarStore.loadMuse(c, a.id);
+            if (bmp != null) return image(c, sizePx, bmp);
+        }
         return text(c, sizePx, maxTextSp, a == null ? null : a.avatar);
     }
 

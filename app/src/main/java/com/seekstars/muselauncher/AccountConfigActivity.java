@@ -263,12 +263,24 @@ public class AccountConfigActivity extends AppCompatActivity {
     /** 预览磁贴：图片头像（新选草稿优先）优先，否则文字实时预览（按字宽自动缩放） */
     private void updateTile() {
         Bitmap bmp = pendingPreview;
+        boolean showingCustomImage = bmp != null;
         if (bmp == null && !pendingClear) {
             if (isPoolMode) {
-                if (pool != null && pool.hasImage) bmp = AvatarStore.loadPool(this, pool.id);
-            } else if (account != null && account.hasImage) {
-                bmp = AvatarStore.load(this, account.id);
+                if (pool != null && pool.hasImage) {
+                    bmp = AvatarStore.loadPool(this, pool.id);
+                    showingCustomImage = bmp != null;
+                }
+            } else if (account != null) {
+                if (account.hasImage) {
+                    bmp = AvatarStore.load(this, account.id);
+                    showingCustomImage = bmp != null;
+                } else {
+                    bmp = AvatarStore.loadMuse(this, account.id);
+                }
             }
+        } else if (bmp == null && pendingClear && !isPoolMode && account != null) {
+            // 清除自定义上传头像后，预览立即回退到同步的 Muse 形象（若有）
+            bmp = AvatarStore.loadMuse(this, account.id);
         }
         tileFrame.removeAllViews();
         if (bmp != null) {
@@ -277,9 +289,8 @@ public class AccountConfigActivity extends AppCompatActivity {
             tileFrame.addView(AvatarTile.text(this, dp(64), 32f,
                     avatarInput.getText().toString()));
         }
-        boolean hasImg = bmp != null;
-        avatarStatus.setVisibility(hasImg ? View.VISIBLE : View.GONE);
-        avatarClearBtn.setVisibility(hasImg ? View.VISIBLE : View.GONE);
+        avatarStatus.setVisibility(showingCustomImage ? View.VISIBLE : View.GONE);
+        avatarClearBtn.setVisibility(showingCustomImage ? View.VISIBLE : View.GONE);
     }
 
     /** 异步结果按代次发布；清除、退出或新选择不会被旧解码结果覆盖。 */

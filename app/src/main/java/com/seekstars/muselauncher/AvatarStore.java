@@ -46,6 +46,82 @@ final class AvatarStore {
         return new File(new File(c.getFilesDir(), "avatars"), "acct_" + id + ".png");
     }
 
+    /** 页面自动同步的 Muse 形象头像文件（独立存放，不覆盖用户手动上传的 acct_<id>.png） */
+    static File museFile(Context c, long id) {
+        return new File(new File(c.getFilesDir(), "avatars"), "muse_" + id + ".png");
+    }
+
+    static Bitmap loadMuse(Context c, long id) {
+        File f = museFile(c, id);
+        synchronized (CACHE) {
+            Bitmap hit = CACHE.get(f.getAbsolutePath());
+            if (hit != null && !hit.isRecycled()) return hit;
+        }
+        byte[] raw = savedMuseBytes(c, id);
+        Bitmap bmp = raw != null ? decode(raw, OUT_SIZE) : null;
+        if (bmp != null) {
+            synchronized (CACHE) {
+                CACHE.put(f.getAbsolutePath(), bmp);
+            }
+        }
+        return bmp;
+    }
+
+    static byte[] savedMuseBytes(Context c, long id) {
+        try (InputStream in = new AtomicFile(museFile(c, id)).openRead()) {
+            return readAll(in);
+        } catch (IOException | SecurityException e) {
+            return null;
+        }
+    }
+
+    static void evictMuse(long id) {
+        synchronized (CACHE) {
+            String suffix = File.separator + "muse_" + id + ".png";
+            for (String key : CACHE.snapshot().keySet()) {
+                if (key.endsWith(suffix)) CACHE.remove(key);
+            }
+        }
+    }
+
+    static void clearMuse(Context c, long id) {
+        synchronized (CACHE) {
+            CACHE.remove(museFile(c, id).getAbsolutePath());
+        }
+        new AtomicFile(museFile(c, id)).delete();
+    }
+
+    /** 将从页面抓到的原始图片字节裁方为 256x256 PNG 并原子写入 muse_<id>.png。 */
+    static boolean persistMuseFromRaw(Context c, long id, byte[] rawImage) {
+        if (rawImage == null || rawImage.length == 0 || rawImage.length > MAX_INPUT_BYTES) return false;
+        Bitmap bmp = decode(rawImage, OUT_SIZE);
+        if (bmp == null) return false;
+        byte[] png;
+        try {
+            ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+            if (!bmp.compress(Bitmap.CompressFormat.PNG, 100, bytes)) return false;
+            png = bytes.toByteArray();
+        } finally {
+            bmp.recycle();
+        }
+        if (java.util.Arrays.equals(png, savedMuseBytes(c, id))) return false;
+        AtomicFile atomic = new AtomicFile(museFile(c, id));
+        FileOutputStream out = null;
+        try {
+            out = atomic.startWrite();
+            out.write(png);
+            atomic.finishWrite(out);
+            out = null;
+            if (!java.util.Arrays.equals(png, savedMuseBytes(c, id))) return false;
+            evictMuse(id);
+            return true;
+        } catch (IOException | RuntimeException e) {
+            return false;
+        } finally {
+            if (out != null) atomic.failWrite(out);
+        }
+    }
+
     static File poolFile(Context c, String poolId) {
         String safe = poolId == null ? "pool" : poolId.replaceAll("[^A-Za-z0-9_-]", "_");
         return new File(new File(c.getFilesDir(), "avatars"), "pool_" + safe + ".png");
@@ -211,7 +287,10 @@ final class AvatarStore {
     }
 
     static Bitmap shortcutIcon(Context c, Account a) {
-        Bitmap img = a != null && a.hasImage ? load(c, a.id) : null;
+        Bitmap img = null;
+        if (a != null) {
+            img = a.hasImage ? load(c, a.id) : loadMuse(c, a.id);
+        }
         return renderShortcutIcon(img, a != null ? a.avatar : "m");
     }
 
@@ -223,7 +302,7 @@ final class AvatarStore {
             if (img == null && pool.avatar != null && !pool.avatar.trim().isEmpty()) {
                 text = pool.avatar;
             } else if (img == null && fallbackMember != null) {
-                if (fallbackMember.hasImage) img = load(c, fallbackMember.id);
+                img = fallbackMember.hasImage ? load(c, fallbackMember.id) : loadMuse(c, fallbackMember.id);
                 text = fallbackMember.avatar;
             }
         }

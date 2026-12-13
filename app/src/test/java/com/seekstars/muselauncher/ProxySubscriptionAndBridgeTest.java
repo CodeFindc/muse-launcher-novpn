@@ -304,6 +304,24 @@ public class ProxySubscriptionAndBridgeTest {
         assertFalse(stripped.contains("11111111"));
     }
 
+    @Test
+    public void museAvatarHelperParsesPayloadAndDecodesDataUrl() {
+        String script = MuseAvatarHelper.buildExtractScript();
+        assertTrue(script.contains("window.MuseAvatar.onMuseAvatar"));
+
+        byte[] sample = new byte[]{(byte) 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A};
+        String b64 = Base64.getEncoder().encodeToString(sample);
+        String json = "{\"sig\":\"IMG:https://muse.ai/a.png\",\"dataUrl\":\"data:image/png;base64,"
+                + b64 + "\",\"url\":\"https://muse.ai/a.png\"}";
+        MuseAvatarHelper.AvatarPayload p = MuseAvatarHelper.parsePayload(json);
+        assertNotNull(p);
+        assertEquals("IMG:https://muse.ai/a.png", p.signature);
+        byte[] decoded = MuseAvatarHelper.decodeDataUrlPng(p.dataUrl);
+        assertNotNull(decoded);
+        assertEquals(sample.length, decoded.length);
+        assertNull(MuseAvatarHelper.decodeDataUrlPng("not-a-data-url"));
+    }
+
     // ---------- Helpers ----------
 
     private static final class FakeBridgeEngine implements BridgeEngine {
