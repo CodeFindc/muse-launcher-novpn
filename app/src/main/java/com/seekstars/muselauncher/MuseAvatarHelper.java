@@ -1,5 +1,6 @@
 package com.seekstars.muselauncher;
 
+import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.ByteArrayOutputStream;
@@ -9,15 +10,19 @@ import java.net.HttpURLConnection;
 import java.net.InetSocketAddress;
 import java.net.Proxy;
 import java.net.URL;
+import java.util.ArrayList;
 import java.util.Base64;
+import java.util.List;
 import java.util.Locale;
 
 /**
- * 从 muse.ai 页面自动提取 Muse 形象/头像，并同步到左侧账号头像（用户未自定义上传头像时的默认形象）。
+ * 从 muse.ai 页面顶部居中的 Muse 形象气泡精准抓取静态/动态多帧头像，
+ * 同步到左侧栏图标联动播放（旁聊页面不显示顶部 Muse 形象时左侧依然动态展示）。
  */
 public final class MuseAvatarHelper {
 
     private static final int MAX_AVATAR_BYTES = 2 * 1024 * 1024;
+    static final int MAX_ANIM_FRAMES = 8;
 
     private MuseAvatarHelper() {
     }
@@ -26,77 +31,116 @@ public final class MuseAvatarHelper {
         public final String signature;
         public final String dataUrl;
         public final String url;
+        public final List<String> frames;
 
-        public AvatarPayload(String signature, String dataUrl, String url) {
+        public AvatarPayload(String signature, String dataUrl, String url, List<String> frames) {
             this.signature = signature == null ? "" : signature;
             this.dataUrl = dataUrl == null ? "" : dataUrl;
             this.url = url == null ? "" : url;
+            this.frames = frames != null ? frames : new ArrayList<>();
         }
     }
 
     /**
-     * 注入 muse.ai 页面的轻量脚本：
-     * 1. 按启发式权重查找页面中的 Muse 形象/头像（支持 img / video / canvas，避开用户上传附件与极小图标）；
-     * 2. 优先在页面内居中裁方为 256x256 PNG dataURL（零跨域网络请求）；
-     * 3. 若图片跨域导致 canvas 污染，则回传图片 URL 由原生侧带代理与 Cookie 拉取；
-     * 4. 通过 window.MuseAvatar.onMuseAvatar(json) 通知原生端。
+     * 精准定位 muse.ai 页面顶部居中的 Muse 形象（排除聊天区消息图片）：
+     * - 位置要求：顶部区域（top <= 180px）且水平居中（中心偏移 <= 屏幕宽 28%）；
+     * - 尺寸要求：头像大小（32..145px，接近正方形 0.72..1.38），优先圆形或附近含 "Muse" 标签；
+     * - 动态联动：对 <video> / <canvas> / 动态 <img> 连续采样 6 帧（间隔 240ms，128x128）并去重，
+     *   若检测到动画帧则回传 frames 数组驱动左侧栏 AnimationDrawable 联动播放。
      */
     public static String buildExtractScript() {
         return "(function(){"
                 + "if(!window.MuseAvatar||!window.MuseAvatar.onMuseAvatar)return;"
-                + "function scoreEl(el,rect,tag){"
-                + "  if(!rect||rect.width<28||rect.height<28)return -1;"
-                + "  if(rect.width>520||rect.height>520)return -1;"
-                + "  var ratio=rect.width/rect.height;"
-                + "  if(ratio<0.55||ratio>1.8)return -1;"
-                + "  var s=10;"
-                + "  var meta=((el.getAttribute('alt')||'')+' '+(el.getAttribute('aria-label')||'')+' '"
-                + "    +(el.className&&typeof el.className==='string'?el.className:'')+' '"
-                + "    +(el.src||el.currentSrc||'')).toLowerCase();"
-                + "  if(/muse|persona|character|mascot|companion|assistant|bot|avatar/.test(meta))s+=50;"
-                + "  if(/avatar|persona|character|muse/.test(el.src||el.currentSrc||''))s+=30;"
+                + "if(window.__museAvatarCapturing)return;"
+                + "var vw=window.innerWidth||360;"
+                + "function hasMuseLabelNear(el){"
+                + "  var p=el;"
+                + "  for(var d=0;d<4&&p;d++){"
+                + "    var t=(p.innerText||'').trim();"
+                + "    if(t.length>0&&t.length<=24&&/muse/i.test(t))return true;"
+                + "    p=p.parentElement;"
+                + "  }"
+                + "  return false;"
+                + "}"
+                + "function scoreTopMuse(el,r,tag){"
+                + "  if(!r||r.width<30||r.height<30)return -1;"
+                + "  if(r.width>155||r.height>155)return -1;"
+                + "  if(r.top<-10||r.top>185)return -1;"
+                + "  var cx=(r.left+r.right)/2;"
+                + "  if(Math.abs(cx-vw/2)>vw*0.30)return -1;"
+                + "  var ratio=r.width/r.height;"
+                + "  if(ratio<0.70||ratio>1.42)return -1;"
+                + "  if(tag==='IMG'&&(el.naturalWidth<28||el.naturalHeight<28))return -1;"
+                + "  if(tag==='VIDEO'&&(el.videoWidth<28||el.videoHeight<28))return -1;"
+                + "  if(tag==='CANVAS'&&(el.width<28||el.height<28))return -1;"
+                + "  var s=30;"
+                + "  if(hasMuseLabelNear(el))s+=80;"
+                + "  if(Math.abs(cx-vw/2)<vw*0.14)s+=35;"
+                + "  if(r.top>=0&&r.top<=120)s+=25;"
                 + "  var st=window.getComputedStyle(el);"
-                + "  if(st&&st.borderRadius&&st.borderRadius!=='0px')s+=15;"
-                + "  if(rect.width>=40&&rect.width<=260&&Math.abs(ratio-1)<0.2)s+=20;"
-                + "  if(rect.top>=0&&rect.top<window.innerHeight*0.75)s+=10;"
-                + "  if(/upload|attachment|thumbnail|user-avatar|profile-menu|emoji|icon|logo-text/.test(meta))s-=40;"
-                + "  if(tag==='IMG'&&(el.naturalWidth<32||el.naturalHeight<32))return -1;"
-                + "  if(tag==='VIDEO'&&(el.videoWidth<32||el.videoHeight<32))return -1;"
-                + "  if(tag==='CANVAS'&&(el.width<32||el.height<32))return -1;"
+                + "  if(st&&st.borderRadius&&st.borderRadius!=='0px')s+=20;"
+                + "  if(tag==='VIDEO'||tag==='CANVAS')s+=25;"
+                + "  var meta=((el.getAttribute('alt')||'')+' '+(el.getAttribute('aria-label')||'')+' '+(el.src||el.currentSrc||'')).toLowerCase();"
+                + "  if(/muse|persona|character|avatar|mascot/.test(meta))s+=25;"
+                + "  if(/icon|menu|gift|badge|close/.test(meta))s-=50;"
                 + "  return s;"
                 + "}"
                 + "var best=null,bestScore=-1,bestTag='';"
-                + "['IMG','VIDEO','CANVAS'].forEach(function(tag){"
+                + "['VIDEO','CANVAS','IMG'].forEach(function(tag){"
                 + "  var list=document.getElementsByTagName(tag);"
                 + "  for(var i=0;i<list.length;i++){"
                 + "    var el=list[i];"
                 + "    try{"
                 + "      var r=el.getBoundingClientRect();"
-                + "      var sc=scoreEl(el,r,tag);"
+                + "      var sc=scoreTopMuse(el,r,tag);"
                 + "      if(sc>bestScore){bestScore=sc;best=el;bestTag=tag;}"
                 + "    }catch(e){}"
                 + "  }"
                 + "});"
-                + "if(!best||bestScore<40)return;"
+                + "if(!best||bestScore<65)return;"
                 + "var srcUrl=(bestTag==='IMG'?(best.currentSrc||best.src||''):(bestTag==='VIDEO'?(best.poster||best.currentSrc||best.src||''):''));"
                 + "var sig=bestTag+':'+(srcUrl||(best.width+'x'+best.height));"
-                + "if(window.__museAvatarLastSig===sig)return;"
-                + "var dataUrl='';"
-                + "try{"
-                + "  var sw=bestTag==='IMG'?best.naturalWidth:(bestTag==='VIDEO'?best.videoWidth:best.width);"
-                + "  var sh=bestTag==='IMG'?best.naturalHeight:(bestTag==='VIDEO'?best.videoHeight:best.height);"
-                + "  var side=Math.min(sw,sh);"
-                + "  if(side>0){"
+                + "if(window.__museAvatarLastSig===sig&&Date.now()-(window.__museAvatarLastTs||0)<15000)return;"
+                + "function grabFrame(el,tag){"
+                + "  try{"
+                + "    var sw=tag==='IMG'?el.naturalWidth:(tag==='VIDEO'?el.videoWidth:el.width);"
+                + "    var sh=tag==='IMG'?el.naturalHeight:(tag==='VIDEO'?el.videoHeight:el.height);"
+                + "    var side=Math.min(sw,sh);"
+                + "    if(side<=0)return '';"
                 + "    var sx=Math.floor((sw-side)/2),sy=Math.floor((sh-side)/2);"
-                + "    var c=document.createElement('canvas');c.width=256;c.height=256;"
+                + "    var c=document.createElement('canvas');c.width=128;c.height=128;"
                 + "    var ctx=c.getContext('2d');"
-                + "    ctx.drawImage(best,sx,sy,side,side,0,0,256,256);"
-                + "    dataUrl=c.toDataURL('image/png');"
+                + "    ctx.drawImage(el,sx,sy,side,side,0,0,128,128);"
+                + "    return c.toDataURL('image/png');"
+                + "  }catch(e){return '';}"
+                + "}"
+                + "var first=grabFrame(best,bestTag);"
+                + "if(!first){"
+                + "  if(srcUrl&&/^https?:\\/\\//i.test(srcUrl)){"
+                + "    window.__museAvatarLastSig=sig;window.__museAvatarLastTs=Date.now();"
+                + "    window.MuseAvatar.onMuseAvatar(JSON.stringify({sig:sig,dataUrl:'',url:srcUrl,frames:[]}));"
                 + "  }"
-                + "}catch(e){dataUrl='';}"
-                + "if(!dataUrl&&(!srcUrl||!/^https?:\\/\\//i.test(srcUrl)))return;"
-                + "window.__museAvatarLastSig=sig;"
-                + "window.MuseAvatar.onMuseAvatar(JSON.stringify({sig:sig,dataUrl:dataUrl,url:srcUrl}));"
+                + "  return;"
+                + "}"
+                + "if(bestTag==='IMG'){"
+                + "  window.__museAvatarLastSig=sig;window.__museAvatarLastTs=Date.now();"
+                + "  window.MuseAvatar.onMuseAvatar(JSON.stringify({sig:sig,dataUrl:first,url:srcUrl,frames:[first]}));"
+                + "  return;"
+                + "}"
+                + "window.__museAvatarCapturing=true;"
+                + "var frames=[first];"
+                + "var count=1,maxFrames=6;"
+                + "var timer=setInterval(function(){"
+                + "  var f=grabFrame(best,bestTag);"
+                + "  if(f&&f!==frames[frames.length-1])frames.push(f);"
+                + "  count++;"
+                + "  if(count>=maxFrames){"
+                + "    clearInterval(timer);"
+                + "    window.__museAvatarCapturing=false;"
+                + "    window.__museAvatarLastSig=sig;window.__museAvatarLastTs=Date.now();"
+                + "    window.MuseAvatar.onMuseAvatar(JSON.stringify({sig:sig,dataUrl:frames[0],url:srcUrl,frames:frames}));"
+                + "  }"
+                + "},240);"
                 + "})();";
     }
 
@@ -107,8 +151,20 @@ public final class MuseAvatarHelper {
             String sig = o.optString("sig", "").trim();
             String dataUrl = o.optString("dataUrl", "").trim();
             String url = o.optString("url", "").trim();
-            if (dataUrl.isEmpty() && url.isEmpty()) return null;
-            return new AvatarPayload(sig, dataUrl, url);
+            List<String> frames = new ArrayList<>();
+            JSONArray arr = o.optJSONArray("frames");
+            if (arr != null) {
+                int limit = Math.min(arr.length(), MAX_ANIM_FRAMES);
+                for (int i = 0; i < limit; i++) {
+                    String f = arr.optString(i, "").trim();
+                    if (!f.isEmpty()) frames.add(f);
+                }
+            }
+            if (frames.isEmpty() && !dataUrl.isEmpty()) {
+                frames.add(dataUrl);
+            }
+            if (frames.isEmpty() && url.isEmpty()) return null;
+            return new AvatarPayload(sig, dataUrl, url, frames);
         } catch (Exception e) {
             return null;
         }

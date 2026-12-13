@@ -396,6 +396,7 @@ public class MainActivity extends AppCompatActivity {
     protected void onCreate(Bundle savedInstanceState) {
         CrashLogHelper.install(this);
         SingBoxBridge.init(this);
+        ProxySubscriptionStore.warmUpAsync(this);
         store = new AccountsStore(this);
         darkTheme = store.isDarkTheme();
         AppCompatDelegate.setDefaultNightMode(
@@ -1079,10 +1080,10 @@ public class MainActivity extends AppCompatActivity {
             });
         }
 
-        // 代理订阅管理（内置 sing-box）
+        // 代理订阅管理（内置 sing-box，读内存单例 0ms 响应）
         TextView gsSubSummary = content.findViewById(R.id.gsSubSummary);
         TextView gsBtnSubManage = content.findViewById(R.id.gsBtnSubManage);
-        ProxySubscriptionStore subStore = new ProxySubscriptionStore(this);
+        ProxySubscriptionStore subStore = ProxySubscriptionStore.getInstance(this);
         Runnable updateSubSummaryView = () -> {
             int subCnt = subStore.allSubscriptions().size();
             int nodeCnt = subStore.totalNodeCount();
@@ -2807,8 +2808,12 @@ public class MainActivity extends AppCompatActivity {
             if (acct == null || acct.hasImage) return;
             final String acctProxy = acct.proxy;
             downloadExecutor.execute(() -> {
-                byte[] raw = MuseAvatarHelper.decodeDataUrlPng(payload.dataUrl);
-                if (raw == null && !payload.url.isEmpty()) {
+                java.util.List<byte[]> decodedFrames = new java.util.ArrayList<>();
+                for (String f : payload.frames) {
+                    byte[] b = MuseAvatarHelper.decodeDataUrlPng(f);
+                    if (b != null && b.length > 0) decodedFrames.add(b);
+                }
+                if (decodedFrames.isEmpty() && !payload.url.isEmpty()) {
                     String cookie = null;
                     try {
                         Profile prof = profileStore != null
@@ -2818,10 +2823,11 @@ public class MainActivity extends AppCompatActivity {
                         }
                     } catch (Throwable ignored) {
                     }
-                    raw = MuseAvatarHelper.fetchAvatarUrl(payload.url, cookie, acctProxy);
+                    byte[] fetched = MuseAvatarHelper.fetchAvatarUrl(payload.url, cookie, acctProxy);
+                    if (fetched != null && fetched.length > 0) decodedFrames.add(fetched);
                 }
-                if (raw == null || raw.length == 0) return;
-                boolean changed = AvatarStore.persistMuseFromRaw(getApplicationContext(), accountId, raw);
+                if (decodedFrames.isEmpty()) return;
+                boolean changed = AvatarStore.persistMuseFrames(getApplicationContext(), accountId, decodedFrames);
                 if (changed) {
                     mainHandler.post(() -> {
                         if (isFinishing() || isDestroyed()) return;

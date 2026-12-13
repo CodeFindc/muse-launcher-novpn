@@ -24,11 +24,32 @@ public class ProxySubscriptionStore {
     private static final String PREFS = "proxy_subscriptions";
     private static final String KEY_SUBS = "subscriptions";
     private static final String KEY_NODES = "nodes";
+    private static volatile ProxySubscriptionStore INSTANCE;
 
     private final KeyValueStore prefs;
     private final ProxyCrypto crypto;
     private final List<ProxySubscription> subscriptions = new ArrayList<>();
     private final List<ProxyNode> nodes = new ArrayList<>();
+    private boolean legacyNeedsMigration = false;
+
+    /** 进程级缓存单例：避免每次打开全局设置/账号配置重复反序列化与解密。 */
+    public static ProxySubscriptionStore getInstance(Context ctx) {
+        ProxySubscriptionStore hit = INSTANCE;
+        if (hit != null) return hit;
+        synchronized (ProxySubscriptionStore.class) {
+            if (INSTANCE == null) {
+                INSTANCE = new ProxySubscriptionStore(ctx.getApplicationContext());
+            }
+            return INSTANCE;
+        }
+    }
+
+    /** 应用启动后在后台预热单例（含旧版逐条加密自动迁移），确保点开全局设置 0ms 响应。 */
+    public static void warmUpAsync(Context ctx) {
+        if (ctx == null) return;
+        final Context app = ctx.getApplicationContext();
+        new Thread(() -> getInstance(app), "sub-store-warmup").start();
+    }
 
     public ProxySubscriptionStore(Context ctx) {
         this(new SharedPreferencesStore(ctx, PREFS), new ProxyCrypto());
@@ -51,9 +72,14 @@ public class ProxySubscriptionStore {
     private void load() {
         subscriptions.clear();
         nodes.clear();
+        legacyNeedsMigration = false;
+        String rawSubsStored = prefs.getString(KEY_SUBS, "[]");
+        String rawNodesStored = prefs.getString(KEY_NODES, "[]");
+        boolean subsBulkEnc = ProxyCrypto.isEncrypted(rawSubsStored);
+        boolean nodesBulkEnc = ProxyCrypto.isEncrypted(rawNodesStored);
         // 支持整块加密（新格式：1次 AES/GCM）并向下兼容旧版逐条加密格式
-        String subsJson = decryptIfNeeded(prefs.getString(KEY_SUBS, "[]"));
-        String nodesJson = decryptIfNeeded(prefs.getString(KEY_NODES, "[]"));
+        String subsJson = decryptIfNeeded(rawSubsStored);
+        String nodesJson = decryptIfNeeded(rawNodesStored);
         if (subsJson.isEmpty()) subsJson = "[]";
         if (nodesJson.isEmpty()) nodesJson = "[]";
         try {
@@ -63,7 +89,9 @@ public class ProxySubscriptionStore {
                 if (o == null) continue;
                 String id = o.optString("id", "").trim();
                 if (id.isEmpty()) continue;
-                String url = decryptIfNeeded(o.optString("url", ""));
+                String storedUrl = o.optString("url", "");
+                if (!subsBulkEnc && ProxyCrypto.isEncrypted(storedUrl)) legacyNeedsMigration = true;
+                String url = decryptIfNeeded(storedUrl);
                 subscriptions.add(new ProxySubscription(
                         id,
                         o.optString("name", ""),
@@ -81,7 +109,9 @@ public class ProxySubscriptionStore {
             for (int i = 0; i < arr.length(); i++) {
                 JSONObject o = arr.optJSONObject(i);
                 if (o == null) continue;
-                String rawUri = decryptIfNeeded(o.optString("rawUri", ""));
+                String storedUri = o.optString("rawUri", "");
+                if (!nodesBulkEnc && ProxyCrypto.isEncrypted(storedUri)) legacyNeedsMigration = true;
+                String rawUri = decryptIfNeeded(storedUri);
                 if (rawUri.isEmpty()) continue;
                 nodes.add(new ProxyNode(
                         o.optString("id", ""),
@@ -94,6 +124,11 @@ public class ProxySubscriptionStore {
                 ));
             }
         } catch (Exception ignored) {
+        }
+        // 自动将旧版逐条加密迁移为整块加密，彻底消除后续读取卡顿
+        if (legacyNeedsMigration && (!subscriptions.isEmpty() || !nodes.isEmpty())) {
+            legacyNeedsMigration = false;
+            persist();
         }
     }
 

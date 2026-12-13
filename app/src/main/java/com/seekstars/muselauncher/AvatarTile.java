@@ -5,6 +5,8 @@ import android.graphics.Bitmap;
 import android.graphics.Paint;
 import android.graphics.Rect;
 import android.graphics.Typeface;
+import android.graphics.drawable.AnimationDrawable;
+import android.graphics.drawable.BitmapDrawable;
 import android.graphics.drawable.GradientDrawable;
 import android.icu.text.BreakIterator;
 import android.text.Layout;
@@ -42,13 +44,40 @@ final class AvatarTile {
         FIT_CACHE.evictAll();
     }
 
-    /** 组合入口：用户手动上传图片优先，否则回退页面同步的 Muse 形象，再回退文字磁贴 */
+    /** 组合入口：用户手动上传图片优先，否则回退页面同步的 Muse 动态/静态形象，再回退文字磁贴 */
     static View create(Context c, int sizePx, float maxTextSp, Account a) {
         if (a != null) {
-            Bitmap bmp = a.hasImage ? AvatarStore.load(c, a.id) : AvatarStore.loadMuse(c, a.id);
-            if (bmp != null) return image(c, sizePx, bmp);
+            if (a.hasImage) {
+                Bitmap bmp = AvatarStore.load(c, a.id);
+                if (bmp != null) return image(c, sizePx, bmp);
+            } else {
+                java.util.List<Bitmap> frames = AvatarStore.loadMuseFrames(c, a.id);
+                if (frames.size() > 1) return animatedImage(c, sizePx, frames);
+                if (frames.size() == 1) return image(c, sizePx, frames.get(0));
+            }
         }
         return text(c, sizePx, maxTextSp, a == null ? null : a.avatar);
+    }
+
+    static ImageView animatedImage(Context c, int sizePx, java.util.List<Bitmap> frames) {
+        ImageView iv = new ImageView(c);
+        iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        AnimationDrawable anim = new AnimationDrawable();
+        anim.setOneShot(false);
+        for (Bitmap f : frames) {
+            if (f != null && !f.isRecycled()) {
+                anim.addFrame(new BitmapDrawable(c.getResources(), f), 260);
+            }
+        }
+        iv.setImageDrawable(anim);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(0xFFFFFFFF);
+        bg.setCornerRadius(sizePx * 0.275f);
+        iv.setBackground(bg);
+        iv.setClipToOutline(true);
+        iv.setLayoutParams(new ViewGroup.LayoutParams(sizePx, sizePx));
+        iv.post(anim::start);
+        return iv;
     }
 
     /** 合并工作组头像磁贴：优先使用工作组自定义图片/文字头像，未配置时回退至当前活跃子号头像 */

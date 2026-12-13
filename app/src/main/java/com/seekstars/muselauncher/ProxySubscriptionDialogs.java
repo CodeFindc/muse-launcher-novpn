@@ -52,7 +52,6 @@ public final class ProxySubscriptionDialogs {
                                         String currentProxy,
                                         Runnable onChanged) {
         if (activity == null || activity.isFinishing() || activity.isDestroyed()) return;
-        subStore.reload();
 
         LinearLayout root = new LinearLayout(activity);
         root.setOrientation(LinearLayout.VERTICAL);
@@ -431,7 +430,6 @@ public final class ProxySubscriptionDialogs {
                                             String currentProxy,
                                             NodePickCallback callback) {
         if (activity == null || activity.isFinishing() || activity.isDestroyed()) return;
-        subStore.reload();
 
         LinearLayout root = new LinearLayout(activity);
         root.setOrientation(LinearLayout.VERTICAL);

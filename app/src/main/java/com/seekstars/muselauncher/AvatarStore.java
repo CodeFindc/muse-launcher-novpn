@@ -46,10 +46,17 @@ final class AvatarStore {
         return new File(new File(c.getFilesDir(), "avatars"), "acct_" + id + ".png");
     }
 
-    /** 页面自动同步的 Muse 形象头像文件（独立存放，不覆盖用户手动上传的 acct_<id>.png） */
+    /** 页面自动同步的 Muse 形象头像文件（v2 精准顶部形象，独立存放，不覆盖用户手动上传的 acct_<id>.png） */
     static File museFile(Context c, long id) {
-        return new File(new File(c.getFilesDir(), "avatars"), "muse_" + id + ".png");
+        return new File(new File(c.getFilesDir(), "avatars"), "muse_v2_" + id + ".png");
     }
+
+    static File museFrameFile(Context c, long id, int index) {
+        return new File(new File(c.getFilesDir(), "avatars"), "muse_v2_" + id + "_f" + index + ".png");
+    }
+
+    private static final java.util.Map<Long, java.util.List<Bitmap>> MUSE_FRAME_CACHE =
+            new java.util.concurrent.ConcurrentHashMap<>();
 
     static Bitmap loadMuse(Context c, long id) {
         File f = museFile(c, id);
@@ -67,6 +74,29 @@ final class AvatarStore {
         return bmp;
     }
 
+    /** 加载该账号的 Muse 动态头像帧列表（若仅有静态图则返回 1 帧，无则返回空）。 */
+    static java.util.List<Bitmap> loadMuseFrames(Context c, long id) {
+        java.util.List<Bitmap> cached = MUSE_FRAME_CACHE.get(id);
+        if (cached != null && !cached.isEmpty()) return cached;
+        java.util.List<Bitmap> frames = new java.util.ArrayList<>();
+        Bitmap f0 = loadMuse(c, id);
+        if (f0 != null) frames.add(f0);
+        for (int i = 1; i < MuseAvatarHelper.MAX_ANIM_FRAMES; i++) {
+            File ff = museFrameFile(c, id, i);
+            if (!ff.exists()) break;
+            try (InputStream in = new AtomicFile(ff).openRead()) {
+                Bitmap b = decode(readAll(in), 128);
+                if (b != null) frames.add(b);
+            } catch (Exception ignored) {
+                break;
+            }
+        }
+        if (!frames.isEmpty()) {
+            MUSE_FRAME_CACHE.put(id, frames);
+        }
+        return frames;
+    }
+
     static byte[] savedMuseBytes(Context c, long id) {
         try (InputStream in = new AtomicFile(museFile(c, id)).openRead()) {
             return readAll(in);
@@ -76,8 +106,9 @@ final class AvatarStore {
     }
 
     static void evictMuse(long id) {
+        MUSE_FRAME_CACHE.remove(id);
         synchronized (CACHE) {
-            String suffix = File.separator + "muse_" + id + ".png";
+            String suffix = File.separator + "muse_v2_" + id + ".png";
             for (String key : CACHE.snapshot().keySet()) {
                 if (key.endsWith(suffix)) CACHE.remove(key);
             }
@@ -85,10 +116,58 @@ final class AvatarStore {
     }
 
     static void clearMuse(Context c, long id) {
+        MUSE_FRAME_CACHE.remove(id);
         synchronized (CACHE) {
             CACHE.remove(museFile(c, id).getAbsolutePath());
         }
         new AtomicFile(museFile(c, id)).delete();
+        for (int i = 1; i < MuseAvatarHelper.MAX_ANIM_FRAMES; i++) {
+            new AtomicFile(museFrameFile(c, id, i)).delete();
+        }
+    }
+
+    /** 将从页面抓到的多帧动态图片保存为 muse_v2_<id>.png + muse_v2_<id>_f1..N.png。 */
+    static boolean persistMuseFrames(Context c, long id, java.util.List<byte[]> rawFrames) {
+        if (rawFrames == null || rawFrames.isEmpty()) return false;
+        boolean changed = persistMuseFromRaw(c, id, rawFrames.get(0));
+        int count = Math.min(rawFrames.size(), MuseAvatarHelper.MAX_ANIM_FRAMES);
+        for (int i = 1; i < count; i++) {
+            byte[] raw = rawFrames.get(i);
+            if (raw == null || raw.length == 0) continue;
+            Bitmap bmp = decode(raw, 128);
+            if (bmp == null) continue;
+            byte[] png;
+            try {
+                ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+                if (!bmp.compress(Bitmap.CompressFormat.PNG, 90, bytes)) continue;
+                png = bytes.toByteArray();
+            } finally {
+                bmp.recycle();
+            }
+            AtomicFile atomic = new AtomicFile(museFrameFile(c, id, i));
+            FileOutputStream out = null;
+            try {
+                out = atomic.startWrite();
+                out.write(png);
+                atomic.finishWrite(out);
+                out = null;
+                changed = true;
+            } catch (IOException | RuntimeException ignored) {
+            } finally {
+                if (out != null) atomic.failWrite(out);
+            }
+        }
+        for (int i = count; i < MuseAvatarHelper.MAX_ANIM_FRAMES; i++) {
+            File old = museFrameFile(c, id, i);
+            if (old.exists()) {
+                new AtomicFile(old).delete();
+                changed = true;
+            }
+        }
+        if (changed) {
+            evictMuse(id);
+        }
+        return changed;
     }
 
     /** 将从页面抓到的原始图片字节裁方为 256x256 PNG 并原子写入 muse_<id>.png。 */

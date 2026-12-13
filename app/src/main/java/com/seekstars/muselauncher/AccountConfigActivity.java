@@ -95,7 +95,7 @@ public class AccountConfigActivity extends AppCompatActivity {
     protected void onCreate(Bundle savedInstanceState) {
         SingBoxBridge.init(this);
         store = new AccountsStore(this);
-        subStore = new ProxySubscriptionStore(this);
+        subStore = ProxySubscriptionStore.getInstance(this);
         LocaleHelper.applyLanguage(store.getLanguage());
         super.onCreate(savedInstanceState);
         setContentView(R.layout.activity_config);
