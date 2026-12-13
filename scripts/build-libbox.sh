@@ -6,7 +6,7 @@ set -euo pipefail
 #
 # Requirements: Go 1.23+, Android SDK + NDK (ANDROID_HOME & ANDROID_NDK_HOME)
 
-SING_BOX_VERSION="${SING_BOX_VERSION:-v1.11.4}"
+SING_BOX_VERSION="${SING_BOX_VERSION:-v1.14.9}"
 TARGETS="${TARGETS:-android/arm64}"
 TAGS="with_gvisor,with_quic,with_dhcp,with_wireguard,with_utls,with_acme,with_clash_api"
 

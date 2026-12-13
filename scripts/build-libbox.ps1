@@ -1,5 +1,5 @@
 param(
-    [string]$SingBoxVersion = "v1.11.4",
+    [string]$SingBoxVersion = "v1.14.9",
     [string]$Targets = "android/arm64"
 )
 

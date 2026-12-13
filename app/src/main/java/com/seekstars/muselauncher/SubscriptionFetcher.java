@@ -67,7 +67,7 @@ public final class SubscriptionFetcher {
             conn.setInstanceFollowRedirects(false);
             conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
             conn.setReadTimeout(READ_TIMEOUT_MS);
-            conn.setRequestProperty("User-Agent", "sing-box/1.11.0 MuseLauncher/" + BuildConfig.VERSION_NAME);
+            conn.setRequestProperty("User-Agent", selectUserAgent(current));
             conn.setRequestProperty("Accept", "*/*");
 
             int code = conn.getResponseCode();
@@ -103,6 +103,24 @@ public final class SubscriptionFetcher {
             }
         }
         throw new IOException("Too many redirects");
+    }
+
+    /** 按订阅 URL 路径自动匹配客户端 User-Agent，兼容 GLaDOS 等按 UA/版本分发格式的订阅源。 */
+    static String selectUserAgent(String url) {
+        if (url == null) return "sing-box/1.14.9 clash.meta";
+        String lower = url.toLowerCase(Locale.ROOT);
+        if (lower.contains("/sfa/")) return "SFA/1.14.9 (sing-box 1.14.9)";
+        if (lower.contains("/singbox/") || lower.contains("/sft/")) return "sing-box/1.14.9";
+        if (lower.contains("/mihomo/") || lower.contains("/clash/")
+                || lower.contains("/openclash/") || lower.contains("/stash/")
+                || lower.endsWith(".yaml") || lower.endsWith(".yml")) {
+            return "clash.meta/1.19.0 mihomo";
+        }
+        if (lower.contains("/surge/")) return "Surge/5.0";
+        if (lower.contains("/surfboard/")) return "Surfboard/2.25.0";
+        if (lower.contains("/quantumultx/")) return "Quantumult%20X/1.5.0";
+        if (lower.contains("/subscribe/") || lower.contains("/servers")) return "Shadowrocket/2.2";
+        return "sing-box/1.14.9 clash.meta";
     }
 
     private static Proxy buildJavaProxy(String proxyUrl) {

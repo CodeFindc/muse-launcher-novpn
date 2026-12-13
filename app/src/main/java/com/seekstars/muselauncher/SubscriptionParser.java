@@ -24,6 +24,8 @@ public final class SubscriptionParser {
 
     public static final String FORMAT_SINGBOX = "sing-box";
     public static final String FORMAT_CLASH = "clash";
+    public static final String FORMAT_SURGE = "surge";
+    public static final String FORMAT_QUANTUMULTX = "quantumultx";
     public static final String FORMAT_URI_LIST = "uri-list";
     public static final String FORMAT_UNKNOWN = "unknown";
 
@@ -57,13 +59,25 @@ public final class SubscriptionParser {
             if (sb != null) return sb;
         }
 
-        // 2. Clash / Mihomo YAML 订阅
+        // 2. Clash / Mihomo / OpenClash / Stash YAML 订阅
         if (looksLikeClashYaml(trimmed)) {
             ParseResult clash = tryParseClashYaml(trimmed, subscriptionId);
             if (clash != null && !clash.nodes.isEmpty()) return clash;
         }
 
-        // 3. 纯文本多行 URI 或 Base64 编码 URI 列表
+        // 3. Surge / Surfboard / Loon .conf 订阅（[Proxy] 段）
+        if (looksLikeSurgeConf(trimmed)) {
+            ParseResult surge = tryParseSurgeConf(trimmed, subscriptionId);
+            if (surge != null && !surge.nodes.isEmpty()) return surge;
+        }
+
+        // 4. QuantumultX 订阅（[server_local] 或 shadowsocks=/trojan=/vmess=/vless= 行）
+        if (looksLikeQuantumultX(trimmed)) {
+            ParseResult qx = tryParseQuantumultX(trimmed, subscriptionId);
+            if (qx != null && !qx.nodes.isEmpty()) return qx;
+        }
+
+        // 5. 纯文本多行 URI 或 Base64 编码 URI 列表
         String uriText = trimmed;
         if (!containsKnownUriScheme(trimmed)) {
             try {
@@ -84,31 +98,41 @@ public final class SubscriptionParser {
 
     private static ParseResult tryParseSingBoxJson(String json, String subId) {
         try {
-            JSONArray outbounds;
+            List<JSONObject> items = new ArrayList<>();
             if (json.startsWith("{")) {
                 JSONObject root = new JSONObject(json);
-                outbounds = root.optJSONArray("outbounds");
-                if (outbounds == null) {
-                    // 单条 outbound JSON
-                    if (!root.optString("type", "").isEmpty()) {
-                        outbounds = new JSONArray();
-                        outbounds.put(root);
-                    } else {
-                        return null;
+                JSONArray outbounds = root.optJSONArray("outbounds");
+                if (outbounds != null) {
+                    for (int i = 0; i < outbounds.length(); i++) {
+                        JSONObject o = outbounds.optJSONObject(i);
+                        if (o != null) items.add(o);
                     }
                 }
+                // sing-box 1.11+/1.14+ 中 wireguard 等节点可能放在 endpoints 段
+                JSONArray endpoints = root.optJSONArray("endpoints");
+                if (endpoints != null) {
+                    for (int i = 0; i < endpoints.length(); i++) {
+                        JSONObject o = endpoints.optJSONObject(i);
+                        if (o != null) items.add(o);
+                    }
+                }
+                if (items.isEmpty() && !root.optString("type", "").isEmpty()) {
+                    items.add(root);
+                }
+                if (items.isEmpty()) return null;
             } else {
-                outbounds = new JSONArray(json);
+                JSONArray arr = new JSONArray(json);
+                for (int i = 0; i < arr.length(); i++) {
+                    JSONObject o = arr.optJSONObject(i);
+                    if (o != null) items.add(o);
+                }
+                if (items.isEmpty()) return null;
             }
 
             List<ProxyNode> nodes = new ArrayList<>();
             int skipped = 0;
-            for (int i = 0; i < outbounds.length(); i++) {
-                JSONObject obj = outbounds.optJSONObject(i);
-                if (obj == null) {
-                    skipped++;
-                    continue;
-                }
+            for (int i = 0; i < items.size(); i++) {
+                JSONObject obj = items.get(i);
                 String type = obj.optString("type", "").trim().toLowerCase(Locale.ROOT);
                 if (type.isEmpty() || NON_NODE_SINGBOX_TYPES.contains(type)) {
                     continue;
@@ -116,15 +140,27 @@ public final class SubscriptionParser {
                 String tag = obj.optString("tag", "").trim();
                 String server = obj.optString("server", "").trim();
                 int port = obj.optInt("server_port", 0);
+                if (server.isEmpty() && "wireguard".equals(type)) {
+                    JSONArray peers = obj.optJSONArray("peers");
+                    if (peers != null && peers.length() > 0) {
+                        JSONObject p0 = peers.optJSONObject(0);
+                        if (p0 != null) {
+                            server = p0.optString("address", p0.optString("server", "")).trim();
+                            port = p0.optInt("port", p0.optInt("server_port", 0));
+                        }
+                    }
+                }
                 if (tag.isEmpty()) {
                     tag = !server.isEmpty() ? server + ":" + port : (type + "-" + (i + 1));
                 }
-                // 完整保留原 outbound JSON，仅归一化为 singbox:// URI
+                // 完整保留原 outbound/endpoint JSON；单节点运行时移除外部 detour 避免找不到目标 tag
                 JSONObject copy = new JSONObject(obj.toString());
+                copy.remove("detour");
                 String rawUri = ProxyUriParser.encodeSingBoxOutboundUri(copy, tag);
                 String id = ProxyUriParser.stableId(subId, rawUri);
                 nodes.add(new ProxyNode(id, subId, tag, type, server, port, rawUri));
             }
+            if (nodes.isEmpty()) return null;
             return new ParseResult(FORMAT_SINGBOX, nodes, skipped);
         } catch (Exception e) {
             return null;
@@ -189,9 +225,11 @@ public final class SubscriptionParser {
                     i++;
                     String currentNestedKey = null;
                     int nestedIndent = -1;
+                    String currentSubNestedKey = null;
+                    int subNestedIndent = -1;
                     while (i < lines.length) {
                         String subRaw = lines[i];
-                        String subTrim = subRaw.trim();
+                        String subTrim = stripInlineComment(subRaw).trim();
                         if (subTrim.isEmpty() || subTrim.startsWith("#")) {
                             i++;
                             continue;
@@ -200,9 +238,20 @@ public final class SubscriptionParser {
                         if (subIndent <= itemIndent) {
                             break;
                         }
+                        if (currentSubNestedKey != null && subIndent > subNestedIndent
+                                && currentNestedKey != null) {
+                            Map<String, Object> nested = mapOf(map.get(currentNestedKey));
+                            Map<String, Object> subNested = nested != null ? mapOf(nested.get(currentSubNestedKey)) : null;
+                            if (subNested != null) {
+                                putSimpleKv(subNested, subTrim);
+                            }
+                            i++;
+                            continue;
+                        }
+                        currentSubNestedKey = null;
+                        subNestedIndent = -1;
                         if (currentNestedKey != null && subIndent > nestedIndent) {
-                            @SuppressWarnings("unchecked")
-                            Map<String, Object> nested = (Map<String, Object>) map.get(currentNestedKey);
+                            Map<String, Object> nested = mapOf(map.get(currentNestedKey));
                             if (nested != null) {
                                 if (subTrim.startsWith("- ")) {
                                     @SuppressWarnings("unchecked")
@@ -210,7 +259,15 @@ public final class SubscriptionParser {
                                             "__list__", k -> new ArrayList<String>());
                                     list.add(unquote(subTrim.substring(2).trim()));
                                 } else {
-                                    putSimpleKv(nested, subTrim);
+                                    int nc = findTopLevelColon(subTrim);
+                                    if (nc > 0 && subTrim.substring(nc + 1).trim().isEmpty()) {
+                                        String nk = unquote(subTrim.substring(0, nc).trim());
+                                        nested.put(nk, new HashMap<String, Object>());
+                                        currentSubNestedKey = nk;
+                                        subNestedIndent = subIndent;
+                                    } else {
+                                        putSimpleKv(nested, subTrim);
+                                    }
                                 }
                             }
                             i++;
@@ -218,7 +275,7 @@ public final class SubscriptionParser {
                         }
                         currentNestedKey = null;
                         nestedIndent = -1;
-                        int colon = subTrim.indexOf(':');
+                        int colon = findTopLevelColon(subTrim);
                         if (colon > 0) {
                             String k = unquote(subTrim.substring(0, colon).trim());
                             String v = subTrim.substring(colon + 1).trim();
@@ -337,6 +394,35 @@ public final class SubscriptionParser {
                 String cc = str(m, "congestion-controller");
                 if (!cc.isEmpty()) out.put("congestion_control", cc);
                 applyClashTlsAndTransport(m, out, true);
+            } else if ("anytls".equals(type)) {
+                normProtocol = "anytls";
+                String password = str(m, "password");
+                if (password.isEmpty()) return null;
+                out.put("type", "anytls");
+                out.put("password", password);
+                applyClashTlsAndTransport(m, out, true);
+            } else if ("wireguard".equals(type)) {
+                normProtocol = "wireguard";
+                String priv = str(m, "private-key");
+                String pub = str(m, "public-key");
+                if (priv.isEmpty() || pub.isEmpty()) return null;
+                out.put("type", "wireguard");
+                out.put("private_key", priv);
+                String ip = str(m, "ip");
+                if (!ip.isEmpty()) {
+                    JSONArray addrs = new JSONArray();
+                    addrs.put(ip.contains("/") ? ip : ip + "/32");
+                    out.put("address", addrs);
+                }
+                JSONObject peer = new JSONObject();
+                peer.put("address", server);
+                peer.put("port", port);
+                peer.put("public_key", pub);
+                JSONArray peers = new JSONArray();
+                peers.put(peer);
+                out.put("peers", peers);
+                out.remove("server");
+                out.remove("server_port");
             } else {
                 return null;
             }
@@ -413,7 +499,272 @@ public final class SubscriptionParser {
         }
     }
 
-    // ---------- 3. URI List ----------
+    // ---------- 3. Surge / Surfboard / Loon .conf ----------
+
+    private static boolean looksLikeSurgeConf(String text) {
+        String lower = text.toLowerCase(Locale.ROOT);
+        return lower.contains("[proxy]");
+    }
+
+    private static ParseResult tryParseSurgeConf(String conf, String subId) {
+        String[] lines = conf.replace("\r\n", "\n").replace('\r', '\n').split("\n");
+        boolean inProxySection = false;
+        List<ProxyNode> nodes = new ArrayList<>();
+        int skipped = 0;
+
+        for (String raw : lines) {
+            String l = stripInlineComment(raw).trim();
+            if (l.isEmpty() || l.startsWith("#") || l.startsWith(";")) continue;
+            if (l.startsWith("[") && l.endsWith("]")) {
+                inProxySection = "[proxy]".equalsIgnoreCase(l);
+                continue;
+            }
+            if (!inProxySection) continue;
+            int eq = l.indexOf('=');
+            if (eq <= 0) continue;
+            String name = l.substring(0, eq).trim();
+            String rhs = l.substring(eq + 1).trim();
+            List<String> parts = splitTopLevel(rhs, ',');
+            if (parts.isEmpty()) continue;
+            String type = parts.get(0).trim().toLowerCase(Locale.ROOT);
+            if ("direct".equals(type) || "reject".equals(type) || "reject-tinygif".equals(type)
+                    || "reject-drop".equals(type)) {
+                continue;
+            }
+            if (parts.size() < 3) {
+                skipped++;
+                continue;
+            }
+            String server = parts.get(1).trim();
+            int port = ProxyUriParser.parseIntSafe(parts.get(2).trim());
+            if (server.isEmpty() || port <= 0) {
+                skipped++;
+                continue;
+            }
+            Map<String, String> kv = new HashMap<>();
+            for (int j = 3; j < parts.size(); j++) {
+                String p = parts.get(j).trim();
+                int peq = p.indexOf('=');
+                if (peq > 0) {
+                    kv.put(p.substring(0, peq).trim().toLowerCase(Locale.ROOT),
+                            unquote(p.substring(peq + 1).trim()));
+                } else if (!p.isEmpty() && j == 3 && !kv.containsKey("username")) {
+                    kv.put("_pos3", unquote(p));
+                } else if (!p.isEmpty() && j == 4 && !kv.containsKey("password")) {
+                    kv.put("_pos4", unquote(p));
+                }
+            }
+            ProxyNode node = buildConfProxyNode(name, type, server, port, kv, subId);
+            if (node != null) nodes.add(node);
+            else skipped++;
+        }
+        return new ParseResult(FORMAT_SURGE, nodes, skipped);
+    }
+
+    // ---------- 4. QuantumultX ----------
+
+    private static boolean looksLikeQuantumultX(String text) {
+        String lower = text.toLowerCase(Locale.ROOT);
+        return lower.contains("[server_local]")
+                || lower.contains("shadowsocks=")
+                || lower.contains("trojan=")
+                || lower.contains("vmess=")
+                || lower.contains("vless=");
+    }
+
+    private static ParseResult tryParseQuantumultX(String text, String subId) {
+        String[] lines = text.replace("\r\n", "\n").replace('\r', '\n').split("\n");
+        boolean hasSections = text.toLowerCase(Locale.ROOT).contains("[server_local]");
+        boolean inServerSection = !hasSections;
+        List<ProxyNode> nodes = new ArrayList<>();
+        int skipped = 0;
+
+        for (String raw : lines) {
+            String l = stripInlineComment(raw).trim();
+            if (l.isEmpty() || l.startsWith("#") || l.startsWith(";")) continue;
+            if (l.startsWith("[") && l.endsWith("]")) {
+                inServerSection = "[server_local]".equalsIgnoreCase(l);
+                continue;
+            }
+            if (!inServerSection) continue;
+            int eq = l.indexOf('=');
+            if (eq <= 0) continue;
+            String type = l.substring(0, eq).trim().toLowerCase(Locale.ROOT);
+            if (!("shadowsocks".equals(type) || "trojan".equals(type) || "vmess".equals(type)
+                    || "vless".equals(type) || "http".equals(type) || "socks5".equals(type))) {
+                continue;
+            }
+            List<String> parts = splitTopLevel(l.substring(eq + 1).trim(), ',');
+            if (parts.isEmpty()) {
+                skipped++;
+                continue;
+            }
+            ProxyUriParser.HostPort hp = ProxyUriParser.parseHostPort(parts.get(0).trim());
+            if (hp == null) {
+                skipped++;
+                continue;
+            }
+            Map<String, String> kv = new HashMap<>();
+            for (int j = 1; j < parts.size(); j++) {
+                String p = parts.get(j).trim();
+                int peq = p.indexOf('=');
+                if (peq > 0) {
+                    kv.put(p.substring(0, peq).trim().toLowerCase(Locale.ROOT),
+                            unquote(p.substring(peq + 1).trim()));
+                }
+            }
+            String name = kv.getOrDefault("tag", hp.host + ":" + hp.port);
+            // 归一化 QuantumultX 特有键名到通用字段
+            if (kv.containsKey("tls-host") && !kv.containsKey("sni")) kv.put("sni", kv.get("tls-host"));
+            if (kv.containsKey("obfs-host") && !kv.containsKey("sni")) kv.put("sni", kv.get("obfs-host"));
+            if ("true".equalsIgnoreCase(kv.get("over-tls")) || "wss".equalsIgnoreCase(kv.get("obfs"))) {
+                kv.put("tls", "true");
+            }
+            if ("ws".equalsIgnoreCase(kv.get("obfs")) || "wss".equalsIgnoreCase(kv.get("obfs"))) {
+                kv.put("ws", "true");
+                if (kv.containsKey("obfs-uri")) kv.put("ws-path", kv.get("obfs-uri"));
+                if (kv.containsKey("obfs-host")) kv.put("ws-host", kv.get("obfs-host"));
+            }
+            if ("false".equalsIgnoreCase(kv.get("tls-verification"))) {
+                kv.put("skip-cert-verify", "true");
+            }
+            if ("vmess".equals(type) || "vless".equals(type)) {
+                if (kv.containsKey("password") && !kv.containsKey("username")) {
+                    kv.put("username", kv.get("password"));
+                }
+            }
+            ProxyNode node = buildConfProxyNode(name, type, hp.host, hp.port, kv, subId);
+            if (node != null) nodes.add(node);
+            else skipped++;
+        }
+        return new ParseResult(FORMAT_QUANTUMULTX, nodes, skipped);
+    }
+
+    private static ProxyNode buildConfProxyNode(String name, String type, String server, int port,
+                                                Map<String, String> kv, String subId) {
+        try {
+            if ("http".equals(type) || "https".equals(type) || "socks5".equals(type) || "socks5-tls".equals(type)) {
+                boolean isTls = "https".equals(type) || "socks5-tls".equals(type)
+                        || "true".equalsIgnoreCase(kv.get("tls"));
+                String scheme = type.startsWith("socks5") ? "socks5" : (isTls ? "https" : "http");
+                String user = kv.getOrDefault("username", kv.getOrDefault("_pos3", ""));
+                String pass = kv.getOrDefault("password", kv.getOrDefault("_pos4", ""));
+                String auth = !user.isEmpty()
+                        ? ProxyUriParser.urlEncode(user) + ":" + ProxyUriParser.urlEncode(pass) + "@"
+                        : "";
+                String uri = scheme + "://" + auth + server + ":" + port + "#" + ProxyUriParser.urlEncode(name);
+                return new ProxyNode(ProxyUriParser.stableId(subId, uri), subId, name, scheme, server, port, uri);
+            }
+
+            JSONObject out = new JSONObject();
+            out.put("tag", "proxy");
+            out.put("server", server);
+            out.put("server_port", port);
+            String normProtocol;
+
+            if ("ss".equals(type) || "shadowsocks".equals(type)) {
+                normProtocol = "shadowsocks";
+                String method = kv.getOrDefault("encrypt-method", kv.getOrDefault("method", ""));
+                String password = kv.getOrDefault("password", "");
+                if (method.isEmpty() || password.isEmpty()) return null;
+                out.put("type", "shadowsocks");
+                out.put("method", method);
+                out.put("password", password);
+            } else if ("trojan".equals(type)) {
+                normProtocol = "trojan";
+                String password = kv.getOrDefault("password", "");
+                if (password.isEmpty()) return null;
+                out.put("type", "trojan");
+                out.put("password", password);
+                applyConfTlsAndWs(kv, out, server, true);
+            } else if ("vmess".equals(type)) {
+                normProtocol = "vmess";
+                String uuid = kv.getOrDefault("username", kv.getOrDefault("uuid", ""));
+                if (uuid.isEmpty()) return null;
+                out.put("type", "vmess");
+                out.put("uuid", uuid);
+                String sec = kv.getOrDefault("method", "auto");
+                out.put("security", "none".equalsIgnoreCase(sec) ? "auto" : sec);
+                applyConfTlsAndWs(kv, out, server, false);
+            } else if ("vless".equals(type)) {
+                normProtocol = "vless";
+                String uuid = kv.getOrDefault("username", kv.getOrDefault("uuid", ""));
+                if (uuid.isEmpty()) return null;
+                out.put("type", "vless");
+                out.put("uuid", uuid);
+                out.put("packet_encoding", "xudp");
+                applyConfTlsAndWs(kv, out, server, false);
+            } else if ("hysteria2".equals(type)) {
+                normProtocol = "hysteria2";
+                out.put("type", "hysteria2");
+                String password = kv.getOrDefault("password", "");
+                if (!password.isEmpty()) out.put("password", password);
+                applyConfTlsAndWs(kv, out, server, true);
+            } else {
+                return null;
+            }
+
+            String rawUri = ProxyUriParser.encodeSingBoxOutboundUri(out, name);
+            return new ProxyNode(ProxyUriParser.stableId(subId, rawUri), subId, name, normProtocol, server, port, rawUri);
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private static void applyConfTlsAndWs(Map<String, String> kv, JSONObject out, String server, boolean defaultTls)
+            throws Exception {
+        boolean tlsOn = defaultTls || "true".equalsIgnoreCase(kv.get("tls"));
+        if (tlsOn) {
+            JSONObject tls = new JSONObject();
+            tls.put("enabled", true);
+            String sni = kv.getOrDefault("sni", "");
+            if (sni.isEmpty()) sni = kv.getOrDefault("ws-host", server);
+            if (!sni.isEmpty()) tls.put("server_name", sni);
+            if ("true".equalsIgnoreCase(kv.get("skip-cert-verify"))) tls.put("insecure", true);
+            out.put("tls", tls);
+        }
+        if ("true".equalsIgnoreCase(kv.get("ws"))) {
+            JSONObject tr = new JSONObject();
+            tr.put("type", "ws");
+            String path = kv.getOrDefault("ws-path", "/");
+            if (!path.isEmpty()) tr.put("path", path);
+            String wsHost = kv.getOrDefault("ws-host", "");
+            if (wsHost.isEmpty()) {
+                String hdr = kv.getOrDefault("ws-headers", "");
+                int colon = hdr.indexOf(':');
+                if (colon > 0 && "host".equalsIgnoreCase(hdr.substring(0, colon).trim())) {
+                    wsHost = hdr.substring(colon + 1).trim();
+                }
+            }
+            if (!wsHost.isEmpty()) {
+                JSONObject hdrs = new JSONObject();
+                hdrs.put("Host", wsHost);
+                tr.put("headers", hdrs);
+            }
+            out.put("transport", tr);
+        }
+    }
+
+    /** 去除引号外的行内 # 注释，避免 port: 443 # comment 解析失败。 */
+    private static String stripInlineComment(String line) {
+        if (line == null) return "";
+        char quote = 0;
+        for (int i = 0; i < line.length(); i++) {
+            char c = line.charAt(i);
+            if (quote != 0) {
+                if (c == '\\' && i + 1 < line.length()) i++;
+                else if (c == quote) quote = 0;
+            } else {
+                if (c == '\'' || c == '"') quote = c;
+                else if (c == '#' && (i == 0 || Character.isWhitespace(line.charAt(i - 1)))) {
+                    return line.substring(0, i);
+                }
+            }
+        }
+        return line;
+    }
+
+    // ---------- 5. URI List ----------
 
     private static ParseResult parseUriLines(String text, String subId) {
         String[] lines = text.replace("\r\n", "\n").replace('\r', '\n').split("\n");

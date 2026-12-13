@@ -322,6 +322,47 @@ public class ProxySubscriptionAndBridgeTest {
         assertNull(MuseAvatarHelper.decodeDataUrlPng("not-a-data-url"));
     }
 
+    @Test
+    public void parseGladosFormats_SurgeQuantumultXSingBox114AndUserAgent() throws Exception {
+        // 1. User-Agent 按 URL 精准匹配
+        assertTrue(SubscriptionFetcher.selectUserAgent("https://update.glados-config.com/sfa/1/2").contains("1.14"));
+        assertTrue(SubscriptionFetcher.selectUserAgent("https://update.glados-config.com/singbox/1/2").contains("1.14"));
+        assertTrue(SubscriptionFetcher.selectUserAgent("https://update.glados-config.com/mihomo/1/glados.yaml").contains("mihomo"));
+        assertTrue(SubscriptionFetcher.selectUserAgent("https://update.glados-config.com/surge/1/glados.network.conf").contains("Surge"));
+
+        // 2. sing-box 1.14 endpoints + detour 清理
+        String sb114 = "{\"outbounds\":[{\"type\":\"vless\",\"tag\":\"US-1\",\"server\":\"a.com\",\"server_port\":443,\"uuid\":\"u1\",\"detour\":\"relay\"}],"
+                + "\"endpoints\":[{\"type\":\"wireguard\",\"tag\":\"WG-1\",\"address\":[\"10.0.0.2/32\"],\"private_key\":\"pk\",\"peers\":[{\"address\":\"b.com\",\"port\":51820,\"public_key\":\"pub\"}]}]}";
+        SubscriptionParser.ParseResult sbRes = SubscriptionParser.parse(sb114, "g-sb");
+        assertEquals(2, sbRes.nodes.size());
+        JSONObject out0 = ProxyUriParser.toSingBoxOutbound(sbRes.nodes.get(0).rawUri);
+        assertFalse(out0.has("detour"));
+        String wgCfg = SingBoxConfigBuilder.buildJson(sbRes.nodes.get(1).rawUri, 19000);
+        assertTrue(wgCfg.contains("\"endpoints\""));
+        assertTrue(wgCfg.contains("\"default_domain_resolver\":\"dns-direct\""));
+
+        // 3. Surge / Surfboard .conf
+        String surgeConf = "[General]\nloglevel = notify\n[Proxy]\n"
+                + "Direct = direct\n"
+                + "HK-Trojan = trojan, hk.glados.io, 443, password=tpw, sni=hk.glados.io\n"
+                + "US-VMess = vmess, us.glados.io, 443, username=u-123, ws=true, ws-path=/ws, ws-headers=Host:cdn.glados.io, tls=true\n";
+        SubscriptionParser.ParseResult surgeRes = SubscriptionParser.parse(surgeConf, "g-surge");
+        assertEquals(SubscriptionParser.FORMAT_SURGE, surgeRes.format);
+        assertEquals(2, surgeRes.nodes.size());
+        assertEquals("HK-Trojan", surgeRes.nodes.get(0).displayName());
+        assertEquals("US-VMess", surgeRes.nodes.get(1).displayName());
+
+        // 4. QuantumultX
+        String qxConf = "[server_local]\n"
+                + "trojan=sg.glados.io:443, password=qpw, over-tls=true, tls-host=sg.glados.io, tag=SG-QX\n"
+                + "shadowsocks=jp.glados.io:8388, method=aes-256-gcm, password=spw, tag=JP-QX\n";
+        SubscriptionParser.ParseResult qxRes = SubscriptionParser.parse(qxConf, "g-qx");
+        assertEquals(SubscriptionParser.FORMAT_QUANTUMULTX, qxRes.format);
+        assertEquals(2, qxRes.nodes.size());
+        assertEquals("SG-QX", qxRes.nodes.get(0).displayName());
+        assertEquals("JP-QX", qxRes.nodes.get(1).displayName());
+    }
+
     // ---------- Helpers ----------
 
     private static final class FakeBridgeEngine implements BridgeEngine {

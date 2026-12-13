@@ -30,29 +30,22 @@ public final class SingBoxConfigBuilder {
             log.put("timestamp", false);
             root.put("log", log);
 
-            // DNS：Android 无 /etc/resolv.conf，不能使用 "local"；
-            // 代理服务器域名走直连 223.5.5.5 解析，业务流量走代理内 1.1.1.1 防泄漏
+            // DNS（sing-box 1.12+/1.14+ 新格式：typed udp server + route.default_domain_resolver）
             JSONObject dns = new JSONObject();
             JSONArray dnsServers = new JSONArray();
             JSONObject remoteDns = new JSONObject();
+            remoteDns.put("type", "udp");
             remoteDns.put("tag", "dns-remote");
-            remoteDns.put("address", "1.1.1.1");
+            remoteDns.put("server", "1.1.1.1");
             remoteDns.put("detour", "proxy");
             dnsServers.put(remoteDns);
 
             JSONObject directDns = new JSONObject();
+            directDns.put("type", "udp");
             directDns.put("tag", "dns-direct");
-            directDns.put("address", "223.5.5.5");
-            directDns.put("detour", "direct");
+            directDns.put("server", "223.5.5.5");
             dnsServers.put(directDns);
             dns.put("servers", dnsServers);
-
-            JSONArray dnsRules = new JSONArray();
-            JSONObject outboundDnsRule = new JSONObject();
-            outboundDnsRule.put("outbound", "any");
-            outboundDnsRule.put("server", "dns-direct");
-            dnsRules.put(outboundDnsRule);
-            dns.put("rules", dnsRules);
             dns.put("final", "dns-remote");
             dns.put("strategy", "prefer_ipv4");
             root.put("dns", dns);
@@ -67,9 +60,16 @@ public final class SingBoxConfigBuilder {
             inbounds.put(mixedIn);
             root.put("inbounds", inbounds);
 
-            // Outbounds
+            // Outbounds / Endpoints（sing-box 1.11+/1.14+ 中 wireguard endpoint 放在 endpoints 段）
             JSONArray outbounds = new JSONArray();
-            outbounds.put(proxyOutbound);
+            String outType = proxyOutbound.optString("type", "").toLowerCase();
+            if ("wireguard".equals(outType) && proxyOutbound.has("address")) {
+                JSONArray endpoints = new JSONArray();
+                endpoints.put(proxyOutbound);
+                root.put("endpoints", endpoints);
+            } else {
+                outbounds.put(proxyOutbound);
+            }
             JSONObject directOut = new JSONObject();
             directOut.put("type", "direct");
             directOut.put("tag", "direct");
@@ -94,6 +94,7 @@ public final class SingBoxConfigBuilder {
             rules.put(privateDirect);
 
             route.put("rules", rules);
+            route.put("default_domain_resolver", "dns-direct");
             route.put("final", "proxy");
             root.put("route", route);
 
