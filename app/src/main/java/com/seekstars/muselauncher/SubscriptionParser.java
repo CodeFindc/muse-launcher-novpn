@@ -789,6 +789,7 @@ public final class SubscriptionParser {
                 || lower.contains("hy2://")
                 || lower.contains("vmess://")
                 || lower.contains("tuic://")
+                || lower.contains("anytls://")
                 || lower.contains("singbox://")
                 || lower.contains("socks5://")
                 || lower.contains("http://")

@@ -139,6 +139,7 @@ public final class ProxyProbe {
         if (lower.startsWith("hysteria2://") || lower.startsWith("hy2://")) return "HY2";
         if (lower.startsWith("vmess://")) return "VMESS";
         if (lower.startsWith("tuic://")) return "TUIC";
+        if (lower.startsWith("anytls://")) return "ANYTLS";
         if (lower.startsWith("socks5://") || lower.startsWith("socks://")) return "SOCKS5";
         if (lower.startsWith("socks4://")) return "SOCKS4";
         if (lower.startsWith("https://")) return "HTTPS";

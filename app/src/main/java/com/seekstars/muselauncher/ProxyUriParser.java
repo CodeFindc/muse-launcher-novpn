@@ -44,6 +44,7 @@ public final class ProxyUriParser {
                 || lower.startsWith("hy2://")
                 || lower.startsWith("vmess://")
                 || lower.startsWith("tuic://")
+                || lower.startsWith("anytls://")
                 || lower.startsWith(SCHEME_SINGBOX);
     }
 
@@ -110,6 +111,9 @@ public final class ProxyUriParser {
             if (lower.startsWith("tuic://")) {
                 return parseTuicNode(s, subscriptionId);
             }
+            if (lower.startsWith("anytls://")) {
+                return parseAnyTlsNode(s, subscriptionId);
+            }
             if (lower.startsWith("http://") || lower.startsWith("https://")
                     || lower.startsWith("socks5://") || lower.startsWith("socks4://")) {
                 return parseStandardProxyNode(s, subscriptionId);
@@ -147,6 +151,9 @@ public final class ProxyUriParser {
             }
             if (lower.startsWith("tuic://")) {
                 return buildTuicOutbound(s);
+            }
+            if (lower.startsWith("anytls://")) {
+                return buildAnyTlsOutbound(s);
             }
         } catch (IllegalArgumentException e) {
             throw e;
@@ -516,6 +523,30 @@ public final class ProxyUriParser {
             tls.put("insecure", true);
         }
         out.put("tls", tls);
+        return out;
+    }
+
+    // ---------- anytls:// ----------
+
+    private static ProxyNode parseAnyTlsNode(String s, String subId) throws Exception {
+        ParsedUri u = splitUri(s);
+        if (u.userInfo.isEmpty() || u.host.isEmpty() || u.port <= 0) return null;
+        String name = u.fragment.isEmpty() ? u.host + ":" + u.port : u.fragment;
+        return new ProxyNode(stableId(subId, s), subId, name, "anytls", u.host, u.port, s);
+    }
+
+    private static JSONObject buildAnyTlsOutbound(String s) throws Exception {
+        ParsedUri u = splitUri(s);
+        if (u.userInfo.isEmpty() || u.host.isEmpty() || u.port <= 0) {
+            throw new IllegalArgumentException("Invalid AnyTLS URI");
+        }
+        JSONObject out = new JSONObject();
+        out.put("type", "anytls");
+        out.put("tag", "proxy");
+        out.put("server", u.host);
+        out.put("server_port", u.port);
+        out.put("password", urlDecode(u.userInfo));
+        out.put("tls", buildTlsObject(u, false));
         return out;
     }
 
