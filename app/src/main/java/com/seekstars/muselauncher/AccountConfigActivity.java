@@ -91,6 +91,7 @@ public class AccountConfigActivity extends AppCompatActivity {
     private boolean detecting = false;
     private boolean didTestProxy = false;
     private boolean didSaveConfig = false;
+    private boolean sessionFpOrProxyChanged = false;
     /** 测活两阶段：generate_204 通过后，第二阶段在同一 WebView 加载出口 IP 查询页 */
     private boolean ipLookupStage = false;
     /** proxy_save 调试模式：测活通过后自动入库（免触摸配置代理） */
@@ -528,6 +529,7 @@ public class AccountConfigActivity extends AppCompatActivity {
                 return false;
             }
             // 仅当用户主动修改了代理输入时，才同步写入组内全部子账号，避免仅改头像/标签时覆盖不同成员的独立代理
+            boolean poolMembersProxyChanged = false;
             if (proxyChanged) {
                 boolean anyMemberChanged = false;
                 for (Long mid : pool.memberAccountIds) {
@@ -539,16 +541,22 @@ public class AccountConfigActivity extends AppCompatActivity {
                         anyMemberChanged = true;
                     }
                 }
-                if (anyMemberChanged) store.save();
+                if (anyMemberChanged) {
+                    store.save();
+                    poolMembersProxyChanged = true;
+                }
                 initialPoolProxy = proxy;
             }
+            sessionFpOrProxyChanged |= poolMembersProxyChanged;
             initialPoolAvatar = avatar;
             if (pendingClear) AvatarStore.clearPool(this, pool.id);
             pool = poolStore.getPool(pool.id);
             pendingPng = null;
             pendingPreview = null;
             pendingClear = false;
-            setResult(RESULT_OK, new Intent().putExtra("pool_id", pool.id));
+            setResult(RESULT_OK, new Intent()
+                    .putExtra("pool_id", pool.id)
+                    .putExtra("fp_or_proxy_changed", sessionFpOrProxyChanged));
             Account fb = store.findById(pool.activeAccountId);
             ShortcutsHelper.refreshPool(this, pool, AvatarStore.poolShortcutIcon(this, pool, fb));
             updateTile();
@@ -567,6 +575,10 @@ public class AccountConfigActivity extends AppCompatActivity {
         } else if (pendingClear) {
             account.hasImage = false;
         }
+        boolean fpOrProxyChanged = !TextUtils.equals(proxy, account.proxy != null ? account.proxy : "")
+                || !TextUtils.equals(draftFpSeed, account.fpSeed != null ? account.fpSeed : "")
+                || !TextUtils.equals(draftFpTimezone, account.fpTimezone != null ? account.fpTimezone : "")
+                || !TextUtils.equals(draftFpLanguage, account.fpLanguage != null ? account.fpLanguage : "");
         account.avatar = avatar;
         if (!name.isEmpty()) account.name = name.length() > 16 ? name.substring(0, 16) : name;
         account.proxy = proxy;
@@ -585,11 +597,14 @@ public class AccountConfigActivity extends AppCompatActivity {
             refreshTarget();
             return false;
         }
+        sessionFpOrProxyChanged |= fpOrProxyChanged;
         if (pendingClear) AvatarStore.clear(this, account.id);
         pendingPng = null;
         pendingPreview = null;
         pendingClear = false;
-        setResult(RESULT_OK, new Intent().putExtra("account_id", account.id));
+        setResult(RESULT_OK, new Intent()
+                .putExtra("account_id", account.id)
+                .putExtra("fp_or_proxy_changed", sessionFpOrProxyChanged));
         ShortcutsHelper.refresh(this, account, AvatarStore.shortcutIcon(this, account));
         updateTile();
         return true;

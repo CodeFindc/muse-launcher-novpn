@@ -324,14 +324,19 @@ public final class FingerprintProfile {
         return lang.trim();
     }
 
-    public String acceptLanguageHeader() {
-        if (language.isEmpty()) return "";
-        int dash = language.indexOf('-');
+    public static String formatAcceptLanguage(String lang) {
+        if (lang == null) return "";
+        String trimmed = lang.trim();
+        if (trimmed.isEmpty()) return "";
+        int dash = trimmed.indexOf('-');
         if (dash > 0) {
-            String base = language.substring(0, dash);
-            return language + "," + base + ";q=0.9";
+            return trimmed + "," + trimmed.substring(0, dash) + ";q=0.9";
         }
-        return language;
+        return trimmed;
+    }
+
+    public String acceptLanguageHeader() {
+        return formatAcceptLanguage(language);
     }
 
     /**
@@ -402,10 +407,10 @@ public final class FingerprintProfile {
                 .append("Object.defineProperty(uadProto,'toJSON',{value:makeMethod('toJSON',0,function(){checkUad(this);return {brands:frozenBrands,mobile:true,platform:'Android'};}),configurable:true,enumerable:true,writable:true});")
                 .append("}}catch(e){}")
 
-                // 2. Canvas 2D + OffscreenCanvas（Window 与 Worker 通用）：固定 24 候选点无 hits 状态依赖，裁剪与全图 100% 比特一致，纯色画布 0 改动
+                // 2. Canvas 2D + OffscreenCanvas（Window 与 Worker 通用）：固定 24 候选点无 hits 状态依赖，裁剪与全图 100% 比特一致，纯色画布 0 改动；上限收紧至 512 避免大图回读掉帧
                 .append("var cSeed=CFG.cSeed;")
                 .append("function applyEdgeNoise(img,ox,oy,fullW,fullH){")
-                .append("if(!img||!img.data||fullW<16||fullH<16||fullW>1024||fullH>1024)return;")
+                .append("if(!img||!img.data||fullW<16||fullH<16||fullW>512||fullH>512)return;")
                 .append("var d=img.data,w=img.width,h=img.height,ch=cSeed%3,seen=Object.create(null),mods=[];")
                 .append("for(var k=0;k<24;k++){")
                 .append("var gx=(((cSeed+k*7919)>>>0)%Math.max(1,fullW-2))+1;")
@@ -428,35 +433,37 @@ public final class FingerprintProfile {
                 .append("G.OffscreenCanvas.prototype.getContext=makeMethod('getContext',1,function(type){var ctx=origOffCtx.apply(this,arguments);if(ctx&&type==='2d')off2d.add(this);return ctx;});")
                 .append("G.OffscreenCanvasRenderingContext2D.prototype.getImageData=makeMethod('getImageData',4,function(sx,sy,sw,sh){")
                 .append("var img=origOffImg.apply(this,arguments);")
-                .append("try{var cv=this&&this.canvas;if(cv&&off2d.has(cv)&&cv.width<=1024&&cv.height<=1024){applyEdgeNoise(img,Math.floor(sx||0),Math.floor(sy||0),cv.width,cv.height);}}catch(e){}")
+                .append("try{var cv=this&&this.canvas;if(cv&&off2d.has(cv)&&cv.width<=512&&cv.height<=512){applyEdgeNoise(img,Math.floor(sx||0),Math.floor(sy||0),cv.width,cv.height);}}catch(e){}")
                 .append("return img;});")
                 .append("var origCTB=G.OffscreenCanvas.prototype.convertToBlob;")
-                .append("if(origCTB){G.OffscreenCanvas.prototype.convertToBlob=makeMethod('convertToBlob',0,function(){try{if(off2d.has(this)&&this.width>=16&&this.height>=16&&this.width<=1024&&this.height<=1024){var sctx=origOffCtx.call(this,'2d');if(sctx){var img=origOffImg.call(sctx,0,0,this.width,this.height);applyEdgeNoise(img,0,0,this.width,this.height);var tmp=new G.OffscreenCanvas(this.width,this.height);var tctx=origOffCtx.call(tmp,'2d');if(tctx){tctx.putImageData(img,0,0);return origCTB.apply(tmp,arguments);}}}}catch(e){}return origCTB.apply(this,arguments);});}")
+                .append("if(origCTB){G.OffscreenCanvas.prototype.convertToBlob=makeMethod('convertToBlob',0,function(){try{if(off2d.has(this)&&this.width>=16&&this.height>=16&&this.width<=512&&this.height<=512){var sctx=origOffCtx.call(this,'2d');if(sctx){var img=origOffImg.call(sctx,0,0,this.width,this.height);applyEdgeNoise(img,0,0,this.width,this.height);var tmp=new G.OffscreenCanvas(this.width,this.height);var tctx=origOffCtx.call(tmp,'2d');if(tctx){tctx.putImageData(img,0,0);return origCTB.apply(tmp,arguments);}}}}catch(e){}return origCTB.apply(this,arguments);});}")
                 .append("}}catch(e){}")
 
-                // Window 专属：HTMLCanvasElement / WebAudio / BatteryManager
+                // Window 专属：HTMLCanvasElement（复用单一离屏 scratchCanvas）/ WebAudio / BatteryManager
                 .append("if(!isWorker){")
                 .append("try{")
-                .append("var canvases2d=new WeakSet();")
+                .append("var canvases2d=new WeakSet(),scratchCv=null,scratchCtx=null;")
                 .append("var origGetCtx=G.HTMLCanvasElement&&G.HTMLCanvasElement.prototype.getContext;")
                 .append("var origGetImgData=G.CanvasRenderingContext2D&&G.CanvasRenderingContext2D.prototype.getImageData;")
                 .append("if(origGetCtx&&origGetImgData){")
                 .append("G.HTMLCanvasElement.prototype.getContext=makeMethod('getContext',1,function(type){var ctx=origGetCtx.apply(this,arguments);if(ctx&&type==='2d')canvases2d.add(this);return ctx;});")
                 .append("function cloneAndNudge(src){try{")
-                .append("if(!src||!canvases2d.has(src)||src.width<16||src.height<16||src.width>1024||src.height>1024)return null;")
+                .append("if(!src||!canvases2d.has(src)||src.width<16||src.height<16||src.width>512||src.height>512)return null;")
                 .append("var sctx=origGetCtx.call(src,'2d');if(!sctx)return null;")
                 .append("var img=origGetImgData.call(sctx,0,0,src.width,src.height);")
                 .append("applyEdgeNoise(img,0,0,src.width,src.height);")
-                .append("var tmp=G.document.createElement('canvas');tmp.width=src.width;tmp.height=src.height;")
-                .append("var tctx=origGetCtx.call(tmp,'2d');if(!tctx)return null;")
-                .append("tctx.putImageData(img,0,0);return tmp;}catch(e){return null;}}")
+                .append("if(!scratchCv){scratchCv=G.document.createElement('canvas');scratchCtx=origGetCtx.call(scratchCv,'2d');}")
+                .append("if(!scratchCtx)return null;")
+                .append("if(scratchCv.width!==src.width)scratchCv.width=src.width;")
+                .append("if(scratchCv.height!==src.height)scratchCv.height=src.height;")
+                .append("scratchCtx.putImageData(img,0,0);return scratchCv;}catch(e){return null;}}")
                 .append("var origToDataURL=G.HTMLCanvasElement.prototype.toDataURL;")
                 .append("G.HTMLCanvasElement.prototype.toDataURL=makeMethod('toDataURL',0,function(){var cl=cloneAndNudge(this);return origToDataURL.apply(cl||this,arguments);});")
                 .append("var origToBlob=G.HTMLCanvasElement.prototype.toBlob;")
                 .append("if(origToBlob){G.HTMLCanvasElement.prototype.toBlob=makeMethod('toBlob',1,function(){var cl=cloneAndNudge(this);return origToBlob.apply(cl||this,arguments);});}")
                 .append("G.CanvasRenderingContext2D.prototype.getImageData=makeMethod('getImageData',4,function(sx,sy,sw,sh){")
                 .append("var img=origGetImgData.apply(this,arguments);")
-                .append("try{var cv=this&&this.canvas;if(cv&&canvases2d.has(cv)&&cv.width<=1024&&cv.height<=1024){applyEdgeNoise(img,Math.floor(sx||0),Math.floor(sy||0),cv.width,cv.height);}}catch(e){}")
+                .append("try{var cv=this&&this.canvas;if(cv&&canvases2d.has(cv)&&cv.width<=512&&cv.height<=512){applyEdgeNoise(img,Math.floor(sx||0),Math.floor(sy||0),cv.width,cv.height);}}catch(e){}")
                 .append("return img;});}}catch(e){}")
 
                 // 3. WebAudio（按 AudioBuffer 实例+通道号跟踪，杜绝先 getChannelData 再 copyFromChannel 双重加噪与相位错位；同步覆盖 AnalyserNode）
@@ -537,8 +544,11 @@ public final class FingerprintProfile {
                 .append("var MON_MAP={Jan:0,Feb:1,Mar:2,Apr:3,May:4,Jun:5,Jul:6,Aug:7,Sep:8,Oct:9,Nov:10,Dec:11};")
                 .append("var DAY_MAP={Sun:0,Mon:1,Tue:2,Wed:3,Thu:4,Fri:5,Sat:6};")
                 .append("var LOCAL_ISO_RE=/^(\\d{4})-(\\d{2})-(\\d{2})[T ](\\d{2}):(\\d{2})(?::(\\d{2})(?:\\.(\\d{1,3}))?)?$/;")
+                // 单例复用 Intl.DateTimeFormat + 1 槽秒级缓存，消除 700x Date 热路径劣化
+                .append("var tzFmt=new OrigDTF('en-US',{timeZone:targetTz,hour12:false,weekday:'short',month:'short',day:'2-digit',year:'numeric',hour:'2-digit',minute:'2-digit',second:'2-digit',timeZoneName:'long'});")
+                .append("var lastTzSec=NaN,lastTzParts=null;")
                 .append("function utcFromParts(yr,mo,da,h,mi,s,ms){var tmp=new OrigDate(0);tmp.setUTCFullYear(yr,mo,da);tmp.setUTCHours(h,mi,s,ms||0);return tmp.getTime();}")
-                .append("function tzParts(d){var fmt=new OrigDTF('en-US',{timeZone:targetTz,hour12:false,weekday:'short',month:'short',day:'2-digit',year:'numeric',hour:'2-digit',minute:'2-digit',second:'2-digit',timeZoneName:'long'});var parts=fmt.formatToParts(d);var m={};for(var i=0;i<parts.length;i++)m[parts[i].type]=parts[i].value;return m;}")
+                .append("function tzParts(d){var t=d.getTime();var sec=Math.floor(t/1000);if(sec===lastTzSec&&lastTzParts)return lastTzParts;var parts=tzFmt.formatToParts(d);var m={};for(var i=0;i<parts.length;i++)m[parts[i].type]=parts[i].value;lastTzSec=sec;lastTzParts=m;return m;}")
                 .append("function tzOffsetMin(d){var t=d.getTime();if(isNaN(t))return NaN;var m=tzParts(d);var h=m.hour==='24'?0:+m.hour;var asUtc=utcFromParts(+m.year,MON_MAP[m.month]||0,+m.day,h,+m.minute,+m.second,d.getUTCMilliseconds());return Math.round((t-asUtc)/60000);}")
                 .append("function wallToUtcMs(y,mo,da,h,mi,s,ms,mapTwoDigit){var yr=(mapTwoDigit&&y>=0&&y<=99)?(1900+y):y;var guess=utcFromParts(yr,mo,da,h,mi,s,ms);if(isNaN(guess))return NaN;var o1=tzOffsetMin(new OrigDate(guess));if(isNaN(o1))return NaN;var u1=guess+o1*60000;var o2=tzOffsetMin(new OrigDate(u1));return isNaN(o2)?u1:(guess+o2*60000);}")
                 .append("function wallNums(d){var m=tzParts(d);return [+m.year,MON_MAP[m.month]||0,+m.day,m.hour==='24'?0:+m.hour,+m.minute,+m.second,d.getUTCMilliseconds()];}")
@@ -613,48 +623,51 @@ public final class FingerprintProfile {
                 .append("var cdDesc=Object.getOwnPropertyDescriptor(iframeProto,'contentDocument');")
                 .append("if(cdDesc&&cdDesc.get){Object.defineProperty(iframeProto,'contentDocument',{get:makeMethod('get contentDocument',0,function(){var cd=cdDesc.get.call(this);try{if(cd&&cd.defaultView)applyToScope(cd.defaultView,false);}catch(e){}return cd;}),configurable:true,enumerable:true});}")
                 .append("}")
+                .append("function patchIframeEl(fr){try{var cw=origCwGet?origCwGet.call(fr):fr.contentWindow;if(cw&&cw.Object)applyToScope(cw,false);}catch(e){}}")
                 .append("function patchIframeNode(el){try{")
-                .append("if(!el||typeof el!=='object')return;")
-                .append("if(el.nodeType===1){")
-                .append("if(el.tagName==='IFRAME'){var cw=origCwGet?origCwGet.call(el):el.contentWindow;if(cw&&cw.Object)applyToScope(cw,false);}")
-                .append("else if(el.getElementsByTagName){var ifs=el.getElementsByTagName('iframe');for(var i=0;i<ifs.length;i++){var cw2=origCwGet?origCwGet.call(ifs[i]):ifs[i].contentWindow;if(cw2&&cw2.Object)applyToScope(cw2,false);}}")
-                .append("}}catch(e){}}")
+                .append("if(!el||el.nodeType!==1)return;")
+                .append("if(el.tagName==='IFRAME'){patchIframeEl(el);return;}")
+                // 快路径：80%+ SPA 叶子元素无子元素，跳过 getElementsByTagName('iframe') 避免流式输出卡顿
+                .append("if(!el.firstElementChild)return;")
+                .append("var ifs=el.getElementsByTagName('iframe');for(var i=0;i<ifs.length;i++)patchIframeEl(ifs[i]);")
+                .append("}catch(e){}}")
+                .append("function collectFragIframes(frag){if(!frag||frag.nodeType!==11||!frag.firstElementChild)return null;try{var q=frag.querySelectorAll('iframe');return (q&&q.length)?Array.prototype.slice.call(q):null;}catch(e){return null;}}")
                 .append("var nodeProto=G.Node&&G.Node.prototype;")
                 .append("if(nodeProto){")
                 .append("['appendChild','insertBefore','replaceChild'].forEach(function(fn){")
                 .append("var orig=nodeProto[fn];if(typeof orig!=='function')return;")
-                .append("nodeProto[fn]=makeMethod(fn,orig.length,function(){var node=arguments[0],wasFrag=node&&node.nodeType===11;var r=orig.apply(this,arguments);patchIframeNode(wasFrag?this:node);return r;});});")
+                .append("nodeProto[fn]=makeMethod(fn,orig.length,function(){var node=arguments[0],fragIfs=collectFragIframes(node);var r=orig.apply(this,arguments);if(fragIfs){for(var i=0;i<fragIfs.length;i++)patchIframeEl(fragIfs[i]);}else if(node&&node.nodeType===1){patchIframeNode(node);}return r;});});")
                 .append("}")
                 .append("var elProto=G.Element&&G.Element.prototype;")
                 .append("if(elProto){")
                 .append("['append','prepend','before','after'].forEach(function(fn){")
                 .append("var orig=elProto[fn];if(typeof orig!=='function')return;")
-                .append("elProto[fn]=makeMethod(fn,orig.length,function(){var r=orig.apply(this,arguments);for(var i=0;i<arguments.length;i++){var a=arguments[i];if(a&&a.nodeType===11)patchIframeNode(this.parentNode||this);else patchIframeNode(a);}return r;});});")
+                .append("elProto[fn]=makeMethod(fn,orig.length,function(){var frags=null;for(var j=0;j<arguments.length;j++){var fi=collectFragIframes(arguments[j]);if(fi){if(!frags)frags=fi;else frags=frags.concat(fi);}}var r=orig.apply(this,arguments);if(frags){for(var k=0;k<frags.length;k++)patchIframeEl(frags[k]);}for(var i=0;i<arguments.length;i++){var a=arguments[i];if(a&&a.nodeType===1)patchIframeNode(a);}return r;});});")
                 .append("if(typeof elProto.insertAdjacentElement==='function'){var origIAE=elProto.insertAdjacentElement;elProto.insertAdjacentElement=makeMethod('insertAdjacentElement',2,function(pos,el){var r=origIAE.apply(this,arguments);patchIframeNode(r||el);return r;});}")
                 .append("if(typeof elProto.insertAdjacentHTML==='function'){var origIAH=elProto.insertAdjacentHTML;elProto.insertAdjacentHTML=makeMethod('insertAdjacentHTML',2,function(pos,html){var r=origIAH.apply(this,arguments);if(typeof html==='string'&&/<iframe\\b/i.test(html))patchIframeNode(this.parentNode||this);return r;});}")
                 .append("var ihDesc=Object.getOwnPropertyDescriptor(elProto,'innerHTML');")
                 .append("if(ihDesc&&ihDesc.set){Object.defineProperty(elProto,'innerHTML',{get:ihDesc.get,set:makeMethod('set innerHTML',1,function(v){ihDesc.set.call(this,v);if(typeof v==='string'&&/<iframe\\b/i.test(v))patchIframeNode(this);}),configurable:true,enumerable:true});}")
                 .append("}}catch(e){}")
 
-                // Blob Worker & SharedWorker：严格 IIFE 隔离（零 self.CFG 泄露）、直接内联原 Blob 免疫 URL.revokeObjectURL 竞态且兼容 module Worker 与 URL 对象
+                // Blob Worker & SharedWorker：懒序列化 workerBootstrap（不用 Worker 零开销），blobCache 限 512KB×8 且 15s 自动回收
                 .append("try{")
                 .append("var OrigWorker=G.Worker,OrigSharedWorker=G.SharedWorker;")
                 .append("if((typeof OrigWorker==='function'||typeof OrigSharedWorker==='function')&&G.URL&&G.Blob){")
-                .append("var blobCache=new Map(),pinnedRevokes=new Set();")
+                .append("var blobCache=new Map(),pinnedRevokes=new Set(),cachedWorkerBootstrap=null;")
                 .append("var origCreateUrl=G.URL.createObjectURL,origRevokeUrl=G.URL.revokeObjectURL;")
                 .append("if(typeof origCreateUrl==='function'){")
-                .append("G.URL.createObjectURL=makeMethod('createObjectURL',1,function(obj){var u=origCreateUrl.apply(this,arguments);try{if(obj instanceof G.Blob&&obj.size<=2*1024*1024){var t=(obj.type||'').toLowerCase();if(!t||t.indexOf('javascript')>=0||t.indexOf('ecmascript')>=0||t==='text/plain'){blobCache.set(u,obj);if(blobCache.size>32){blobCache.delete(blobCache.keys().next().value);}}}}catch(e){}return u;});")
+                .append("G.URL.createObjectURL=makeMethod('createObjectURL',1,function(obj){var u=origCreateUrl.apply(this,arguments);try{if(obj instanceof G.Blob&&obj.size<=512*1024){var t=(obj.type||'').toLowerCase();if(!t||t.indexOf('javascript')>=0||t.indexOf('ecmascript')>=0||t==='text/plain'){blobCache.set(u,obj);if(blobCache.size>8){blobCache.delete(blobCache.keys().next().value);}G.setTimeout(function(){blobCache.delete(u);},15000);}}}catch(e){}return u;});")
                 .append("}")
                 .append("if(typeof origRevokeUrl==='function'){")
                 .append("G.URL.revokeObjectURL=makeMethod('revokeObjectURL',1,function(u){var us=typeof u==='string'?u:(u&&typeof u.href==='string'?u.href:'');if(us&&pinnedRevokes.has(us)){G.setTimeout(function(){pinnedRevokes.delete(us);try{origRevokeUrl.call(G.URL,us);}catch(e){}},4000);return;}if(us)blobCache.delete(us);return origRevokeUrl.apply(this,arguments);});")
                 .append("}")
-                .append("var workerBootstrap='(function(){\\'use strict\\';var PATCHED_WINS=new WeakSet();var NATIVE_MAP=new WeakMap();var CFG='+JSON.stringify(CFG)+';('+applyToScope.toString()+')(self,true);})();\\n';")
+                .append("function getWorkerBootstrap(){if(!cachedWorkerBootstrap){cachedWorkerBootstrap='(function(){\\'use strict\\';var PATCHED_WINS=new WeakSet();var NATIVE_MAP=new WeakMap();var CFG='+JSON.stringify(CFG)+';('+applyToScope.toString()+')(self,true);})();\\n';}return cachedWorkerBootstrap;}")
                 .append("function wrapWorkerUrl(scriptUrl,opts){try{")
                 .append("var urlStr=typeof scriptUrl==='string'?scriptUrl:(scriptUrl&&typeof scriptUrl.href==='string'?scriptUrl.href:'');")
                 .append("if(!urlStr||!/^blob:/i.test(urlStr))return null;")
-                .append("var origBlob=blobCache.get(urlStr),wrapBlob=null;")
-                .append("if(origBlob){wrapBlob=new G.Blob([workerBootstrap,origBlob],{type:'application/javascript'});}")
-                .append("else if(!opts||opts.type!=='module'){pinnedRevokes.add(urlStr);G.setTimeout(function(){pinnedRevokes.delete(urlStr);},4500);wrapBlob=new G.Blob([workerBootstrap+'importScripts('+JSON.stringify(urlStr)+');'],{type:'application/javascript'});}")
+                .append("var wbStr=getWorkerBootstrap(),origBlob=blobCache.get(urlStr),wrapBlob=null;")
+                .append("if(origBlob){wrapBlob=new G.Blob([wbStr,origBlob],{type:'application/javascript'});}")
+                .append("else if(!opts||opts.type!=='module'){pinnedRevokes.add(urlStr);G.setTimeout(function(){pinnedRevokes.delete(urlStr);},4500);wrapBlob=new G.Blob([wbStr+'importScripts('+JSON.stringify(urlStr)+');'],{type:'application/javascript'});}")
                 .append("if(!wrapBlob)return null;")
                 .append("var wUrl=origCreateUrl.call(G.URL,wrapBlob);")
                 .append("G.setTimeout(function(){try{origRevokeUrl.call(G.URL,wUrl);}catch(e){}},10000);")

@@ -450,10 +450,18 @@ public class ProxySubscriptionAndBridgeTest {
         assertTrue(js1.contains("PatchedWorker"));
         assertTrue(js1.contains("PatchedSW"));
         assertTrue(js1.contains("blobCache"));
+        assertTrue(js1.contains("lastTzSec"));
+        assertTrue(js1.contains("firstElementChild"));
+        assertTrue(js1.contains("collectFragIframes"));
+        assertTrue(js1.contains("getWorkerBootstrap"));
+        assertTrue(js1.contains("scratchCv"));
         assertFalse(js1.contains("__museFpApplied"));
         assertFalse(js1.contains("Symbol.for"));
         assertFalse(js1.contains("__museN"));
         assertEquals("en-US,en;q=0.9", p1.acceptLanguageHeader());
+        assertEquals("en-US,en;q=0.9", FingerprintProfile.formatAcceptLanguage("en-US"));
+        assertEquals("ja", FingerprintProfile.formatAcceptLanguage("ja"));
+        assertEquals("", FingerprintProfile.formatAcceptLanguage("  "));
 
         // AccountJsonCodec + AccountBackup 持久化与导入导出往返验证 fpSeed / fpTimezone / fpLanguage
         InMemoryKv kv = new InMemoryKv();

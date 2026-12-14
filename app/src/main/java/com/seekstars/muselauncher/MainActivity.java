@@ -337,6 +337,9 @@ public class MainActivity extends AppCompatActivity {
     /** 闲置 30 秒自动回收下载工作线程，不下载时零后台线程常驻 */
     private final ExecutorService downloadExecutor = new ThreadPoolExecutor(
             0, 1, 30L, TimeUnit.SECONDS, new LinkedBlockingQueue<>());
+    /** 专用于 WebMessageListener JSON 解析与消息分发的单线程 FIFO 执行器（闲置 30 秒回收，杜绝主线程解析大块 Base64 掉帧） */
+    private final ExecutorService bridgeExecutor = new ThreadPoolExecutor(
+            0, 1, 30L, TimeUnit.SECONDS, new LinkedBlockingQueue<>());
     private final Map<String, WebDownloadSession> activeWebDownloads = new ConcurrentHashMap<>();
     private String bannerDownloadToken;
     private boolean bannerShowsApkReady;
@@ -2182,11 +2185,7 @@ public class MainActivity extends AppCompatActivity {
     private void loadUrlWithAccountHeaders(WebView wv, long accountId, String url) {
         if (wv == null || url == null || url.isEmpty()) return;
         Account acct = store != null ? store.findById(accountId) : null;
-        String acceptLang = "";
-        if (acct != null && acct.fpLanguage != null && !acct.fpLanguage.trim().isEmpty()) {
-            acceptLang = FingerprintProfile.resolve(acct.id, acct.fpSeed, null,
-                    acct.fpTimezone, acct.fpLanguage, false).acceptLanguageHeader();
-        }
+        String acceptLang = acct != null ? FingerprintProfile.formatAcceptLanguage(acct.fpLanguage) : "";
         if (!acceptLang.isEmpty()) {
             Map<String, String> headers = new HashMap<>(1);
             headers.put("Accept-Language", acceptLang);
@@ -2239,6 +2238,21 @@ public class MainActivity extends AppCompatActivity {
                                            String rawData,
                                            JavaScriptReplyProxy replyProxy) {
         if (rawData == null || rawData.isEmpty()) return;
+        // WebMessageListener 强制在 UI 主线程回调：立即投递到单线程 FIFO bridgeExecutor，
+        // 让高频下载/媒体/头像分片的 JSON 解析与大字符串拷贝全部脱离主线程，零 UI 掉帧且严格保序。
+        try {
+            bridgeExecutor.execute(() -> dispatchNativeBridgeMessageBg(
+                    dlBridge, taskBridge, poolBridge, avatarBridge, rawData, replyProxy));
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void dispatchNativeBridgeMessageBg(MuseDownloadBridge dlBridge,
+                                               MuseTaskBridge taskBridge,
+                                               MusePoolBridge poolBridge,
+                                               MuseAvatarBridge avatarBridge,
+                                               String rawData,
+                                               JavaScriptReplyProxy replyProxy) {
         try {
             JSONObject msg = new JSONObject(rawData);
             String ch = msg.optString("ch", "");
@@ -2749,20 +2763,25 @@ public class MainActivity extends AppCompatActivity {
             if (mergedPools != null) mergedPools.reload();
             Account cur = store.findById(store.getCurrentId());
             if (cur != null) ProxyHelper.applyForAccount(cur.id, cur.proxy);
-            // 头像图片可能已更新，失效对应账号/工作组的内存缓存再重渲染；同时重建该账号 WebView 使新指纹/时区/语言/代理立刻生效
+            // 头像图片可能已更新，失效对应账号/工作组的内存缓存再重渲染；
+            // 仅当指纹（种子/时区/语言）或代理确有变更时才重建 WebView，避免改名/换头像/改标签引发整页白屏重载。
+            boolean fpOrProxyChanged = data != null && data.getBooleanExtra("fp_or_proxy_changed", false);
             long changedId = data != null ? data.getLongExtra("account_id", -1) : -1;
             if (changedId >= 0) {
                 AvatarStore.evict(changedId);
-                rebuildAccountWebView(changedId);
+                if (fpOrProxyChanged) {
+                    rebuildAccountWebView(changedId);
+                }
             }
             String changedPoolId = data != null ? data.getStringExtra("pool_id") : null;
             if (changedPoolId != null && !changedPoolId.isEmpty()) {
                 AvatarStore.evictPool(changedPoolId);
-                // 合并池批量改代理后同步重建成员 WebView，确保 blockWebRtcLeak 与新代理立即生效
-                MergedPoolStore.MergedAccountPool changedPool = mergedPools != null ? mergedPools.getPool(changedPoolId) : null;
-                if (changedPool != null && changedPool.memberAccountIds != null) {
-                    for (Long mid : changedPool.memberAccountIds) {
-                        if (mid != null) rebuildAccountWebView(mid);
+                if (fpOrProxyChanged) {
+                    MergedPoolStore.MergedAccountPool changedPool = mergedPools != null ? mergedPools.getPool(changedPoolId) : null;
+                    if (changedPool != null && changedPool.memberAccountIds != null) {
+                        for (Long mid : changedPool.memberAccountIds) {
+                            if (mid != null) rebuildAccountWebView(mid);
+                        }
                     }
                 }
             }
@@ -3060,6 +3079,7 @@ public class MainActivity extends AppCompatActivity {
         pendingPoolStitches.clear();
         pendingRevealActions.clear();
         pendingPreloadReveals.clear();
+        bridgeExecutor.shutdownNow();
         downloadExecutor.shutdownNow();
         super.onDestroy();
     }
@@ -3410,9 +3430,9 @@ public class MainActivity extends AppCompatActivity {
 
         @JavascriptInterface
         public void onPageAvatarVisibility(boolean visible) {
-            pageAvatarVisibleMap.put((int) accountId, visible);
             mainHandler.post(() -> {
                 if (isFinishing() || isDestroyed()) return;
+                pageAvatarVisibleMap.put((int) accountId, visible);
                 if (accountId == store.getCurrentId()) {
                     refreshSideChatFloatingAvatar();
                 }
@@ -3431,9 +3451,7 @@ public class MainActivity extends AppCompatActivity {
             arr[index] = chunk;
         }
 
-        private byte[] consumeChunkedVideo(String txId) {
-            if (txId == null || txId.isEmpty()) return null;
-            String[] arr = chunkBuffers.remove(txId);
+        private byte[] decodeChunkedVideoArray(String[] arr) {
             if (arr == null || arr.length == 0) return null;
             StringBuilder sb = new StringBuilder(arr.length * 65536);
             for (String part : arr) {
@@ -3453,9 +3471,11 @@ public class MainActivity extends AppCompatActivity {
                 return;
             }
             final String acctProxy = acct.proxy;
-            final byte[] chunkedVidBytes = !payload.videoTxId.isEmpty()
-                    ? consumeChunkedVideo(payload.videoTxId) : null;
+            // 仅 O(1) 取走分片数组引用，把最多 11.5MB Base64 拼接与解码全部放进 downloadExecutor 后台线程执行
+            final String[] rawVideoChunks = !payload.videoTxId.isEmpty()
+                    ? chunkBuffers.remove(payload.videoTxId) : null;
             downloadExecutor.execute(() -> {
+                byte[] chunkedVidBytes = decodeChunkedVideoArray(rawVideoChunks);
                 String cookie = null;
                 String cookieTarget = !payload.videoUrl.isEmpty() ? payload.videoUrl : payload.url;
                 if (!cookieTarget.isEmpty()) {
