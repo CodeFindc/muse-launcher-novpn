@@ -67,11 +67,13 @@ public class AccountConfigActivity extends AppCompatActivity {
     private boolean updatingProxyProgrammatically = false;
     private View fpCard;
     private TextView fpSummaryView;
+    private TextView fpDeviceBtn;
     private TextView fpTimezoneBtn;
     private TextView fpLanguageBtn;
     private String draftFpSeed = "";
     private String draftFpTimezone = "";
     private String draftFpLanguage = "";
+    private String draftFpDeviceModel = "";
 
     /** 头像图片草稿：选择后仅驻内存预览，点保存才写盘（失败/取消不污染正在使用的配置） */
     private byte[] pendingPng;
@@ -185,10 +187,12 @@ public class AccountConfigActivity extends AppCompatActivity {
             draftFpSeed = account.fpSeed != null ? account.fpSeed : "";
             draftFpTimezone = account.fpTimezone != null ? account.fpTimezone : "";
             draftFpLanguage = account.fpLanguage != null ? account.fpLanguage : "";
+            draftFpDeviceModel = account.fpDeviceModel != null ? account.fpDeviceModel : "";
             tagsInput.setText(TextUtils.join(", ", account.tags));
         }
         fpCard = findViewById(R.id.cfgFpCard);
         fpSummaryView = findViewById(R.id.cfgFpSummary);
+        fpDeviceBtn = findViewById(R.id.cfgFpDevice);
         fpTimezoneBtn = findViewById(R.id.cfgFpTimezone);
         fpLanguageBtn = findViewById(R.id.cfgFpLanguage);
         TextView fpResetBtn = findViewById(R.id.cfgFpReset);
@@ -203,6 +207,9 @@ public class AccountConfigActivity extends AppCompatActivity {
                     updateFingerprintUi();
                     Toast.makeText(this, "已生成新设备指纹种子，保存后生效", Toast.LENGTH_SHORT).show();
                 });
+            }
+            if (fpDeviceBtn != null) {
+                fpDeviceBtn.setOnClickListener(v -> showDeviceModelPicker());
             }
             if (fpTimezoneBtn != null) {
                 fpTimezoneBtn.setOnClickListener(v -> showTimezonePicker());
@@ -448,6 +455,7 @@ public class AccountConfigActivity extends AppCompatActivity {
         if (!TextUtils.equals(draftFpSeed, account.fpSeed != null ? account.fpSeed : "")) return true;
         if (!TextUtils.equals(draftFpTimezone, account.fpTimezone != null ? account.fpTimezone : "")) return true;
         if (!TextUtils.equals(draftFpLanguage, account.fpLanguage != null ? account.fpLanguage : "")) return true;
+        if (!TextUtils.equals(draftFpDeviceModel, account.fpDeviceModel != null ? account.fpDeviceModel : "")) return true;
         String tags = TextUtils.join(", ", account.tags);
         return !TextUtils.equals(tagsInput.getText().toString().trim(), tags);
     }
@@ -578,7 +586,8 @@ public class AccountConfigActivity extends AppCompatActivity {
         boolean fpOrProxyChanged = !TextUtils.equals(proxy, account.proxy != null ? account.proxy : "")
                 || !TextUtils.equals(draftFpSeed, account.fpSeed != null ? account.fpSeed : "")
                 || !TextUtils.equals(draftFpTimezone, account.fpTimezone != null ? account.fpTimezone : "")
-                || !TextUtils.equals(draftFpLanguage, account.fpLanguage != null ? account.fpLanguage : "");
+                || !TextUtils.equals(draftFpLanguage, account.fpLanguage != null ? account.fpLanguage : "")
+                || !TextUtils.equals(draftFpDeviceModel, account.fpDeviceModel != null ? account.fpDeviceModel : "");
         account.avatar = avatar;
         if (!name.isEmpty()) account.name = name.length() > 16 ? name.substring(0, 16) : name;
         account.proxy = proxy;
@@ -587,6 +596,7 @@ public class AccountConfigActivity extends AppCompatActivity {
         account.fpSeed = draftFpSeed;
         account.fpTimezone = draftFpTimezone;
         account.fpLanguage = draftFpLanguage;
+        account.fpDeviceModel = draftFpDeviceModel;
         account.tags = tags;
         if (!store.save()) {
             if (pendingPng != null) {
@@ -616,9 +626,12 @@ public class AccountConfigActivity extends AppCompatActivity {
         String hostGpu = FingerprintProfile.detectHostGpuFamily(
                 android.os.Build.HARDWARE + " " + android.os.Build.BOARD);
         FingerprintProfile fp = FingerprintProfile.resolve(
-                account.id, draftFpSeed, null, draftFpTimezone, draftFpLanguage, fpOn, hostGpu);
+                account.id, draftFpSeed, null, draftFpTimezone, draftFpLanguage, fpOn, hostGpu, draftFpDeviceModel);
         if (fpSummaryView != null) {
             fpSummaryView.setText((fpOn ? "已启用独立指纹：" : "全局指纹隔离未开（预览）：") + fp.summaryText());
+        }
+        if (fpDeviceBtn != null) {
+            fpDeviceBtn.setText("设备型号：" + FingerprintProfile.labelForDeviceModel(draftFpDeviceModel));
         }
         if (fpTimezoneBtn != null) {
             fpTimezoneBtn.setText("时区：" + FingerprintProfile.labelForTimezone(draftFpTimezone));
@@ -626,6 +639,92 @@ public class AccountConfigActivity extends AppCompatActivity {
         if (fpLanguageBtn != null) {
             fpLanguageBtn.setText("语言：" + FingerprintProfile.labelForLanguage(draftFpLanguage));
         }
+    }
+
+    private void showDeviceModelPicker() {
+        final String hostGpu = FingerprintProfile.detectHostGpuFamily(
+                android.os.Build.HARDWARE + " " + android.os.Build.BOARD);
+        final List<FingerprintProfile.DeviceSpec> allSpecs = FingerprintProfile.allDeviceSpecs();
+        // 同 GPU 芯片系优先排序，减少真机 GPU 与所选机型跨阵营冲突
+        allSpecs.sort((a, b) -> {
+            boolean am = !hostGpu.isEmpty() && hostGpu.equals(a.gpuFamily);
+            boolean bm = !hostGpu.isEmpty() && hostGpu.equals(b.gpuFamily);
+            if (am != bm) return am ? -1 : 1;
+            int bc = a.brand.compareToIgnoreCase(b.brand);
+            return bc != 0 ? bc : a.label.compareToIgnoreCase(b.label);
+        });
+
+        android.widget.LinearLayout root = new android.widget.LinearLayout(this);
+        root.setOrientation(android.widget.LinearLayout.VERTICAL);
+        int pad = dp(14);
+        root.setPadding(pad, dp(10), pad, dp(4));
+
+        EditText search = new EditText(this);
+        search.setHint("搜索品牌/型号（OPPO、realme、vivo、iQOO、小米、Pixel…）");
+        search.setSingleLine(true);
+        search.setTextSize(13.5f);
+        search.setPadding(dp(10), dp(8), dp(10), dp(8));
+        root.addView(search);
+
+        android.widget.ListView listView = new android.widget.ListView(this);
+        android.widget.LinearLayout.LayoutParams lp = new android.widget.LinearLayout.LayoutParams(
+                android.view.ViewGroup.LayoutParams.MATCH_PARENT, dp(360));
+        lp.topMargin = dp(8);
+        listView.setLayoutParams(lp);
+        root.addView(listView);
+
+        final List<String> shownModels = new ArrayList<>();
+        final List<String> shownLabels = new ArrayList<>();
+        final android.widget.ArrayAdapter<String> adapter = new android.widget.ArrayAdapter<>(
+                this, android.R.layout.simple_list_item_1, shownLabels);
+        listView.setAdapter(adapter);
+
+        Runnable rebuild = () -> {
+            String q = search.getText().toString().trim().toLowerCase(java.util.Locale.ROOT);
+            shownModels.clear();
+            shownLabels.clear();
+            if (q.isEmpty() || "自动".contains(q) || "auto".contains(q)) {
+                shownModels.add("");
+                boolean sel = draftFpDeviceModel == null || draftFpDeviceModel.isEmpty();
+                shownLabels.add((sel ? "✓ " : "") + "自动按种子分配（跟随本机芯片系）");
+            }
+            for (FingerprintProfile.DeviceSpec d : allSpecs) {
+                String chipZh = "arm".equals(d.gpuFamily) ? "天玑/ARM" : "高通";
+                String hay = (d.brand + " " + d.label + " " + d.model + " android " + d.androidVersion + " " + d.gpuFamily + " " + chipZh)
+                        .toLowerCase(java.util.Locale.ROOT);
+                if (!q.isEmpty() && !hay.contains(q)) continue;
+                shownModels.add(d.model);
+                boolean sel = d.model.equalsIgnoreCase(draftFpDeviceModel);
+                boolean rec = !hostGpu.isEmpty() && hostGpu.equals(d.gpuFamily);
+                String tag = (rec ? "★ " : "") + d.label
+                        + (d.label.equals(d.model) ? "" : (" (" + d.model + ")"))
+                        + " · A" + d.androidVersion + " · " + chipZh;
+                shownLabels.add((sel ? "✓ " : "") + tag);
+            }
+            adapter.notifyDataSetChanged();
+        };
+        rebuild.run();
+
+        search.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+            @Override public void onTextChanged(CharSequence s, int start, int before, int count) {}
+            @Override public void afterTextChanged(Editable s) { rebuild.run(); }
+        });
+
+        androidx.appcompat.app.AlertDialog dialog = new androidx.appcompat.app.AlertDialog.Builder(this)
+                .setTitle("选择账号设备型号（" + allSpecs.size() + " 款）")
+                .setView(root)
+                .setNegativeButton(R.string.btn_cancel, null)
+                .create();
+
+        listView.setOnItemClickListener((parent, view, pos, id) -> {
+            if (pos >= 0 && pos < shownModels.size()) {
+                draftFpDeviceModel = shownModels.get(pos);
+                updateFingerprintUi();
+                dialog.dismiss();
+            }
+        });
+        dialog.show();
     }
 
     private void showTimezonePicker() {

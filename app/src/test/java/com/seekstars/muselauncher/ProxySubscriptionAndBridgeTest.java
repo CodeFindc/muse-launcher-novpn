@@ -463,7 +463,23 @@ public class ProxySubscriptionAndBridgeTest {
         assertEquals("ja", FingerprintProfile.formatAcceptLanguage("ja"));
         assertEquals("", FingerprintProfile.formatAcceptLanguage("  "));
 
-        // AccountJsonCodec + AccountBackup 持久化与导入导出往返验证 fpSeed / fpTimezone / fpLanguage
+        // 扩充机型池（70+ 款，含 OPPO / realme / vivo / iQOO）与手动指定机型锁定校验
+        assertTrue(FingerprintProfile.allDeviceSpecs().size() >= 70);
+        assertNotNull(FingerprintProfile.findDeviceSpec("PKC110"));   // OPPO Find X8 Pro
+        assertNotNull(FingerprintProfile.findDeviceSpec("RMX5010"));  // realme GT7 Pro
+        assertNotNull(FingerprintProfile.findDeviceSpec("V2405A"));   // vivo X200 Pro
+        assertNotNull(FingerprintProfile.findDeviceSpec("V2408A"));   // iQOO 13
+        FingerprintProfile manualFp = FingerprintProfile.resolve(
+                1L, "aabbccddeeff", realUa, "Asia/Shanghai", "zh-CN", true, "arm", "RMX5010");
+        assertEquals("RMX5010", manualFp.model);
+        assertEquals("realme GT7 Pro", manualFp.deviceLabel);
+        assertEquals("15", manualFp.androidVersion);
+        // 覆盖安装/导入旧版自定义型号也能永久保留不丢失
+        FingerprintProfile customFp = FingerprintProfile.resolve(
+                1L, "aabbccddeeff", realUa, "", "", true, "qualcomm", "RMX9999");
+        assertEquals("RMX9999", customFp.model);
+
+        // AccountJsonCodec + AccountBackup 持久化与导入导出往返验证 fpSeed / fpTimezone / fpLanguage / fpDeviceModel
         InMemoryKv kv = new InMemoryKv();
         AccountsStore store = new AccountsStore(kv, new ProxyCrypto(new ProxyCrypto.MemoryKeyProvider()));
         Account a = store.addDefault();
@@ -471,6 +487,7 @@ public class ProxySubscriptionAndBridgeTest {
         a.fpSeed = "aabbccddeeff";
         a.fpTimezone = "Asia/Tokyo";
         a.fpLanguage = "ja-JP";
+        a.fpDeviceModel = "PKC110";
         store.save();
         store.setFingerprintIsolationEnabled(true);
 
@@ -479,6 +496,7 @@ public class ProxySubscriptionAndBridgeTest {
         assertTrue(exported.contains("aabbccddeeff"));
         assertTrue(exported.contains("Asia/Tokyo"));
         assertTrue(exported.contains("ja-JP"));
+        assertTrue(exported.contains("PKC110"));
 
         AccountsStore reloaded = new AccountsStore(kv, new ProxyCrypto(new ProxyCrypto.MemoryKeyProvider()));
         assertTrue(reloaded.isFingerprintIsolationEnabled());
@@ -487,6 +505,7 @@ public class ProxySubscriptionAndBridgeTest {
         assertEquals("aabbccddeeff", ra.fpSeed);
         assertEquals("Asia/Tokyo", ra.fpTimezone);
         assertEquals("ja-JP", ra.fpLanguage);
+        assertEquals("PKC110", ra.fpDeviceModel);
     }
 
     @Test

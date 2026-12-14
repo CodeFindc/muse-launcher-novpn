@@ -39,6 +39,9 @@ final class AccountJsonCodec {
                 if (a.fpLanguage != null && !a.fpLanguage.isEmpty()) {
                     o.put("fp_language", a.fpLanguage);
                 }
+                if (a.fpDeviceModel != null && !a.fpDeviceModel.isEmpty()) {
+                    o.put("fp_device_model", a.fpDeviceModel);
+                }
                 JSONArray tagArr = new JSONArray();
                 for (String t : a.tags) tagArr.put(t);
                 o.put("tags", tagArr);
@@ -80,6 +83,7 @@ final class AccountJsonCodec {
                 a.fpSeed = o.optString("fp_seed", "");
                 a.fpTimezone = o.optString("fp_timezone", "");
                 a.fpLanguage = o.optString("fp_language", "");
+                a.fpDeviceModel = o.optString("fp_device_model", "");
                 JSONArray tagArr = o.optJSONArray("tags");
                 if (tagArr != null) {
                     for (int j = 0; j < tagArr.length(); j++) {

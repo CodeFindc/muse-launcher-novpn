@@ -145,6 +145,7 @@ public class AccountsStore {
             c.fpSeed = a.fpSeed == null ? "" : a.fpSeed;
             c.fpTimezone = a.fpTimezone == null ? "" : a.fpTimezone;
             c.fpLanguage = a.fpLanguage == null ? "" : a.fpLanguage;
+            c.fpDeviceModel = a.fpDeviceModel == null ? "" : a.fpDeviceModel;
             c.tags = a.tags != null ? new ArrayList<>(a.tags) : new ArrayList<>();
             copies.add(c);
         }
@@ -302,6 +303,7 @@ public class AccountsStore {
                 if (src.fpSeed != null && !src.fpSeed.isEmpty()) existing.fpSeed = src.fpSeed;
                 existing.fpTimezone = src.fpTimezone == null ? "" : src.fpTimezone;
                 existing.fpLanguage = src.fpLanguage == null ? "" : src.fpLanguage;
+                existing.fpDeviceModel = src.fpDeviceModel == null ? "" : src.fpDeviceModel;
                 existing.tags = src.tags != null ? new ArrayList<>(src.tags) : new ArrayList<>();
                 count++;
                 continue;
@@ -322,6 +324,7 @@ public class AccountsStore {
             a.fpSeed = (src.fpSeed != null && !src.fpSeed.isEmpty()) ? src.fpSeed : FingerprintProfile.generateSeed();
             a.fpTimezone = src.fpTimezone == null ? "" : src.fpTimezone;
             a.fpLanguage = src.fpLanguage == null ? "" : src.fpLanguage;
+            a.fpDeviceModel = src.fpDeviceModel == null ? "" : src.fpDeviceModel;
             a.tags = src.tags != null ? new ArrayList<>(src.tags) : new ArrayList<>();
             accounts.add(a);
             count++;

@@ -68,13 +68,15 @@ public final class FingerprintProfile {
         }
     }
 
-    private static final class DeviceSpec {
-        final String label;
-        final String model;
-        final String androidVersion;
-        final String gpuFamily; // "qualcomm" or "arm"
+    public static final class DeviceSpec {
+        public final String brand;
+        public final String label;
+        public final String model;
+        public final String androidVersion;
+        public final String gpuFamily; // "qualcomm" or "arm"
 
-        DeviceSpec(String label, String model, String androidVersion, String gpuFamily) {
+        public DeviceSpec(String brand, String label, String model, String androidVersion, String gpuFamily) {
+            this.brand = brand;
             this.label = label;
             this.model = model;
             this.androidVersion = androidVersion;
@@ -82,46 +84,120 @@ public final class FingerprintProfile {
         }
     }
 
-    /** 35 台真实常规直板 Android 旗舰机型池（不含折叠屏，按 GPU 芯片系分组：19 Qualcomm + 16 ARM） */
+    /** 72 台真实常规直板 Android 机型池（覆盖 OPPO / realme / vivo / iQOO / 一加 / 小米 / 三星 / Pixel 等，不含折叠屏） */
     private static final DeviceSpec[] DEVICE_POOL = new DeviceSpec[]{
-            // Qualcomm Adreno 阵营（19 台）
-            new DeviceSpec("Galaxy S24 Ultra", "SM-S928U", "14", "qualcomm"),
-            new DeviceSpec("Galaxy S24+", "SM-S926U", "14", "qualcomm"),
-            new DeviceSpec("Galaxy S24", "SM-S921U", "14", "qualcomm"),
-            new DeviceSpec("Galaxy S23 Ultra", "SM-S918U", "14", "qualcomm"),
-            new DeviceSpec("Galaxy S23", "SM-S911U", "14", "qualcomm"),
-            new DeviceSpec("OnePlus 13", "CPH2653", "15", "qualcomm"),
-            new DeviceSpec("OnePlus 12", "CPH2581", "14", "qualcomm"),
-            new DeviceSpec("OnePlus 12R", "CPH2609", "14", "qualcomm"),
-            new DeviceSpec("Xiaomi 15", "24129PN74C", "15", "qualcomm"),
-            new DeviceSpec("Xiaomi 14 Ultra", "24030PN60G", "14", "qualcomm"),
-            new DeviceSpec("Xiaomi 14", "23127PN0CG", "14", "qualcomm"),
-            new DeviceSpec("Xiaomi 13 Pro", "2210132G", "14", "qualcomm"),
-            new DeviceSpec("Redmi K70 Pro", "23117RK66C", "14", "qualcomm"),
-            new DeviceSpec("Nothing Phone (2)", "A065", "14", "qualcomm"),
-            new DeviceSpec("Sony Xperia 1 VI", "XQ-EC72", "14", "qualcomm"),
-            new DeviceSpec("Sony Xperia 1 V", "XQ-DQ72", "14", "qualcomm"),
-            new DeviceSpec("HONOR Magic6 Pro", "BVL-N49", "14", "qualcomm"),
-            new DeviceSpec("ASUS Zenfone 11 Ultra", "ASUS_AI2401_H", "14", "qualcomm"),
-            new DeviceSpec("Motorola Edge 50 Ultra", "XT2401-1", "14", "qualcomm"),
-            // ARM Mali / Immortalis 阵营（16 台）
-            new DeviceSpec("Pixel 9 Pro XL", "Pixel 9 Pro XL", "15", "arm"),
-            new DeviceSpec("Pixel 9 Pro", "Pixel 9 Pro", "15", "arm"),
-            new DeviceSpec("Pixel 9", "Pixel 9", "15", "arm"),
-            new DeviceSpec("Pixel 8 Pro", "Pixel 8 Pro", "14", "arm"),
-            new DeviceSpec("Pixel 8", "Pixel 8", "14", "arm"),
-            new DeviceSpec("Pixel 8a", "Pixel 8a", "14", "arm"),
-            new DeviceSpec("Pixel 7 Pro", "Pixel 7 Pro", "14", "arm"),
-            new DeviceSpec("Pixel 7", "Pixel 7", "14", "arm"),
-            new DeviceSpec("Pixel 7a", "Pixel 7a", "14", "arm"),
-            new DeviceSpec("OPPO Find X8 Pro", "PKC110", "15", "arm"),
-            new DeviceSpec("OPPO Find X8", "PKB110", "15", "arm"),
-            new DeviceSpec("OPPO Find X7", "PHZ110", "14", "arm"),
-            new DeviceSpec("vivo X200 Pro", "V2405A", "15", "arm"),
-            new DeviceSpec("vivo X100 Pro", "V2324A", "14", "arm"),
-            new DeviceSpec("vivo X100", "V2309A", "14", "arm"),
-            new DeviceSpec("Xiaomi 14T Pro", "2407FPN8EG", "14", "arm"),
+            // OPPO（11 台：高通 + 天玑/ARM）
+            new DeviceSpec("OPPO", "OPPO Find X8 Ultra", "PKJ110", "15", "qualcomm"),
+            new DeviceSpec("OPPO", "OPPO Find X8 Pro", "PKC110", "15", "arm"),
+            new DeviceSpec("OPPO", "OPPO Find X8", "PKB110", "15", "arm"),
+            new DeviceSpec("OPPO", "OPPO Find X7 Ultra", "PHY110", "14", "qualcomm"),
+            new DeviceSpec("OPPO", "OPPO Find X7", "PHZ110", "14", "arm"),
+            new DeviceSpec("OPPO", "OPPO Find X6 Pro", "PGEM10", "14", "qualcomm"),
+            new DeviceSpec("OPPO", "OPPO Find X6", "PGFM10", "14", "arm"),
+            new DeviceSpec("OPPO", "OPPO Reno13 Pro", "PKK110", "15", "arm"),
+            new DeviceSpec("OPPO", "OPPO Reno12 Pro", "PJV110", "14", "arm"),
+            new DeviceSpec("OPPO", "OPPO Reno11 Pro", "PJJ110", "14", "qualcomm"),
+            new DeviceSpec("OPPO", "OPPO K12", "PJR110", "14", "qualcomm"),
+            // realme（10 台：高通 + 天玑/ARM）
+            new DeviceSpec("realme", "realme GT7 Pro", "RMX5010", "15", "qualcomm"),
+            new DeviceSpec("realme", "realme GT6", "RMX3800", "14", "qualcomm"),
+            new DeviceSpec("realme", "realme GT5 Pro", "RMX3888", "14", "qualcomm"),
+            new DeviceSpec("realme", "realme GT5", "RMX3708", "14", "qualcomm"),
+            new DeviceSpec("realme", "realme GT Neo6", "RMX3852", "14", "qualcomm"),
+            new DeviceSpec("realme", "realme GT Neo6 SE", "RMX3850", "14", "qualcomm"),
+            new DeviceSpec("realme", "realme GT Neo5", "RMX3706", "14", "qualcomm"),
+            new DeviceSpec("realme", "realme Neo7", "RMX5060", "15", "arm"),
+            new DeviceSpec("realme", "realme 13 Pro+", "RMX3921", "14", "qualcomm"),
+            new DeviceSpec("realme", "realme 12 Pro+", "RMX3840", "14", "qualcomm"),
+            // vivo（11 台：高通 + 天玑/ARM）
+            new DeviceSpec("vivo", "vivo X200 Pro", "V2405A", "15", "arm"),
+            new DeviceSpec("vivo", "vivo X200", "V2415A", "15", "arm"),
+            new DeviceSpec("vivo", "vivo X200 Pro mini", "V2419A", "15", "arm"),
+            new DeviceSpec("vivo", "vivo X100 Ultra", "V2366GA", "14", "qualcomm"),
+            new DeviceSpec("vivo", "vivo X100 Pro", "V2324A", "14", "arm"),
+            new DeviceSpec("vivo", "vivo X100", "V2309A", "14", "arm"),
+            new DeviceSpec("vivo", "vivo X100s", "V2359A", "14", "arm"),
+            new DeviceSpec("vivo", "vivo X90 Pro+", "V2227A", "14", "qualcomm"),
+            new DeviceSpec("vivo", "vivo X90", "V2241A", "14", "arm"),
+            new DeviceSpec("vivo", "vivo S19 Pro", "V2362A", "14", "arm"),
+            new DeviceSpec("vivo", "vivo S18", "V2323A", "14", "qualcomm"),
+            // iQOO（7 台：高通 + 天玑/ARM）
+            new DeviceSpec("iQOO", "iQOO 13", "V2408A", "15", "qualcomm"),
+            new DeviceSpec("iQOO", "iQOO 12 Pro", "V2329A", "14", "qualcomm"),
+            new DeviceSpec("iQOO", "iQOO 12", "V2307A", "14", "qualcomm"),
+            new DeviceSpec("iQOO", "iQOO Neo9S Pro+", "V2403A", "14", "qualcomm"),
+            new DeviceSpec("iQOO", "iQOO Neo9S Pro", "V2339FA", "14", "arm"),
+            new DeviceSpec("iQOO", "iQOO Neo9", "V2338A", "14", "qualcomm"),
+            new DeviceSpec("iQOO", "iQOO Z9 Turbo", "V2352A", "14", "qualcomm"),
+            // OnePlus（5 台）
+            new DeviceSpec("OnePlus", "OnePlus 13", "CPH2653", "15", "qualcomm"),
+            new DeviceSpec("OnePlus", "OnePlus 12", "CPH2581", "14", "qualcomm"),
+            new DeviceSpec("OnePlus", "OnePlus 12R", "CPH2609", "14", "qualcomm"),
+            new DeviceSpec("OnePlus", "OnePlus Ace 3 Pro", "PJX110", "14", "qualcomm"),
+            new DeviceSpec("OnePlus", "OnePlus Ace 3V", "PJF110", "14", "qualcomm"),
+            // Xiaomi / Redmi（9 台）
+            new DeviceSpec("Xiaomi", "Xiaomi 15 Pro", "24101PNB7C", "15", "qualcomm"),
+            new DeviceSpec("Xiaomi", "Xiaomi 15", "24129PN74C", "15", "qualcomm"),
+            new DeviceSpec("Xiaomi", "Xiaomi 14 Ultra", "24030PN60G", "14", "qualcomm"),
+            new DeviceSpec("Xiaomi", "Xiaomi 14", "23127PN0CG", "14", "qualcomm"),
+            new DeviceSpec("Xiaomi", "Xiaomi 14T Pro", "2407FPN8EG", "14", "arm"),
+            new DeviceSpec("Xiaomi", "Xiaomi 13 Pro", "2210132G", "14", "qualcomm"),
+            new DeviceSpec("Redmi", "Redmi K80 Pro", "24122RKC7C", "15", "qualcomm"),
+            new DeviceSpec("Redmi", "Redmi K70 Pro", "23117RK66C", "14", "qualcomm"),
+            new DeviceSpec("Redmi", "Redmi Turbo 3", "24069RA21C", "14", "qualcomm"),
+            // Samsung（5 台）
+            new DeviceSpec("Samsung", "Galaxy S24 Ultra", "SM-S928U", "14", "qualcomm"),
+            new DeviceSpec("Samsung", "Galaxy S24+", "SM-S926U", "14", "qualcomm"),
+            new DeviceSpec("Samsung", "Galaxy S24", "SM-S921U", "14", "qualcomm"),
+            new DeviceSpec("Samsung", "Galaxy S23 Ultra", "SM-S918U", "14", "qualcomm"),
+            new DeviceSpec("Samsung", "Galaxy S23", "SM-S911U", "14", "qualcomm"),
+            // Google Pixel（8 台）
+            new DeviceSpec("Google", "Pixel 9 Pro XL", "Pixel 9 Pro XL", "15", "arm"),
+            new DeviceSpec("Google", "Pixel 9 Pro", "Pixel 9 Pro", "15", "arm"),
+            new DeviceSpec("Google", "Pixel 9", "Pixel 9", "15", "arm"),
+            new DeviceSpec("Google", "Pixel 8 Pro", "Pixel 8 Pro", "14", "arm"),
+            new DeviceSpec("Google", "Pixel 8", "Pixel 8", "14", "arm"),
+            new DeviceSpec("Google", "Pixel 8a", "Pixel 8a", "14", "arm"),
+            new DeviceSpec("Google", "Pixel 7 Pro", "Pixel 7 Pro", "14", "arm"),
+            new DeviceSpec("Google", "Pixel 7", "Pixel 7", "14", "arm"),
+            // HONOR / Sony / Nothing / ASUS / Motorola / Meizu（6 台）
+            new DeviceSpec("HONOR", "HONOR Magic6 Pro", "BVL-N49", "14", "qualcomm"),
+            new DeviceSpec("Sony", "Sony Xperia 1 VI", "XQ-EC72", "14", "qualcomm"),
+            new DeviceSpec("Nothing", "Nothing Phone (2)", "A065", "14", "qualcomm"),
+            new DeviceSpec("ASUS", "ASUS Zenfone 11 Ultra", "ASUS_AI2401_H", "14", "qualcomm"),
+            new DeviceSpec("Motorola", "Motorola Edge 50 Ultra", "XT2401-1", "14", "qualcomm"),
+            new DeviceSpec("Meizu", "Meizu 21 Pro", "M481Q", "14", "qualcomm"),
     };
+
+    public static List<DeviceSpec> allDeviceSpecs() {
+        List<DeviceSpec> out = new ArrayList<>(DEVICE_POOL.length);
+        for (DeviceSpec d : DEVICE_POOL) out.add(d);
+        return out;
+    }
+
+    public static DeviceSpec findDeviceSpec(String modelOrLabel) {
+        if (modelOrLabel == null) return null;
+        String key = modelOrLabel.trim();
+        if (key.isEmpty()) return null;
+        for (DeviceSpec d : DEVICE_POOL) {
+            if (d.model.equalsIgnoreCase(key)) return d;
+        }
+        for (DeviceSpec d : DEVICE_POOL) {
+            if (d.label.equalsIgnoreCase(key)) return d;
+        }
+        return null;
+    }
+
+    public static String labelForDeviceModel(String model) {
+        if (model == null || model.trim().isEmpty()) return "自动按种子分配";
+        DeviceSpec spec = findDeviceSpec(model);
+        if (spec != null) {
+            return spec.label.equals(spec.model)
+                    ? spec.label
+                    : (spec.label + " (" + spec.model + ")");
+        }
+        return model.trim();
+    }
 
     /** Chromium 官方 user_agent_utils.cc GREASE 11 字符表、3 版本表、6 排列顺序表 */
     private static final String[] GREASE_CHARS = new String[]{
@@ -255,28 +331,49 @@ public final class FingerprintProfile {
 
     public static FingerprintProfile resolve(long accountId, String fpSeed, String realWebViewUa,
                                              String timezone, String language, boolean spoofDevice) {
-        return resolve(accountId, fpSeed, realWebViewUa, timezone, language, spoofDevice, "");
+        return resolve(accountId, fpSeed, realWebViewUa, timezone, language, spoofDevice, "", "");
     }
 
-    /** 按账号 ID + 持久化种子 + 真机芯片系确定性生成自洽指纹画像。 */
     public static FingerprintProfile resolve(long accountId, String fpSeed, String realWebViewUa,
                                              String timezone, String language, boolean spoofDevice,
                                              String hostGpuFamily) {
+        return resolve(accountId, fpSeed, realWebViewUa, timezone, language, spoofDevice, hostGpuFamily, "");
+    }
+
+    /**
+     * 按账号 ID + 持久化种子 + 真机芯片系 + 可选手动指定机型生成自洽指纹画像：
+     * - 若账号已手动选定 preferredDeviceModel，优先按 model 精确锁定（版本升级/覆盖安装扩容机型池时永不漂移）；
+     * - 若未指定，则按 fpSeed 在同 GPU 芯片系池中确定性分配。
+     */
+    public static FingerprintProfile resolve(long accountId, String fpSeed, String realWebViewUa,
+                                             String timezone, String language, boolean spoofDevice,
+                                             String hostGpuFamily, String preferredDeviceModel) {
         String effectiveSeed = (fpSeed != null && !fpSeed.trim().isEmpty())
                 ? fpSeed.trim()
                 : ("acct_" + accountId);
         byte[] hash = sha256("muse-fp-v3|" + effectiveSeed);
 
-        List<DeviceSpec> pool = new ArrayList<>();
-        if (hostGpuFamily != null && !hostGpuFamily.isEmpty()) {
-            for (DeviceSpec d : DEVICE_POOL) {
-                if (hostGpuFamily.equals(d.gpuFamily)) pool.add(d);
+        DeviceSpec spec = null;
+        String trimmedModel = preferredDeviceModel == null ? "" : preferredDeviceModel.trim();
+        if (!trimmedModel.isEmpty()) {
+            spec = findDeviceSpec(trimmedModel);
+            if (spec == null) {
+                spec = new DeviceSpec("Custom", trimmedModel, trimmedModel, "14",
+                        hostGpuFamily == null ? "" : hostGpuFamily);
             }
         }
-        if (pool.isEmpty()) {
-            for (DeviceSpec d : DEVICE_POOL) pool.add(d);
+        if (spec == null) {
+            List<DeviceSpec> pool = new ArrayList<>();
+            if (hostGpuFamily != null && !hostGpuFamily.isEmpty()) {
+                for (DeviceSpec d : DEVICE_POOL) {
+                    if (hostGpuFamily.equals(d.gpuFamily)) pool.add(d);
+                }
+            }
+            if (pool.isEmpty()) {
+                for (DeviceSpec d : DEVICE_POOL) pool.add(d);
+            }
+            spec = pool.get((hash[0] & 0xFF) % pool.size());
         }
-        DeviceSpec spec = pool.get((hash[0] & 0xFF) % pool.size());
 
         int canvasSeed = ((hash[1] & 0xFF) << 16) | ((hash[2] & 0xFF) << 8) | (hash[3] & 0xFF);
         int audioStep = 1 + ((hash[4] & 0xFF) % 9); // 1..9

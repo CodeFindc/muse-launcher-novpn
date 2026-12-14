@@ -28,6 +28,8 @@ public class Account {
     public String fpTimezone = "";
     /** 每账号自定义语言（空=跟随系统，如 en-US、ja-JP、zh-CN） */
     public String fpLanguage = "";
+    /** 每账号手动指定的设备型号（空=按种子自动匹配，如 PKC110、RMX5010、V2405A；覆盖安装永久保留） */
+    public String fpDeviceModel = "";
     /** 登录态：运行时从 CookieManager 探测，不持久化 */
     public boolean logged;
 

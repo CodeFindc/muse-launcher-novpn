@@ -1901,7 +1901,7 @@ public class MainActivity extends AppCompatActivity {
         String hostGpu = FingerprintProfile.detectHostGpuFamily(
                 android.os.Build.HARDWARE + " " + android.os.Build.BOARD);
         FingerprintProfile fpProfile = FingerprintProfile.resolve(
-                a.id, a.fpSeed, ua, a.fpTimezone, a.fpLanguage, fpOn, hostGpu);
+                a.id, a.fpSeed, ua, a.fpTimezone, a.fpLanguage, fpOn, hostGpu, a.fpDeviceModel);
         if (fpOn) {
             s.setUserAgentString(fpProfile.userAgent);
         }
@@ -2417,7 +2417,7 @@ public class MainActivity extends AppCompatActivity {
             String popupGpu = FingerprintProfile.detectHostGpuFamily(
                     android.os.Build.HARDWARE + " " + android.os.Build.BOARD);
             FingerprintProfile pfp = FingerprintProfile.resolve(
-                    popupAcct.id, popupAcct.fpSeed, childUa, popupAcct.fpTimezone, popupAcct.fpLanguage, popupFpOn, popupGpu);
+                    popupAcct.id, popupAcct.fpSeed, childUa, popupAcct.fpTimezone, popupAcct.fpLanguage, popupFpOn, popupGpu, popupAcct.fpDeviceModel);
             if (popupFpOn) {
                 cs.setUserAgentString(pfp.userAgent);
             }

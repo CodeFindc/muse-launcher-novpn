@@ -43,6 +43,7 @@ public final class AccountBackup {
             a.fpSeed = src.fpSeed == null ? "" : src.fpSeed;
             a.fpTimezone = src.fpTimezone == null ? "" : src.fpTimezone;
             a.fpLanguage = src.fpLanguage == null ? "" : src.fpLanguage;
+            a.fpDeviceModel = src.fpDeviceModel == null ? "" : src.fpDeviceModel;
             a.tags = src.tags != null ? new ArrayList<>(src.tags) : new ArrayList<>();
             copies.add(a);
         }
