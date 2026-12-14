@@ -1971,7 +1971,9 @@ public class MainActivity extends AppCompatActivity {
                         scheduleMuseAvatarSync(view, a.id);
                     }
                 }
-                view.evaluateJavascript(MediaDownloadHelper.buildRevokeObjectUrlGuardScript(), null);
+                if (isBridgeAllowedUrl(url)) {
+                    view.evaluateJavascript(MediaDownloadHelper.buildRevokeObjectUrlGuardScript(), null);
+                }
                 if (a.id != store.getCurrentId()) return;
                 if (webErrored.get((int) a.id, false)) {
                     showErrorOverlay(null); // 错误页已渲染，保持遮罩等用户重试

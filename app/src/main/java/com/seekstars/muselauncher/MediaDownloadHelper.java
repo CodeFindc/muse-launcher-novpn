@@ -432,13 +432,13 @@ public final class MediaDownloadHelper {
      */
     public static String buildRevokeObjectUrlGuardScript() {
         return "(function(){try{"
-                + "if(window.__museRevokeGuarded)return;"
-                + "window.__museRevokeGuarded=true;"
                 + "if(typeof URL==='undefined'||typeof URL.revokeObjectURL!=='function')return;"
-                + "var orig=URL.revokeObjectURL.bind(URL);"
-                + "URL.revokeObjectURL=function(u){"
-                + "setTimeout(function(){try{orig(u);}catch(e){}},15000);"
-                + "};"
+                + "var orig=URL.revokeObjectURL;"
+                + "if(Object.prototype.hasOwnProperty.call(orig,'toString'))return;"
+                + "var nativeStr='function revokeObjectURL() { [native code] }';"
+                + "var wrapped=({revokeObjectURL(u){setTimeout(function(){try{orig.call(URL,u);}catch(e){}},15000);}}).revokeObjectURL;"
+                + "Object.defineProperty(wrapped,'toString',{value:({toString(){return nativeStr;}}).toString,configurable:true,writable:true});"
+                + "URL.revokeObjectURL=wrapped;"
                 + "}catch(e){}})();";
     }
 

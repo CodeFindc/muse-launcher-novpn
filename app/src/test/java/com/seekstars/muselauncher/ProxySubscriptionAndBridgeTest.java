@@ -330,6 +330,8 @@ public class ProxySubscriptionAndBridgeTest {
         assertTrue(TaskProbeHelper.buildStartScript().contains("__museNative"));
         assertTrue(MergedPoolBridgeHelper.buildStartBridgeScript("p1", "P1", 1L).contains("__museNative"));
         assertTrue(MediaDownloadHelper.buildWebFetchDownloadScript("tok1", "https://muse.ai/a.png").contains("__museNative"));
+        assertFalse(MediaDownloadHelper.buildRevokeObjectUrlGuardScript().contains("__museRevokeGuarded"));
+        assertTrue(MediaDownloadHelper.buildRevokeObjectUrlGuardScript().contains("[native code]"));
 
         byte[] sample = new byte[]{(byte) 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A};
         String b64 = Base64.getEncoder().encodeToString(sample);
