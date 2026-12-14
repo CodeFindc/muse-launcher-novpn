@@ -321,11 +321,15 @@ public class ProxySubscriptionAndBridgeTest {
         assertTrue(statusScript.contains("wantApprovals=false"));
         assertTrue(statusScript.contains("hatch-nav-chat"));
         String script = MuseAvatarHelper.buildExtractScript();
+        assertTrue(script.contains("__museNative"));
         assertTrue(script.contains("onPageAvatarVisibility"));
         assertTrue(script.contains("window.MuseAvatar.onMuseAvatar"));
         assertTrue(script.contains("onMuseVideoChunk"));
         assertTrue(script.contains("data-hatch-media-owner"));
         assertTrue(script.contains("data-hatch-avatar-slot"));
+        assertTrue(TaskProbeHelper.buildStartScript().contains("__museNative"));
+        assertTrue(MergedPoolBridgeHelper.buildStartBridgeScript("p1", "P1", 1L).contains("__museNative"));
+        assertTrue(MediaDownloadHelper.buildWebFetchDownloadScript("tok1", "https://muse.ai/a.png").contains("__museNative"));
 
         byte[] sample = new byte[]{(byte) 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A};
         String b64 = Base64.getEncoder().encodeToString(sample);
@@ -384,29 +388,87 @@ public class ProxySubscriptionAndBridgeTest {
         FingerprintProfile p1Same = FingerprintProfile.resolve(1L, "aabbccddeeff", realUa, "America/Los_Angeles", "en-US", true);
         FingerprintProfile p2 = FingerprintProfile.resolve(2L, "112233445566", realUa, "Asia/Tokyo", "ja-JP", true);
 
-        // 相同种子完全确定，Chrome 主版本与真实内核自洽
+        // 相同种子完全确定，符合 Chrome 110+ UA-Reduction 规范（Android 10; K + MAJOR.0.0.0）
         assertEquals(p1.userAgent, p1Same.userAgent);
         assertEquals(p1.canvasNoiseSeed, p1Same.canvasNoiseSeed);
         assertEquals("134", p1.chromeMajor);
-        assertTrue(p1.userAgent.contains("Chrome/134.0.6998.135"));
+        assertTrue(p1.userAgent.contains("Linux; Android 10; K"));
+        assertTrue(p1.userAgent.contains("Chrome/134.0.0.0"));
         assertTrue(p1.canvasNoiseSeed != p2.canvasNoiseSeed);
+        assertTrue(p1.batteryLevel >= 0.38 && p1.batteryLevel <= 0.96);
+
+        // 真实 Chromium 134 GREASE 顺序校验：[Chromium v134, Not:A-Brand v24, Google Chrome v134]
+        assertEquals(3, p1.orderedBrands.size());
+        assertEquals("Chromium", p1.orderedBrands.get(0).brand);
+        assertEquals("Not:A-Brand", p1.orderedBrands.get(1).brand);
+        assertEquals("24", p1.orderedBrands.get(1).majorVersion);
+        assertEquals("Google Chrome", p1.orderedBrands.get(2).brand);
+
+        // GPU 芯片系过滤校验（Qualcomm 与 ARM 绝不混配，且 ARM 池扩充后多号多样性充足）
+        assertEquals("qualcomm", FingerprintProfile.detectHostGpuFamily("qcom kalama"));
+        assertEquals("arm", FingerprintProfile.detectHostGpuFamily("mt6989 dimensity"));
+        java.util.Set<String> armModels = new java.util.HashSet<>();
+        for (int i = 0; i < 64; i++) {
+            FingerprintProfile armFp = FingerprintProfile.resolve(100L + i, "arm_seed_" + i, realUa, "", "", true, "arm");
+            assertFalse(armFp.model.startsWith("SM-S"));
+            armModels.add(armFp.model);
+        }
+        assertTrue("ARM pool should expose >= 14 distinct models", armModels.size() >= 14);
 
         String js1 = FingerprintProfile.buildDocumentStartScript(p1, true);
-        assertTrue(js1.contains("userAgentData"));
+        assertTrue(js1.contains("NavigatorUAData"));
+        assertTrue(js1.contains("defProtoGetter(uadProto,'brands'"));
+        assertTrue(js1.contains("architecture:'',bitness:''"));
         assertTrue(js1.contains("America/Los_Angeles"));
         assertTrue(js1.contains("en-US"));
         assertTrue(js1.contains("iceTransportPolicy='relay'"));
+        assertTrue(js1.contains("setConfiguration"));
         assertTrue(js1.contains("getTimezoneOffset"));
+        assertTrue(js1.contains("getHours"));
+        assertTrue(js1.contains("getYear"));
+        assertTrue(js1.contains("setHours"));
+        assertTrue(js1.contains("origDateParse"));
+        assertTrue(js1.contains("setUTCFullYear"));
+        assertTrue(js1.contains("NATIVE_MAP.set(PatchedDate"));
+        assertTrue(js1.contains("PatchedDate"));
+        assertTrue(js1.contains("toTimeString"));
+        assertTrue(js1.contains("toDateString"));
+        assertTrue(js1.contains("DisplayNames"));
+        assertTrue(js1.contains("Segmenter"));
+        assertTrue(js1.contains("applyEdgeNoise"));
+        assertTrue(js1.contains("OffscreenCanvas"));
+        assertTrue(js1.contains("getImageData"));
+        assertTrue(js1.contains("copyFromChannel"));
+        assertTrue(js1.contains("nudgedChannels"));
+        assertTrue(js1.contains("AnalyserNode"));
+        assertTrue(js1.contains("BatteryManager"));
+        assertTrue(js1.contains("checkBat"));
+        assertTrue(js1.contains("contentWindow"));
+        assertTrue(js1.contains("appendChild"));
+        assertTrue(js1.contains("PatchedWorker"));
+        assertTrue(js1.contains("PatchedSW"));
+        assertTrue(js1.contains("blobCache"));
+        assertFalse(js1.contains("__museFpApplied"));
+        assertFalse(js1.contains("Symbol.for"));
+        assertFalse(js1.contains("__museN"));
+        assertEquals("en-US,en;q=0.9", p1.acceptLanguageHeader());
 
-        // AccountJsonCodec 持久化往返验证 fpSeed / fpTimezone / fpLanguage
+        // AccountJsonCodec + AccountBackup 持久化与导入导出往返验证 fpSeed / fpTimezone / fpLanguage
         InMemoryKv kv = new InMemoryKv();
         AccountsStore store = new AccountsStore(kv, new ProxyCrypto(new ProxyCrypto.MemoryKeyProvider()));
         Account a = store.addDefault();
+        assertFalse(a.fpSeed.isEmpty());
         a.fpSeed = "aabbccddeeff";
         a.fpTimezone = "Asia/Tokyo";
         a.fpLanguage = "ja-JP";
         store.save();
         store.setFingerprintIsolationEnabled(true);
+
+        String exported = AccountBackup.exportJson(store.all(), false);
+        assertNotNull(exported);
+        assertTrue(exported.contains("aabbccddeeff"));
+        assertTrue(exported.contains("Asia/Tokyo"));
+        assertTrue(exported.contains("ja-JP"));
 
         AccountsStore reloaded = new AccountsStore(kv, new ProxyCrypto(new ProxyCrypto.MemoryKeyProvider()));
         assertTrue(reloaded.isFingerprintIsolationEnabled());

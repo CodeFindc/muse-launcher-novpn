@@ -84,6 +84,12 @@ public final class TaskProbeHelper {
         sb.append("      }\n");
         sb.append("    } catch (e) {}\n");
         sb.append("    try {\n");
+        sb.append("      if (window.__museNative && typeof window.__museNative.postMessage === 'function') {\n");
+        sb.append("        window.__museNative.postMessage(JSON.stringify({ch: 'task', fn: 'event', payload: raw}));\n");
+        sb.append("        return;\n");
+        sb.append("      }\n");
+        sb.append("    } catch (e) {}\n");
+        sb.append("    try {\n");
         sb.append("      if (window.MuseTask && typeof window.MuseTask.onTaskEvent === 'function') {\n");
         sb.append("        window.MuseTask.onTaskEvent(raw);\n");
         sb.append("      }\n");

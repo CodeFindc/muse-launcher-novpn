@@ -204,9 +204,10 @@ public class AccountsStore {
         return currentId;
     }
 
-    /** 新建账号，默认名 "Muse N"（N 与账号 id 一致）。 */
+    /** 新建账号，默认名 "Muse N"（N 与账号 id 一致），同时生成持久化固定设备指纹种子。 */
     public synchronized Account addDefault() {
         Account a = new Account(nextId, "Muse " + nextId);
+        a.fpSeed = FingerprintProfile.generateSeed();
         nextId++;
         accounts.add(a);
         currentId = a.id;
@@ -298,6 +299,9 @@ public class AccountsStore {
                 existing.proxy = src.proxy == null ? "" : src.proxy;
                 existing.proxySubId = src.proxySubId == null ? "" : src.proxySubId;
                 existing.proxyNodeName = src.proxyNodeName == null ? "" : src.proxyNodeName;
+                if (src.fpSeed != null && !src.fpSeed.isEmpty()) existing.fpSeed = src.fpSeed;
+                existing.fpTimezone = src.fpTimezone == null ? "" : src.fpTimezone;
+                existing.fpLanguage = src.fpLanguage == null ? "" : src.fpLanguage;
                 existing.tags = src.tags != null ? new ArrayList<>(src.tags) : new ArrayList<>();
                 count++;
                 continue;
@@ -315,6 +319,9 @@ public class AccountsStore {
             a.proxy = src.proxy == null ? "" : src.proxy;
             a.proxySubId = src.proxySubId == null ? "" : src.proxySubId;
             a.proxyNodeName = src.proxyNodeName == null ? "" : src.proxyNodeName;
+            a.fpSeed = (src.fpSeed != null && !src.fpSeed.isEmpty()) ? src.fpSeed : FingerprintProfile.generateSeed();
+            a.fpTimezone = src.fpTimezone == null ? "" : src.fpTimezone;
+            a.fpLanguage = src.fpLanguage == null ? "" : src.fpLanguage;
             a.tags = src.tags != null ? new ArrayList<>(src.tags) : new ArrayList<>();
             accounts.add(a);
             count++;

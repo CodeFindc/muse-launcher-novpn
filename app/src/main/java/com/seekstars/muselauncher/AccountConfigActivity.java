@@ -598,8 +598,10 @@ public class AccountConfigActivity extends AppCompatActivity {
     private void updateFingerprintUi() {
         if (account == null) return;
         boolean fpOn = store != null && store.isFingerprintIsolationEnabled();
+        String hostGpu = FingerprintProfile.detectHostGpuFamily(
+                android.os.Build.HARDWARE + " " + android.os.Build.BOARD);
         FingerprintProfile fp = FingerprintProfile.resolve(
-                account.id, draftFpSeed, null, draftFpTimezone, draftFpLanguage, fpOn);
+                account.id, draftFpSeed, null, draftFpTimezone, draftFpLanguage, fpOn, hostGpu);
         if (fpSummaryView != null) {
             fpSummaryView.setText((fpOn ? "已启用独立指纹：" : "全局指纹隔离未开（预览）：") + fp.summaryText());
         }

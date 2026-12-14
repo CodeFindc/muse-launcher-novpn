@@ -94,6 +94,7 @@ import androidx.core.view.WindowCompat;
 import androidx.core.view.WindowInsetsCompat;
 import androidx.core.view.WindowInsetsControllerCompat;
 import androidx.drawerlayout.widget.DrawerLayout;
+import androidx.webkit.JavaScriptReplyProxy;
 import androidx.webkit.Profile;
 import androidx.webkit.ProfileStore;
 import androidx.webkit.WebSettingsCompat;
@@ -132,6 +133,13 @@ import java.util.concurrent.atomic.AtomicBoolean;
 public class MainActivity extends AppCompatActivity {
 
     private static final String START_URL = "https://muse.ai/";
+    /** 仅向 muse.ai 与其空间域暴露的单一 WebMessageListener 桥接名（第三方域名零暴露） */
+    private static final String NATIVE_BRIDGE_NAME = "__museNative";
+    private static final Set<String> MUSE_BRIDGE_ORIGINS = Collections.unmodifiableSet(new HashSet<>(Arrays.asList(
+            "https://muse.ai",
+            "https://*.muse.ai",
+            "https://*.metaaiusercontent.com"
+    )));
     private static final int REQ_FILE = 10001;
     private static final int REQ_CONFIG = 10002;
     private static final int REQ_WEB_PERMISSION = 10003;
@@ -1104,9 +1112,11 @@ public class MainActivity extends AppCompatActivity {
                 boolean next = !store.isFingerprintIsolationEnabled();
                 store.setFingerprintIsolationEnabled(next);
                 refreshKeepAliveCard.run();
+                // 销毁所有已存活 WebView 并重建当前页，确保新指纹配置立即生效
+                rebuildAllWebViewsForFingerprintChange();
                 toast(next
-                        ? "已开启多号独立指纹隔离（重开/新建会话生效）"
-                        : "已关闭多号独立指纹隔离（重开会话恢复默认设备）");
+                        ? "已开启多号独立指纹隔离并重建当前会话"
+                        : "已关闭多号独立指纹隔离并恢复默认设备");
             });
         }
 
@@ -1267,9 +1277,23 @@ public class MainActivity extends AppCompatActivity {
         dialog.show();
     }
 
+    private boolean hasSameProxyAsCurrent(long accountId) {
+        if (store == null) return true;
+        long curId = store.getCurrentId();
+        if (accountId == curId) return true;
+        Account cur = store.findById(curId);
+        Account other = store.findById(accountId);
+        String curKey = ProxyHelper.normalizedProxyKey(cur != null ? cur.proxy : "");
+        String otherKey = ProxyHelper.normalizedProxyKey(other != null ? other.proxy : "");
+        return curKey.equals(otherKey);
+    }
+
     private boolean shouldKeepInactiveWebViewAlive(long accountId) {
-        // 前台使用期间，或开启「后台保活」时，所有常驻池内的账号保持活跃（不调用 onPause、不设 View.GONE），
-        // 保证切号/锁屏后其他账号的流式回复、WebSocket 与 Muse 动态头像持续运行，且切回 0ms 瞬开。
+        // Android ProxyController 是进程级全局单例：仅当失活账号与当前前台账号使用相同代理出口时
+        // 才允许后台保活，杜绝不同代理账号在后台发心跳/重连 WebSocket 串走当前前台账号 IP。
+        if (!hasSameProxyAsCurrent(accountId)) {
+            return false;
+        }
         return !inBackground
                 || bgKeepAliveEnabled
                 || autoApproveLevel >= AutoApproveHelper.LEVEL_MULTI_ACCOUNT
@@ -1294,7 +1318,10 @@ public class MainActivity extends AppCompatActivity {
         }
     }
 
-    /** 按 1.2s 错峰在后台静默预热其余已登录账号，避免同时爆发拉满 CPU/内存，预热后切号 0ms 瞬开。 */
+    /**
+     * 按 1.2s 错峰在后台静默预热与当前前台账号同代理出口的已登录账号：
+     * 因 Android WebView 共享进程级 ProxyController，仅预热同代理账号，杜绝后台预热劫持/串改前台账号 IP。
+     */
     private void prewarmLoggedAccounts() {
         if (prewarmRunning || store == null || webViews == null) return;
         int cap = webViews.getMaxAlive();
@@ -1303,34 +1330,55 @@ public class MainActivity extends AppCompatActivity {
             toast("已达当前常驻上限（" + cap + " 个），请先调高上限");
             return;
         }
+        Account curAcct = store.findById(store.getCurrentId());
+        String curProxyKey = ProxyHelper.normalizedProxyKey(curAcct != null ? curAcct.proxy : "");
         List<Account> candidates = new ArrayList<>();
+        int skippedDiffProxy = 0;
         for (Account a : store.all()) {
-            if (a.logged && !webViews.contains(a.id)) candidates.add(a);
+            if (!webViews.contains(a.id) && a.logged) {
+                if (curProxyKey.equals(ProxyHelper.normalizedProxyKey(a.proxy))) {
+                    candidates.add(a);
+                } else {
+                    skippedDiffProxy++;
+                }
+            }
         }
-        if (candidates.isEmpty()) {
+        if (candidates.isEmpty() && skippedDiffProxy == 0) {
             for (Account a : store.all()) {
-                if (!webViews.contains(a.id)) candidates.add(a);
+                if (!webViews.contains(a.id)) {
+                    if (curProxyKey.equals(ProxyHelper.normalizedProxyKey(a.proxy))) {
+                        candidates.add(a);
+                    } else {
+                        skippedDiffProxy++;
+                    }
+                }
             }
         }
         if (candidates.isEmpty()) {
-            toast("所有账号均已在后台常驻，可直接秒切");
+            toast(skippedDiffProxy > 0
+                    ? ("其余 " + skippedDiffProxy + " 个账号代理不同，为防串 IP 将在切号时按需加载")
+                    : "所有同代理账号均已在后台常驻，可直接秒切");
             return;
         }
         final int targetCount = Math.min(room, candidates.size());
+        final int skippedCount = skippedDiffProxy;
         final List<Account> queue = new ArrayList<>(candidates.subList(0, targetCount));
         prewarmRunning = true;
-        toast("开始后台静默预热 " + targetCount + " 个账号…");
-        scheduleNextPrewarmStep(queue, 0);
+        toast("开始后台静默预热 " + targetCount + " 个同代理账号…");
+        scheduleNextPrewarmStep(queue, 0, curProxyKey, skippedCount);
     }
 
-    private void scheduleNextPrewarmStep(List<Account> queue, int index) {
+    private void scheduleNextPrewarmStep(List<Account> queue, int index, String expectedProxyKey, int skippedCount) {
         if (isFinishing() || isDestroyed() || index >= queue.size()) {
             prewarmRunning = false;
             if (!isFinishing() && !isDestroyed()) {
+                Account cur = store.findById(store.getCurrentId());
+                if (cur != null) ProxyHelper.applyForAccount(cur.id, cur.proxy);
                 if (bgKeepAliveEnabled && webViews != null) {
                     KeepAliveService.start(this, Math.max(1, webViews.size()));
                 }
-                toast("预热完成，当前共常驻 " + (webViews != null ? webViews.size() : 0) + " 个账号");
+                String extra = skippedCount > 0 ? ("（" + skippedCount + " 个不同代理号将在切号时加载）") : "";
+                toast("预热完成，当前共常驻 " + (webViews != null ? webViews.size() : 0) + " 个账号" + extra);
             }
             return;
         }
@@ -1339,16 +1387,23 @@ public class MainActivity extends AppCompatActivity {
                 prewarmRunning = false;
                 return;
             }
+            Account cur = store.findById(store.getCurrentId());
+            String liveProxyKey = ProxyHelper.normalizedProxyKey(cur != null ? cur.proxy : "");
+            if (!expectedProxyKey.equals(liveProxyKey)) {
+                prewarmRunning = false; // 用户切到了不同代理的账号，中止旧队列防止串 IP
+                return;
+            }
             Account a = queue.get(index);
             if (store.findById(a.id) != null && !webViews.contains(a.id)
-                    && webViews.size() < webViews.getMaxAlive()) {
+                    && webViews.size() < webViews.getMaxAlive()
+                    && expectedProxyKey.equals(ProxyHelper.normalizedProxyKey(a.proxy))) {
                 WebView wv = getOrCreateWebView(a);
                 if (wv != null && wv != currentWebView) {
                     wv.setVisibility(View.INVISIBLE);
                     wv.onResume();
                 }
             }
-            scheduleNextPrewarmStep(queue, index + 1);
+            scheduleNextPrewarmStep(queue, index + 1, expectedProxyKey, skippedCount);
         }, index == 0 ? 150L : 1200L);
     }
 
@@ -1763,7 +1818,7 @@ public class MainActivity extends AppCompatActivity {
         if (step < 0 && currentWebView.canGoBackOrForward(step)) {
             currentWebView.goBackOrForward(step);
         } else {
-            currentWebView.loadUrl(START_URL);
+            loadUrlWithAccountHeaders(currentWebView, store.getCurrentId(), START_URL);
         }
         btnBackToMuse.setVisibility(View.GONE);
     }
@@ -1819,6 +1874,13 @@ public class MainActivity extends AppCompatActivity {
         if (WebViewFeature.isFeatureSupported(WebViewFeature.ALGORITHMIC_DARKENING)) {
             WebSettingsCompat.setAlgorithmicDarkeningAllowed(s, false);
         }
+        // 剥离 Android WebView 原生 X-Requested-With 包名头，防止暴露定制客户端身份与关联多号
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.REQUESTED_WITH_HEADER_ALLOW_LIST)) {
+            try {
+                WebSettingsCompat.setRequestedWithHeaderOriginAllowList(s, java.util.Collections.emptySet());
+            } catch (Throwable ignored) {
+            }
+        }
         // 去掉 WebView 标识（; wv / Version/4.0），否则 muse.ai 会把页面重定向到 Play 商店
         String ua = s.getUserAgentString();
         if (ua != null) {
@@ -1827,20 +1889,25 @@ public class MainActivity extends AppCompatActivity {
             s.setUserAgentString(chromeUa);
         }
 
-        // 多号自洽设备指纹 + 时区/语言/WebRTC 防泄露（字节 0 注入：DOCUMENT_START_SCRIPT + onPageStarted 兜底）
+        // 多号自洽设备指纹 + HTTP Sec-CH-UA* Client Hints + 时区/语言/WebRTC 防泄露（字节 0 注入）
         boolean fpOn = store != null && store.isFingerprintIsolationEnabled();
         if (fpOn && (a.fpSeed == null || a.fpSeed.trim().isEmpty())) {
             a.fpSeed = FingerprintProfile.generateSeed();
             store.save();
         }
+        String hostGpu = FingerprintProfile.detectHostGpuFamily(
+                android.os.Build.HARDWARE + " " + android.os.Build.BOARD);
         FingerprintProfile fpProfile = FingerprintProfile.resolve(
-                a.id, a.fpSeed, ua, a.fpTimezone, a.fpLanguage, fpOn);
+                a.id, a.fpSeed, ua, a.fpTimezone, a.fpLanguage, fpOn, hostGpu);
         if (fpOn) {
             s.setUserAgentString(fpProfile.userAgent);
         }
+        // 无论指纹开关是否开启，均同步 HTTP Sec-CH-UA* 以剥离 "Android WebView" 标识
+        applyUserAgentMetadata(s, fpProfile, fpOn);
         boolean hasAccountProxy = a.proxy != null && !a.proxy.trim().isEmpty();
         final String fpInitScript = FingerprintProfile.buildDocumentStartScript(fpProfile, hasAccountProxy);
-        if (!fpInitScript.isEmpty() && WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+        final boolean hasDocStartApi = WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT);
+        if (!fpInitScript.isEmpty() && hasDocStartApi) {
             try {
                 WebViewCompat.addDocumentStartJavaScript(wv, fpInitScript, java.util.Collections.singleton("*"));
             } catch (Throwable ignored) {
@@ -1854,7 +1921,7 @@ public class MainActivity extends AppCompatActivity {
                     // 新一次加载开始：清错误标记，失败会由 onReceivedError 重新置位
                     webErrored.put((int) a.id, false);
                 }
-                if (!fpInitScript.isEmpty()) {
+                if (!fpInitScript.isEmpty() && !hasDocStartApi) {
                     view.evaluateJavascript(fpInitScript, null);
                 }
                 if (url != null && MuseUrlHelper.isMusePage(url)) {
@@ -2046,10 +2113,23 @@ public class MainActivity extends AppCompatActivity {
             }
         });
 
-        wv.addJavascriptInterface(new MuseDownloadBridge(), "MuseDownload");
-        wv.addJavascriptInterface(new MuseTaskBridge(a.id), "MuseTask");
-        wv.addJavascriptInterface(new MusePoolBridge(a.id), "MusePool");
-        wv.addJavascriptInterface(new MuseAvatarBridge(a.id), "MuseAvatar");
+        MuseDownloadBridge dlBridge = new MuseDownloadBridge();
+        MuseTaskBridge taskBridge = new MuseTaskBridge(a.id);
+        MusePoolBridge poolBridge = new MusePoolBridge(a.id);
+        MuseAvatarBridge avatarBridge = new MuseAvatarBridge(a.id);
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
+            // 仅对 muse.ai / *.metaaiusercontent.com 暴露单一白名单 WebMessageListener，
+            // 彻底消除 4 个全局 JavascriptInterface 对第三方/风控域名的暴露面。
+            WebViewCompat.addWebMessageListener(wv, NATIVE_BRIDGE_NAME, MUSE_BRIDGE_ORIGINS,
+                    (view, message, sourceOrigin, isMainFrame, replyProxy) ->
+                            handleNativeBridgeMessage(dlBridge, taskBridge, poolBridge, avatarBridge,
+                                    message != null ? message.getData() : null, replyProxy));
+        } else {
+            wv.addJavascriptInterface(dlBridge, "MuseDownload");
+            wv.addJavascriptInterface(taskBridge, "MuseTask");
+            wv.addJavascriptInterface(poolBridge, "MusePool");
+            wv.addJavascriptInterface(avatarBridge, "MuseAvatar");
+        }
         final WebView downloadWebView = wv;
         wv.setDownloadListener((url, userAgent, contentDisposition, mimeType, length) ->
                 handleWebDownload(downloadWebView, a.id, url, userAgent, contentDisposition, mimeType));
@@ -2076,13 +2156,221 @@ public class MainActivity extends AppCompatActivity {
         }
         syncThemeCookie(a.id);
 
-        ProxyHelper.applyForAccount(a.id, a.proxy);
-        loadStartAt.put((int) a.id, SystemClock.uptimeMillis());
-        Log.i("MusePerf", "load start id=" + a.id);
-        wv.loadUrl(START_URL);
         webContainer.addView(wv);
         webViews.put(a.id, wv);
+        loadStartAt.put((int) a.id, SystemClock.uptimeMillis());
+        Log.i("MusePerf", "load start id=" + a.id);
+        final WebView targetWv = wv;
+        // 严格 Fail-Closed：等待代理真正生效（含 sing-box 异步就绪）后才发首包 loadUrl；失败时绝不发请求、弹出错误遮罩
+        ProxyHelper.applyForAccount(a.id, a.proxy, (ok, err) -> {
+            if (isFinishing() || isDestroyed() || webViews.get(a.id) != targetWv) return;
+            if (!ok) {
+                webErrored.put((int) a.id, true);
+                if (a.id == store.getCurrentId()) {
+                    hideSplash();
+                    showErrorOverlay("代理启动失败（已拦截直连以防泄露本机 IP）：" + (err != null ? err : ""));
+                }
+                return;
+            }
+            loadUrlWithAccountHeaders(targetWv, a.id, START_URL);
+        });
         return wv;
+    }
+
+    private void loadUrlWithAccountHeaders(WebView wv, long accountId, String url) {
+        if (wv == null || url == null || url.isEmpty()) return;
+        Account acct = store != null ? store.findById(accountId) : null;
+        String acceptLang = "";
+        if (acct != null && acct.fpLanguage != null && !acct.fpLanguage.trim().isEmpty()) {
+            acceptLang = FingerprintProfile.resolve(acct.id, acct.fpSeed, null,
+                    acct.fpTimezone, acct.fpLanguage, false).acceptLanguageHeader();
+        }
+        if (!acceptLang.isEmpty()) {
+            Map<String, String> headers = new HashMap<>(1);
+            headers.put("Accept-Language", acceptLang);
+            wv.loadUrl(url, headers);
+        } else {
+            wv.loadUrl(url);
+        }
+    }
+
+    /** 严格 Fail-Closed：等待账号代理就绪后再带 Accept-Language 头加载目标 URL。 */
+    private void applyProxyAndLoadUrl(WebView wv, long accountId, String url) {
+        if (wv == null || url == null || url.isEmpty()) return;
+        Account acct = store != null ? store.findById(accountId) : null;
+        String proxy = acct != null ? acct.proxy : "";
+        final WebView targetWv = wv;
+        ProxyHelper.applyForAccount(accountId, proxy, (ok, err) -> {
+            if (isFinishing() || isDestroyed() || webViews.get(accountId) != targetWv) return;
+            if (!ok) {
+                webErrored.put((int) accountId, true);
+                if (accountId == store.getCurrentId()) {
+                    hideSplash();
+                    showErrorOverlay("代理启动失败（已拦截直连以防泄露本机 IP）：" + (err != null ? err : ""));
+                }
+                return;
+            }
+            loadUrlWithAccountHeaders(targetWv, accountId, url);
+        });
+    }
+
+    private static boolean isBridgeAllowedUrl(String url) {
+        if (url == null || url.isEmpty()) return false;
+        try {
+            Uri u = Uri.parse(url);
+            if (!"https".equalsIgnoreCase(u.getScheme())) return false;
+            String h = u.getHost();
+            if (h == null) return false;
+            String lower = h.toLowerCase(Locale.ROOT);
+            return "muse.ai".equals(lower)
+                    || lower.endsWith(".muse.ai")
+                    || lower.endsWith(".metaaiusercontent.com");
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private void handleNativeBridgeMessage(MuseDownloadBridge dlBridge,
+                                           MuseTaskBridge taskBridge,
+                                           MusePoolBridge poolBridge,
+                                           MuseAvatarBridge avatarBridge,
+                                           String rawData,
+                                           JavaScriptReplyProxy replyProxy) {
+        if (rawData == null || rawData.isEmpty()) return;
+        try {
+            JSONObject msg = new JSONObject(rawData);
+            String ch = msg.optString("ch", "");
+            String fn = msg.optString("fn", "");
+            switch (ch) {
+                case "avatar":
+                    if ("avatar".equals(fn)) {
+                        avatarBridge.onMuseAvatar(msg.optString("payload", ""));
+                    } else if ("chunk".equals(fn)) {
+                        avatarBridge.onMuseVideoChunk(
+                                msg.optString("txId", ""),
+                                msg.optInt("i", -1),
+                                msg.optInt("t", 0),
+                                msg.optString("d", ""));
+                    } else if ("vis".equals(fn)) {
+                        avatarBridge.onPageAvatarVisibility(msg.optBoolean("v", true));
+                    }
+                    break;
+                case "task":
+                    if ("event".equals(fn)) {
+                        taskBridge.onTaskEvent(msg.optString("payload", ""));
+                    }
+                    break;
+                case "pool":
+                    if ("event".equals(fn)) {
+                        poolBridge.onPoolEvent(msg.optString("payload", ""));
+                    } else if ("mediaBegin".equals(fn)) {
+                        final String tok = msg.optString("token", "");
+                        final String kind = msg.optString("kind", "");
+                        final String fname = msg.optString("fileName", "");
+                        final String mime = msg.optString("mimeType", "");
+                        downloadExecutor.execute(() -> poolBridge.onMediaBegin(tok, kind, fname, mime));
+                    } else if ("mediaChunk".equals(fn)) {
+                        final String tok = msg.optString("token", "");
+                        final String data = msg.optString("d", "");
+                        downloadExecutor.execute(() -> poolBridge.onMediaChunk(tok, data));
+                    } else if ("mediaEnd".equals(fn)) {
+                        final String tok = msg.optString("token", "");
+                        final boolean ok = msg.optBoolean("ok", false);
+                        downloadExecutor.execute(() -> poolBridge.onMediaEnd(tok, ok));
+                    } else if ("reveal".equals(fn)) {
+                        poolBridge.onHandoffRevealReady(msg.optString("token", ""));
+                    } else if ("consumed".equals(fn)) {
+                        poolBridge.onHandoffStreamConsumed(msg.optString("token", ""));
+                    }
+                    break;
+                case "download":
+                    String tok = msg.optString("token", "");
+                    if ("begin".equals(fn)) {
+                        WebDownloadSession s = activeWebDownloads.get(tok);
+                        if (s != null && replyProxy != null) s.replyProxy = replyProxy;
+                        dlBridge.onBegin(tok, msg.optString("ct", ""), msg.optString("cd", ""), msg.optLong("len", 0L));
+                    } else if ("chunk".equals(fn)) {
+                        dlBridge.onChunk(tok, msg.optString("d", ""));
+                    } else if ("end".equals(fn)) {
+                        dlBridge.onEnd(tok);
+                    } else if ("fail".equals(fn)) {
+                        dlBridge.onFetchFailed(tok, msg.optString("err", ""));
+                    }
+                    break;
+                default:
+                    break;
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /**
+     * 同步原生 HTTP Sec-CH-UA* Client Hints 与 JS NavigatorUAData：
+     * - 使用真实 Chromium GREASE 顺序（fp.orderedBrands），无论是否开启伪装均剥离 "Android WebView"；
+     * - 严格按移动 Chrome 规范将 architecture 置空、bitness 置 0（不输出桌面 arm/64）。
+     */
+    private void applyUserAgentMetadata(WebSettings s, FingerprintProfile fp, boolean spoofDevice) {
+        if (s == null || fp == null || !WebViewFeature.isFeatureSupported(WebViewFeature.USER_AGENT_METADATA)) {
+            return;
+        }
+        try {
+            java.util.List<androidx.webkit.UserAgentMetadata.BrandVersion> brands = new ArrayList<>(3);
+            for (FingerprintProfile.BrandEntry be : fp.orderedBrands) {
+                brands.add(new androidx.webkit.UserAgentMetadata.BrandVersion.Builder()
+                        .setBrand(be.brand)
+                        .setMajorVersion(be.majorVersion)
+                        .setFullVersion(be.fullVersion)
+                        .build());
+            }
+            String metaModel = spoofDevice ? fp.model : (android.os.Build.MODEL != null ? android.os.Build.MODEL : "");
+            String metaPlatVer = spoofDevice
+                    ? (fp.androidVersion + ".0.0")
+                    : ((android.os.Build.VERSION.RELEASE != null ? android.os.Build.VERSION.RELEASE : "14") + ".0.0");
+            androidx.webkit.UserAgentMetadata meta = new androidx.webkit.UserAgentMetadata.Builder()
+                    .setBrandVersionList(brands)
+                    .setFullVersion(fp.chromeFull)
+                    .setPlatform("Android")
+                    .setPlatformVersion(metaPlatVer)
+                    .setArchitecture("")
+                    .setModel(metaModel)
+                    .setMobile(true)
+                    .setBitness(0)
+                    .setWow64(false)
+                    .build();
+            WebSettingsCompat.setUserAgentMetadata(s, meta);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void rebuildAccountWebView(long accountId) {
+        if (webViews == null || accountId < 0) return;
+        WebView old = webViews.remove(accountId);
+        if (old != null) {
+            if (old == currentWebView) currentWebView = null;
+            webLoaded.remove((int) accountId);
+            webErrored.remove((int) accountId);
+            destroyWebView(old);
+        }
+        if (accountId == store.getCurrentId()) {
+            switchTo(accountId, false);
+        }
+    }
+
+    private void rebuildAllWebViewsForFingerprintChange() {
+        if (webViews == null) return;
+        long curId = store.getCurrentId();
+        for (Map.Entry<Long, WebView> en : webViews.snapshot().entrySet()) {
+            WebView old = webViews.remove(en.getKey());
+            if (old != null) {
+                if (old == currentWebView) currentWebView = null;
+                webLoaded.remove(en.getKey().intValue());
+                webErrored.remove(en.getKey().intValue());
+                destroyWebView(old);
+            }
+        }
+        if (curId >= 0) {
+            switchTo(curId, false);
+        }
     }
 
     /**
@@ -2097,6 +2385,36 @@ public class MainActivity extends AppCompatActivity {
         final WebView child = new WebView(this);
         WebSettings cs = child.getSettings();
         cs.setJavaScriptEnabled(true);
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.REQUESTED_WITH_HEADER_ALLOW_LIST)) {
+            try {
+                WebSettingsCompat.setRequestedWithHeaderOriginAllowList(cs, java.util.Collections.emptySet());
+            } catch (Throwable ignored) {
+            }
+        }
+        String childUa = cs.getUserAgentString();
+        if (childUa != null) {
+            cs.setUserAgentString(childUa.replace("; wv", "").replaceAll("\\s*Version/[\\d.]+", ""));
+        }
+        Account popupAcct = store != null ? store.findById(accountId) : null;
+        if (popupAcct != null) {
+            boolean popupFpOn = store.isFingerprintIsolationEnabled();
+            String popupGpu = FingerprintProfile.detectHostGpuFamily(
+                    android.os.Build.HARDWARE + " " + android.os.Build.BOARD);
+            FingerprintProfile pfp = FingerprintProfile.resolve(
+                    popupAcct.id, popupAcct.fpSeed, childUa, popupAcct.fpTimezone, popupAcct.fpLanguage, popupFpOn, popupGpu);
+            if (popupFpOn) {
+                cs.setUserAgentString(pfp.userAgent);
+            }
+            applyUserAgentMetadata(cs, pfp, popupFpOn);
+            String pScript = FingerprintProfile.buildDocumentStartScript(
+                    pfp, popupAcct.proxy != null && !popupAcct.proxy.trim().isEmpty());
+            if (!pScript.isEmpty() && WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+                try {
+                    WebViewCompat.addDocumentStartJavaScript(child, pScript, java.util.Collections.singleton("*"));
+                } catch (Throwable ignored) {
+                }
+            }
+        }
         try {
             WebViewCompat.setProfile(child, profileName(accountId));
         } catch (Exception e) {
@@ -2117,7 +2435,7 @@ public class MainActivity extends AppCompatActivity {
             mainHandler.removeCallbacks(cleanup);
             child.stopLoading();
             if ("http".equalsIgnoreCase(scheme) || "https".equalsIgnoreCase(scheme)) {
-                parentView.loadUrl(urlStr);
+                loadUrlWithAccountHeaders(parentView, accountId, urlStr);
             } else if (!MuseUrlHelper.isWebViewInternalScheme(scheme)) {
                 try {
                     startActivity(new Intent(Intent.ACTION_VIEW, uri));
@@ -2429,11 +2747,23 @@ public class MainActivity extends AppCompatActivity {
             if (mergedPools != null) mergedPools.reload();
             Account cur = store.findById(store.getCurrentId());
             if (cur != null) ProxyHelper.applyForAccount(cur.id, cur.proxy);
-            // 头像图片可能已更新，失效对应账号/工作组的内存缓存再重渲染
+            // 头像图片可能已更新，失效对应账号/工作组的内存缓存再重渲染；同时重建该账号 WebView 使新指纹/时区/语言/代理立刻生效
             long changedId = data != null ? data.getLongExtra("account_id", -1) : -1;
-            if (changedId >= 0) AvatarStore.evict(changedId);
+            if (changedId >= 0) {
+                AvatarStore.evict(changedId);
+                rebuildAccountWebView(changedId);
+            }
             String changedPoolId = data != null ? data.getStringExtra("pool_id") : null;
-            if (changedPoolId != null && !changedPoolId.isEmpty()) AvatarStore.evictPool(changedPoolId);
+            if (changedPoolId != null && !changedPoolId.isEmpty()) {
+                AvatarStore.evictPool(changedPoolId);
+                // 合并池批量改代理后同步重建成员 WebView，确保 blockWebRtcLeak 与新代理立即生效
+                MergedPoolStore.MergedAccountPool changedPool = mergedPools != null ? mergedPools.getPool(changedPoolId) : null;
+                if (changedPool != null && changedPool.memberAccountIds != null) {
+                    for (Long mid : changedPool.memberAccountIds) {
+                        if (mid != null) rebuildAccountWebView(mid);
+                    }
+                }
+            }
             renderAccounts();
             refreshMergedPoolBar();
             syncCurrentWebViewPoolHistory();
@@ -2469,21 +2799,26 @@ public class MainActivity extends AppCompatActivity {
         inBackground = false;
         cancelDelayedEviction();
         resumeWebViewTimersIfNeeded();
-        if (currentWebView != null) currentWebView.onResume();
-        for (Map.Entry<Long, WebView> en : webViews.snapshot().entrySet()) {
-            WebView wv = en.getValue();
-            if (wv != null && wv != currentWebView && shouldKeepInactiveWebViewAlive(en.getKey())) {
-                wv.onResume();
-            }
-        }
         // 元数据刷新不能依赖 Cookie 状态发生变化。
         store.reload();
         checkStoreNotice();
         renderAccounts();
         refreshLogged(false);
         Account cur = store.findById(store.getCurrentId());
-        if (cur != null) ProxyHelper.applyForAccount(cur.id, cur.proxy);
-        else ProxyHelper.apply("");
+        long curId = cur != null ? cur.id : -1L;
+        String curProxy = cur != null ? cur.proxy : "";
+        // 先确保前台账号代理生效（Fail-Closed）再恢复当前与同代理后台 WebView，杜绝恢复瞬间串 IP
+        ProxyHelper.applyForAccount(curId, curProxy, (ok, err) -> {
+            if (isFinishing() || isDestroyed() || inBackground) return;
+            if (!ok) {
+                if (curId >= 0 && curId == store.getCurrentId()) {
+                    showErrorOverlay("代理启动失败（已拦截直连以防泄露本机 IP）：" + (err != null ? err : ""));
+                }
+                return;
+            }
+            if (currentWebView != null) currentWebView.onResume();
+            syncInactiveWebViewsVisibility(currentWebView);
+        });
     }
 
     @Override
@@ -2641,9 +2976,16 @@ public class MainActivity extends AppCompatActivity {
         if (view == null) return;
         try {
             view.stopLoading();
+            if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
+                try {
+                    WebViewCompat.removeWebMessageListener(view, NATIVE_BRIDGE_NAME);
+                } catch (Exception ignored) {
+                }
+            }
             view.removeJavascriptInterface("MuseDownload");
             view.removeJavascriptInterface("MuseTask");
             view.removeJavascriptInterface("MusePool");
+            view.removeJavascriptInterface("MuseAvatar");
             view.setWebChromeClient(null);
             view.setWebViewClient(new WebViewClient());
             view.setDownloadListener(null);
@@ -2896,6 +3238,7 @@ public class MainActivity extends AppCompatActivity {
         volatile long downloadedBytes;
         volatile long totalBytes;
         volatile long lastProgressUiAt;
+        volatile JavaScriptReplyProxy replyProxy;
         MediaDownloadHelper.PendingMedia pending;
 
         WebDownloadSession(String token, long accountId, String url, String userAgent, String referer,
@@ -2972,7 +3315,10 @@ public class MainActivity extends AppCompatActivity {
                 accountCookies, accountProxy, customTreeUri, preview.fileName);
         activeWebDownloads.put(token, session);
         showDownloadProgressBanner(token, preview.fileName, 0L, 0L);
-        if (view != null) {
+        boolean canWebBridge = view != null
+                && (!WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)
+                    || isBridgeAllowedUrl(referer));
+        if (canWebBridge) {
             view.evaluateJavascript(MediaDownloadHelper.buildWebFetchDownloadScript(token, url), null);
         } else {
             fallbackNativeDownload(session);
@@ -3013,6 +3359,12 @@ public class MainActivity extends AppCompatActivity {
         WebDownloadSession session = activeWebDownloads.remove(token);
         if (session != null) {
             session.cancelled = true;
+            if (session.replyProxy != null) {
+                try {
+                    session.replyProxy.postMessage("cancel:" + token);
+                } catch (Throwable ignored) {
+                }
+            }
             downloadExecutor.execute(() -> {
                 if (session.pending != null) {
                     session.pending.abort();
@@ -4255,7 +4607,26 @@ public class MainActivity extends AppCompatActivity {
             return true;
         }
         Account previous = store.findById(store.getCurrentId());
-        ProxyHelper.applyForAccount(a.id, a.proxy);
+        String prevProxyKey = ProxyHelper.normalizedProxyKey(previous != null ? previous.proxy : "");
+        String nextProxyKey = ProxyHelper.normalizedProxyKey(a.proxy);
+        boolean proxyChanged = previous == null || !prevProxyKey.equals(nextProxyKey);
+        boolean isNewWebView = (existing == null);
+        final WebView prevWebView = currentWebView;
+
+        // 切到不同代理前，先暂停所有不同代理的在跑 WebView，杜绝旧账号心跳/WS 串走新账号代理 IP
+        if (proxyChanged) {
+            for (Map.Entry<Long, WebView> en : webViews.snapshot().entrySet()) {
+                WebView other = en.getValue();
+                if (other == null || en.getKey() == a.id) continue;
+                Account oa = store.findById(en.getKey());
+                String oKey = ProxyHelper.normalizedProxyKey(oa != null ? oa.proxy : "");
+                if (!nextProxyKey.equals(oKey)) {
+                    other.evaluateJavascript(MergedPoolBridgeHelper.buildSetPausedScript(true), null);
+                    other.onPause();
+                }
+            }
+        }
+
         WebView target = getOrCreateWebView(a);
         if (target == null) {
             if (previous != null) ProxyHelper.applyForAccount(previous.id, previous.proxy);
@@ -4269,7 +4640,6 @@ public class MainActivity extends AppCompatActivity {
         }
         renderSharedSpace(false);
         refreshMergedPoolBar();
-        final WebView prevWebView = currentWebView;
         if (prevWebView != null && prevWebView != target) {
             prevWebView.evaluateJavascript(MergedPoolBridgeHelper.buildSetPausedScript(true), null);
             if (previous == null || !shouldKeepInactiveWebViewAlive(previous.id)) {
@@ -4283,17 +4653,40 @@ public class MainActivity extends AppCompatActivity {
             reloadingAfterError = true;
             loadStartAt.put((int) a.id, SystemClock.uptimeMillis());
             Log.i("MusePerf", "load reload-on-switch id=" + a.id);
-            target.reload();
         }
         boolean alreadyLoaded = Boolean.TRUE.equals(webLoaded.get((int) a.id)) && !reloadingAfterError;
 
         target.animate().cancel();
         target.setVisibility(View.VISIBLE);
         target.bringToFront();
-        target.onResume();
         currentWebView = target;
-        syncWebViewPoolBridge(target, a.id);
-        target.evaluateJavascript(MergedPoolBridgeHelper.buildSetPausedScript(false), null);
+
+        if (!isNewWebView && (reloadingAfterError || proxyChanged)) {
+            // 严格等待目标代理真正生效后再 onResume/reload，杜绝跨代理异步竞态串 IP
+            final WebView resumeTarget = target;
+            final boolean doReload = reloadingAfterError;
+            ProxyHelper.applyForAccount(a.id, a.proxy, (ok, err) -> {
+                if (isFinishing() || isDestroyed() || webViews.get(a.id) != resumeTarget) return;
+                if (!ok) {
+                    webErrored.put((int) a.id, true);
+                    if (a.id == store.getCurrentId()) {
+                        hideSplash();
+                        showErrorOverlay("代理启动失败（已拦截直连以防泄露本机 IP）：" + (err != null ? err : ""));
+                    }
+                    return;
+                }
+                if (a.id != store.getCurrentId()) return;
+                resumeTarget.onResume();
+                syncWebViewPoolBridge(resumeTarget, a.id);
+                resumeTarget.evaluateJavascript(MergedPoolBridgeHelper.buildSetPausedScript(false), null);
+                if (doReload) resumeTarget.reload();
+                syncInactiveWebViewsVisibility(resumeTarget);
+            });
+        } else {
+            target.onResume();
+            syncWebViewPoolBridge(target, a.id);
+            target.evaluateJavascript(MergedPoolBridgeHelper.buildSetPausedScript(false), null);
+        }
 
         // 已加载账号做 110ms 轻量 GPU 淡入（底层保留旧画面零闪白），彻底移除 450ms 全屏遮罩卡顿
         if (animate && alreadyLoaded && prevWebView != null && prevWebView != target) {
@@ -4350,7 +4743,14 @@ public class MainActivity extends AppCompatActivity {
         for (Map.Entry<Long, WebView> en : webViews.snapshot().entrySet()) {
             WebView wv = en.getValue();
             if (wv != null && wv != active) {
-                wv.setVisibility(shouldKeepInactiveWebViewAlive(en.getKey()) ? View.INVISIBLE : View.GONE);
+                boolean keepAlive = shouldKeepInactiveWebViewAlive(en.getKey());
+                if (keepAlive) {
+                    wv.setVisibility(View.INVISIBLE);
+                    wv.onResume();
+                } else {
+                    wv.onPause();
+                    wv.setVisibility(View.GONE);
+                }
             }
         }
     }
@@ -4816,7 +5216,7 @@ public class MainActivity extends AppCompatActivity {
             String curNorm = TaskBoardStore.normalizeChatUrl(curUrl);
             if (!brief.chatUrl.equals(curNorm)
                     && (!START_URL.equals(brief.chatUrl) || !MuseUrlHelper.isMusePage(curUrl))) {
-                currentWebView.loadUrl(brief.chatUrl);
+                applyProxyAndLoadUrl(currentWebView, a.id, brief.chatUrl);
             }
         }
     }
@@ -8334,10 +8734,12 @@ public class MainActivity extends AppCompatActivity {
     private WebView prepareOffscreenPoolWebView(Account targetAcct) {
         if (targetAcct == null) return null;
         Account curAcct = store.findById(store.getCurrentId());
-        String curProxy = curAcct != null && curAcct.proxy != null ? curAcct.proxy : "";
-        String tgtProxy = targetAcct.proxy != null ? targetAcct.proxy : "";
-        if (!tgtProxy.equals(curProxy)) {
-            ProxyHelper.applyForAccount(targetAcct.id, tgtProxy);
+        String curKey = ProxyHelper.normalizedProxyKey(curAcct != null ? curAcct.proxy : "");
+        String tgtKey = ProxyHelper.normalizedProxyKey(targetAcct.proxy);
+        // 不同代理出口禁止离屏预加载（会改写全局 ProxyController 导致当前前台账号串 IP），
+        // 返回 null 交由调用方先原子切号、待代理就绪后再安全加载目标页面。
+        if (!tgtKey.equals(curKey)) {
+            return null;
         }
         WebView targetWv = getOrCreateWebView(targetAcct);
         if (targetWv == null) return null;
@@ -8392,7 +8794,9 @@ public class MainActivity extends AppCompatActivity {
         WebView targetWv = prepareOffscreenPoolWebView(targetAcct);
         if (targetWv == null) {
             switchTo(targetAccountId, false);
-            if (targetUrl != null && currentWebView != null) currentWebView.loadUrl(targetUrl);
+            if (targetUrl != null && currentWebView != null) {
+                applyProxyAndLoadUrl(currentWebView, targetAccountId, targetUrl);
+            }
             renderAccounts();
             refreshMergedPoolBar();
             return;
@@ -8407,7 +8811,7 @@ public class MainActivity extends AppCompatActivity {
                 refreshMergedPoolBar();
             };
             pendingPreloadReveals.put(targetAccountId, reveal);
-            targetWv.loadUrl(targetUrl);
+            loadUrlWithAccountHeaders(targetWv, targetAccountId, targetUrl);
             mainHandler.postDelayed(reveal, 3800L);
         } else {
             switchTo(targetAccountId, false);
@@ -8734,7 +9138,7 @@ public class MainActivity extends AppCompatActivity {
             if (store.getCurrentId() == route.accountId || a == null) {
                 switchTo(route.accountId, false);
                 if (currentWebView != null) {
-                    currentWebView.loadUrl(MergedPoolBridgeHelper.NEW_THREAD_URL);
+                    loadUrlWithAccountHeaders(currentWebView, route.accountId, MergedPoolBridgeHelper.NEW_THREAD_URL);
                 }
                 renderAccounts();
                 refreshMergedPoolBar();
@@ -8742,11 +9146,13 @@ public class MainActivity extends AppCompatActivity {
                 return;
             }
 
-            // 双缓冲无感切换：后台隐藏加载 /thread/new，就绪后单帧原子切换，杜绝黑屏/白屏闪烁
+            // 双缓冲无感切换：同代理账号后台隐藏加载 /thread/new，就绪后单帧原子切换；异代理直接切号并等待代理就绪
             WebView targetWv = prepareOffscreenPoolWebView(a);
             if (targetWv == null) {
                 switchTo(route.accountId, false);
-                if (currentWebView != null) currentWebView.loadUrl(MergedPoolBridgeHelper.NEW_THREAD_URL);
+                if (currentWebView != null) {
+                    applyProxyAndLoadUrl(currentWebView, route.accountId, MergedPoolBridgeHelper.NEW_THREAD_URL);
+                }
                 renderAccounts();
                 refreshMergedPoolBar();
                 toast(msg);
@@ -8762,7 +9168,7 @@ public class MainActivity extends AppCompatActivity {
                 toast(msg);
             };
             pendingPreloadReveals.put(route.accountId, reveal);
-            targetWv.loadUrl(MergedPoolBridgeHelper.NEW_THREAD_URL);
+            loadUrlWithAccountHeaders(targetWv, route.accountId, MergedPoolBridgeHelper.NEW_THREAD_URL);
             mainHandler.postDelayed(reveal, 3800L);
         } catch (Exception ex) {
             toast(getString(R.string.toast_pool_error_fmt, ex.getMessage()));
@@ -8778,7 +9184,7 @@ public class MainActivity extends AppCompatActivity {
             if (currentWebView != null && !normTarget.isEmpty()) {
                 String curUrl = currentWebView.getUrl();
                 if (curUrl == null || !curUrl.replaceAll("/+$", "").equalsIgnoreCase(normTarget)) {
-                    currentWebView.loadUrl(url);
+                    loadUrlWithAccountHeaders(currentWebView, accountId, url);
                 }
             }
             renderAccounts();
@@ -8796,7 +9202,7 @@ public class MainActivity extends AppCompatActivity {
             if (currentWebView != null && !normTarget.isEmpty()) {
                 String curUrl = currentWebView.getUrl();
                 if (curUrl == null || !curUrl.replaceAll("/+$", "").equalsIgnoreCase(normTarget)) {
-                    currentWebView.loadUrl(url);
+                    applyProxyAndLoadUrl(currentWebView, accountId, url);
                 }
             }
             renderAccounts();
@@ -8806,7 +9212,7 @@ public class MainActivity extends AppCompatActivity {
         WebView targetWv = prepareOffscreenPoolWebView(targetAcct);
         if (targetWv == null) {
             switchTo(accountId, false);
-            if (currentWebView != null) currentWebView.loadUrl(url);
+            if (currentWebView != null) applyProxyAndLoadUrl(currentWebView, accountId, url);
             renderAccounts();
             refreshMergedPoolBar();
             return;
@@ -8820,7 +9226,7 @@ public class MainActivity extends AppCompatActivity {
             refreshMergedPoolBar();
         };
         pendingPreloadReveals.put(accountId, reveal);
-        targetWv.loadUrl(url);
+        loadUrlWithAccountHeaders(targetWv, accountId, url);
         mainHandler.postDelayed(reveal, 3800L);
     }
 
@@ -8922,12 +9328,12 @@ public class MainActivity extends AppCompatActivity {
                         WebView targetWv = prepareOffscreenPoolWebView(targetAcct);
                         if (targetWv != null) {
                             // 后台预装配完成后由 onHandoffRevealReady 单帧切至前台；7.5s 兜底防止网络慢时卡死
-                            targetWv.loadUrl(MergedPoolBridgeHelper.NEW_THREAD_URL);
+                            loadUrlWithAccountHeaders(targetWv, route.accountId, MergedPoolBridgeHelper.NEW_THREAD_URL);
                             mainHandler.postDelayed(() -> runPendingReveal(revealToken), 7500L);
                         } else {
                             runPendingReveal(revealToken);
                             if (currentWebView != null) {
-                                currentWebView.loadUrl(MergedPoolBridgeHelper.NEW_THREAD_URL);
+                                applyProxyAndLoadUrl(currentWebView, route.accountId, MergedPoolBridgeHelper.NEW_THREAD_URL);
                             }
                         }
                     });
@@ -9103,7 +9509,9 @@ public class MainActivity extends AppCompatActivity {
             });
             b.setNeutralButton(R.string.pool_unavail_btn_open_standalone, (d, w) -> {
                 switchTo(existingAcct.id, false);
-                if (currentWebView != null && url != null && !url.isEmpty()) currentWebView.loadUrl(url);
+                if (currentWebView != null && url != null && !url.isEmpty()) {
+                    applyProxyAndLoadUrl(currentWebView, existingAcct.id, url);
+                }
             });
         } else if (MergedPoolStore.REASON_ACCOUNT_LOGGED_OUT.equals(reason) && existingAcct != null) {
             b.setPositiveButton(R.string.pool_unavail_btn_go_login, (d, w) -> {

@@ -40,6 +40,9 @@ public final class AccountBackup {
             a.hasImage = false; // 图片文件不导出，导入后用文字头像
             a.shortcutToken = null;
             a.proxy = includeCredentials ? src.proxy : stripProxyCredentials(src.proxy);
+            a.fpSeed = src.fpSeed == null ? "" : src.fpSeed;
+            a.fpTimezone = src.fpTimezone == null ? "" : src.fpTimezone;
+            a.fpLanguage = src.fpLanguage == null ? "" : src.fpLanguage;
             a.tags = src.tags != null ? new ArrayList<>(src.tags) : new ArrayList<>();
             copies.add(a);
         }
