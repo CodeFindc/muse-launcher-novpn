@@ -597,10 +597,12 @@ public final class FingerprintProfile {
                 .append("G.Date.prototype[fn]=makeMethod(fn,0,function(loc,opt){var l=normDateLoc(loc);var o=opt?Object.assign({},opt):{};if(targetTz&&!o.timeZone)o.timeZone=targetTz;return orig.call(this,l,o);});});")
                 .append("}catch(e){}}")
 
-                // 7. WebRTC 双锁（构造器 + setConfiguration + 静态方法保留）
+                // 7. WebRTC 防泄露双锁（仅对非 muse.ai / meta.ai 第三方域强制 relay，避免阻断 Muse 语音电话 ICE 建连报无网络）
                 .append("if(!isWorker&&CFG.rtc){")
                 .append("try{")
-                .append("var OrigPC=G.RTCPeerConnection||G.webkitRTCPeerConnection;")
+                .append("var rtcHost=(G.location&&G.location.hostname||'').toLowerCase();")
+                .append("var isMuseCallHost=(rtcHost==='muse.ai'||rtcHost.endsWith('.muse.ai')||rtcHost==='meta.ai'||rtcHost.endsWith('.meta.ai'));")
+                .append("var OrigPC=!isMuseCallHost&&(G.RTCPeerConnection||G.webkitRTCPeerConnection);")
                 .append("if(OrigPC){")
                 .append("var origSetCfg=OrigPC.prototype.setConfiguration;")
                 .append("if(origSetCfg){OrigPC.prototype.setConfiguration=makeMethod('setConfiguration',1,function(cfg){var c=cfg?Object.assign({},cfg):{};c.iceTransportPolicy='relay';return origSetCfg.call(this,c);});}")
