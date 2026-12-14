@@ -17,12 +17,12 @@ import java.util.Locale;
 
 /**
  * 对接 muse.ai 的 Muse 状态机视频头像（MP4/WebM + WebP 静态兜底）：
- * - 优先精准匹配 muse.ai 官方 Hatch 头像 DOM：
- *   video[data-hatch-media-owner="avatar-layer"][data-hatch-avatar-slot="current"][data-hatch-avatar-layer="ready"]；
- * - 完整支持 blob:https://muse.ai/... 视频源（页内 fetch(blobUrl) -> FileReader 转 Base64 回传原生）
- *   以及常规 https:// 视频源；
- * - 通过 MutationObserver 实时监听状态切换（idle / working / making_something）并带回当前播放进度与
- *   data-hatch-avatar-transition-duration-ms（默认 500ms），原生端双层 TextureView 交叉淡入淡出无缝切换。
+ * - 通过 onPageStarted 早期注入 buildEarlyBlobHookScript() 拦截 URL.createObjectURL(blob)，
+ *   直接从内存拿到页面生成的原始视频 Blob（完全绕开页面严格 CSP connect-src 对 fetch(blob:) 的限制）；
+ * - 精准匹配 Hatch 头像 DOM（data-hatch-media-owner="avatar-layer" / data-hatch-avatar-slot="current"
+ *   / data-hatch-status-sidebar-avatar="true"）；
+ * - 使用 64KB 分片通过 @JavascriptInterface 回传原生层，彻底避免 Android Binder/IPC 大字符串静默丢包；
+ * - MutationObserver 实时监听状态切换（idle / working / making_something），同步播放相位与 500ms 过渡时长。
  */
 public final class MuseAvatarHelper {
 
@@ -37,6 +37,7 @@ public final class MuseAvatarHelper {
         public final String signature;
         public final String videoUrl;
         public final String videoDataUrl;
+        public final String videoTxId;
         public final String videoMime;
         public final int currentTimeMs;
         public final int transitionMs;
@@ -44,11 +45,13 @@ public final class MuseAvatarHelper {
         public final String url;
         public final List<String> frames;
 
-        public AvatarPayload(String signature, String videoUrl, String videoDataUrl, String videoMime,
-                             int currentTimeMs, int transitionMs, String dataUrl, String url, List<String> frames) {
+        public AvatarPayload(String signature, String videoUrl, String videoDataUrl, String videoTxId,
+                             String videoMime, int currentTimeMs, int transitionMs,
+                             String dataUrl, String url, List<String> frames) {
             this.signature = signature == null ? "" : signature;
             this.videoUrl = videoUrl == null ? "" : videoUrl;
             this.videoDataUrl = videoDataUrl == null ? "" : videoDataUrl;
+            this.videoTxId = videoTxId == null ? "" : videoTxId;
             this.videoMime = videoMime == null ? "" : videoMime;
             this.currentTimeMs = Math.max(0, currentTimeMs);
             this.transitionMs = transitionMs > 0 ? Math.min(transitionMs, 1500) : 500;
@@ -59,14 +62,46 @@ public final class MuseAvatarHelper {
     }
 
     /**
+     * 在 onPageStarted 早期注入：拦截 URL.createObjectURL(blob)，把页面生成的视频 Blob 缓存在
+     * window.__museBlobMap 中。即使页面有严格 CSP 禁止 fetch('blob:...') 或随后 revokeObjectURL，
+     * 依然能直接通过 FileReader 读取原始 MP4/WebM 二进制。
+     */
+    public static String buildEarlyBlobHookScript() {
+        return "(function(){"
+                + "if(window.__museBlobHookInstalled)return;"
+                + "window.__museBlobHookInstalled=true;"
+                + "window.__museBlobMap=new Map();"
+                + "if(typeof URL==='undefined'||typeof URL.createObjectURL!=='function')return;"
+                + "var origCreate=URL.createObjectURL.bind(URL);"
+                + "URL.createObjectURL=function(obj){"
+                + "  var u=origCreate(obj);"
+                + "  try{"
+                + "    if(obj&&typeof obj.size==='number'&&obj.size>=256&&obj.size<=8*1024*1024){"
+                + "      var t=(obj.type||'').toLowerCase();"
+                + "      if(!t||t.indexOf('video')>=0||t.indexOf('mp4')>=0||t.indexOf('webm')>=0||t==='application/octet-stream'){"
+                + "        window.__museBlobMap.set(u,obj);"
+                + "        if(window.__museBlobMap.size>24){"
+                + "          var fk=window.__museBlobMap.keys().next().value;"
+                + "          window.__museBlobMap.delete(fk);"
+                + "        }"
+                + "      }"
+                + "    }"
+                + "  }catch(e){}"
+                + "  return u;"
+                + "};"
+                + "})();";
+    }
+
+    /**
      * 注入 muse.ai 页面：
-     * 1. 优先匹配 [data-hatch-media-owner="avatar-layer"] / [data-hatch-avatar-interaction="true"] 下的当前活跃 <video>
-     *    （支持 data-hatch-avatar-slot="current" + data-hatch-avatar-layer="ready" 识别工作状态切换）；
-     * 2. 若 video.src 为 blob: URL，在页面上下文直接 fetch(blob) 读取二进制并回传原生，零网络耗时、无 CORS 问题；
-     * 3. 安装 MutationObserver（120ms 防抖）+ 1.5s 兜底轮询，Muse 状态一变立刻同步。
+     * 1. 确保 URL.createObjectURL 钩子已安装；
+     * 2. 精准匹配 Hatch 头像当前活跃 <video>（含顶部头像与状态侧边栏头像）；
+     * 3. 优先从 window.__museBlobMap 直接读取 Blob（0 CSP 拦截），回退 fetch/XHR，
+     *    再以 64KB 分片调用 onMuseVideoChunk + onMuseAvatar 回传原生，彻底杜绝大视频 IPC 丢包。
      */
     public static String buildExtractScript() {
-        return "(function(){"
+        return buildEarlyBlobHookScript()
+                + "(function(){"
                 + "if(!window.MuseAvatar||!window.MuseAvatar.onMuseAvatar)return;"
                 + "function isVisible(el,r){"
                 + "  if(!r||r.width<24||r.height<24)return false;"
@@ -78,7 +113,7 @@ public final class MuseAvatarHelper {
                 + "  return el.currentSrc||el.src||(el.querySelector('source')&&el.querySelector('source').src)||'';"
                 + "}"
                 + "function findHatchAvatarVideo(){"
-                + "  var list=document.querySelectorAll('video[data-hatch-media-owner=\"avatar-layer\"], [data-hatch-avatar-interaction=\"true\"] video, .hatch-muse-charm-media video, [aria-label=\"Muse\"] video');"
+                + "  var list=document.querySelectorAll('video[data-hatch-media-owner=\"avatar-layer\"], [data-hatch-avatar-interaction=\"true\"] video, [data-hatch-status-sidebar-avatar=\"true\"] video, .hatch-muse-charm-media video, [aria-label=\"Muse\"] video, [aria-label=\"Muse avatar\"] video');"
                 + "  var best=null,bestScore=-1;"
                 + "  for(var i=0;i<list.length;i++){"
                 + "    var el=list[i];"
@@ -111,10 +146,10 @@ public final class MuseAvatarHelper {
                 + "function scoreTopMuse(el,r,tag){"
                 + "  var vw=window.innerWidth||360;"
                 + "  if(!isVisible(el,r))return -1;"
-                + "  if(r.width>160||r.height>160)return -1;"
-                + "  if(r.top<-10||r.top>185)return -1;"
+                + "  if(r.width>180||r.height>180)return -1;"
+                + "  if(r.top<-10||r.top>220)return -1;"
                 + "  var cx=(r.left+r.right)/2;"
-                + "  if(Math.abs(cx-vw/2)>vw*0.30)return -1;"
+                + "  if(Math.abs(cx-vw/2)>vw*0.35)return -1;"
                 + "  var ratio=r.width/r.height;"
                 + "  if(ratio<0.70||ratio>1.42)return -1;"
                 + "  var s=30;"
@@ -159,13 +194,60 @@ public final class MuseAvatarHelper {
                 + "    return c.toDataURL('image/png');"
                 + "  }catch(e){return '';}"
                 + "}"
-                + "function emitPayload(sig,videoUrl,videoDataUrl,videoMime,curMs,transMs,staticUrl,dataUrl){"
+                + "function emitPayload(sig,videoUrl,videoTxId,videoMime,curMs,transMs,staticUrl,dataUrl){"
                 + "  window.__museAvatarLastSig=sig;"
                 + "  window.__museAvatarPendingSig='';"
                 + "  window.MuseAvatar.onMuseAvatar(JSON.stringify({"
-                + "    sig:sig,videoUrl:videoUrl,videoDataUrl:videoDataUrl,videoMime:videoMime,"
+                + "    sig:sig,videoUrl:videoUrl,videoTxId:videoTxId,videoMime:videoMime,"
                 + "    currentTimeMs:curMs,transitionMs:transMs,url:staticUrl,dataUrl:dataUrl"
                 + "  }));"
+                + "}"
+                + "function sendBlobToNative(blob,best,sig,transMs,staticUrl,dataUrl){"
+                + "  if(!blob||blob.size<256||blob.size>8*1024*1024){"
+                + "    window.__museAvatarPendingSig='';"
+                + "    if(staticUrl||dataUrl)emitPayload(sig,'','','',0,transMs,staticUrl,dataUrl);"
+                + "    return;"
+                + "  }"
+                + "  var fr=new FileReader();"
+                + "  fr.onloadend=function(){"
+                + "    try{"
+                + "      var res=typeof fr.result==='string'?fr.result:'';"
+                + "      var comma=res.indexOf(',');"
+                + "      var b64=comma>=0?res.slice(comma+1):'';"
+                + "      var liveCurMs=Math.round((best.currentTime||0)*1000);"
+                + "      if(b64&&window.MuseAvatar.onMuseVideoChunk){"
+                + "        var chunkSize=65536;"
+                + "        var total=Math.ceil(b64.length/chunkSize);"
+                + "        var txId='v_'+Date.now()+'_'+Math.floor(Math.random()*100000);"
+                + "        for(var i=0;i<total;i++){"
+                + "          window.MuseAvatar.onMuseVideoChunk(txId,i,total,b64.slice(i*chunkSize,(i+1)*chunkSize));"
+                + "        }"
+                + "        emitPayload(sig,'',txId,blob.type||'video/mp4',liveCurMs,transMs,staticUrl,dataUrl);"
+                + "      }else if(res){"
+                + "        window.__museAvatarLastSig=sig;"
+                + "        window.__museAvatarPendingSig='';"
+                + "        window.MuseAvatar.onMuseAvatar(JSON.stringify({sig:sig,videoDataUrl:res,videoMime:blob.type||'video/mp4',currentTimeMs:liveCurMs,transitionMs:transMs,url:staticUrl,dataUrl:dataUrl}));"
+                + "      }else{"
+                + "        window.__museAvatarPendingSig='';"
+                + "      }"
+                + "    }catch(e){window.__museAvatarPendingSig='';}"
+                + "  };"
+                + "  fr.onerror=function(){window.__museAvatarPendingSig='';};"
+                + "  fr.readAsDataURL(blob);"
+                + "}"
+                + "function readBlobFallback(blobUrl){"
+                + "  return fetch(blobUrl).then(function(r){return r.blob();}).catch(function(){"
+                + "    return new Promise(function(resolve,reject){"
+                + "      try{"
+                + "        var xhr=new XMLHttpRequest();"
+                + "        xhr.open('GET',blobUrl,true);"
+                + "        xhr.responseType='blob';"
+                + "        xhr.onload=function(){if(xhr.response)resolve(xhr.response);else reject(new Error('empty'));};"
+                + "        xhr.onerror=function(){reject(new Error('xhr'));};"
+                + "        xhr.send();"
+                + "      }catch(e){reject(e);}"
+                + "    });"
+                + "  });"
                 + "}"
                 + "function scanOnce(){"
                 + "  if(document.hidden)return;"
@@ -204,21 +286,17 @@ public final class MuseAvatarHelper {
                 + "  var dataUrl=staticUrl?'':grabPosterDataUrl(best,bestTag);"
                 + "  if(rawVideoSrc&&/^blob:/i.test(rawVideoSrc)){"
                 + "    window.__museAvatarPendingSig=sig;"
-                + "    fetch(rawVideoSrc).then(function(resp){return resp.blob();}).then(function(blob){"
-                + "      if(!blob||blob.size<256||blob.size>8*1024*1024){"
-                + "        window.__museAvatarPendingSig='';"
-                + "        if(staticUrl||dataUrl)emitPayload(sig,'','','',curMs,transMs,staticUrl,dataUrl);"
-                + "        return;"
-                + "      }"
-                + "      var fr=new FileReader();"
-                + "      fr.onloadend=function(){"
-                + "        var vdata=typeof fr.result==='string'?fr.result:'';"
-                + "        var liveCurMs=Math.round((best.currentTime||0)*1000);"
-                + "        emitPayload(sig,'',vdata,blob.type||'video/mp4',liveCurMs,transMs,staticUrl,dataUrl);"
-                + "      };"
-                + "      fr.onerror=function(){window.__museAvatarPendingSig='';};"
-                + "      fr.readAsDataURL(blob);"
-                + "    }).catch(function(){window.__museAvatarPendingSig='';});"
+                + "    var cachedBlob=window.__museBlobMap&&window.__museBlobMap.get(rawVideoSrc);"
+                + "    if(cachedBlob){"
+                + "      sendBlobToNative(cachedBlob,best,sig,transMs,staticUrl,dataUrl);"
+                + "      return;"
+                + "    }"
+                + "    readBlobFallback(rawVideoSrc).then(function(blob){"
+                + "      sendBlobToNative(blob,best,sig,transMs,staticUrl,dataUrl);"
+                + "    }).catch(function(){"
+                + "      window.__museAvatarPendingSig='';"
+                + "      if(staticUrl||dataUrl)emitPayload(sig,'','','',curMs,transMs,staticUrl,dataUrl);"
+                + "    });"
                 + "    return;"
                 + "  }"
                 + "  var httpVideoUrl=/^https?:\\/\\//i.test(rawVideoSrc)?rawVideoSrc:'';"
@@ -240,13 +318,14 @@ public final class MuseAvatarHelper {
                 + "          t.tagName==='VIDEO'||"
                 + "          t.hasAttribute('data-hatch-avatar-slot')||"
                 + "          t.hasAttribute('data-hatch-media-owner')||"
-                + "          (t.className&&typeof t.className==='string'&&t.className.indexOf('hatch-muse-charm')>=0)"
+                + "          t.hasAttribute('data-hatch-avatar-media-loading')||"
+                + "          (t.closest&&t.closest('.hatch-muse-charm-media,[data-hatch-avatar-interaction],[data-hatch-status-sidebar-avatar]'))"
                 + "        )){scheduleScan();return;}"
                 + "      }"
                 + "    });"
                 + "    window.__museAvatarObserver.observe(document.body,{"
                 + "      subtree:true,childList:true,attributes:true,"
-                + "      attributeFilter:['src','data-hatch-avatar-slot','data-hatch-avatar-layer','style']"
+                + "      attributeFilter:['src','data-hatch-avatar-slot','data-hatch-avatar-layer','data-hatch-avatar-media-loading','style']"
                 + "    });"
                 + "  }catch(e){}"
                 + "}"
@@ -263,6 +342,7 @@ public final class MuseAvatarHelper {
             String sig = o.optString("sig", "").trim();
             String videoUrl = o.optString("videoUrl", "").trim();
             String videoDataUrl = o.optString("videoDataUrl", "").trim();
+            String videoTxId = o.optString("videoTxId", "").trim();
             String videoMime = o.optString("videoMime", "").trim();
             int currentTimeMs = o.optInt("currentTimeMs", 0);
             int transitionMs = o.optInt("transitionMs", 500);
@@ -280,10 +360,11 @@ public final class MuseAvatarHelper {
             if (frames.isEmpty() && !dataUrl.isEmpty()) {
                 frames.add(dataUrl);
             }
-            if (videoUrl.isEmpty() && videoDataUrl.isEmpty() && frames.isEmpty() && url.isEmpty()) {
+            if (videoUrl.isEmpty() && videoDataUrl.isEmpty() && videoTxId.isEmpty()
+                    && frames.isEmpty() && url.isEmpty()) {
                 return null;
             }
-            return new AvatarPayload(sig, videoUrl, videoDataUrl, videoMime,
+            return new AvatarPayload(sig, videoUrl, videoDataUrl, videoTxId, videoMime,
                     currentTimeMs, transitionMs, dataUrl, url, frames);
         } catch (Exception e) {
             return null;
@@ -306,6 +387,17 @@ public final class MuseAvatarHelper {
             return null;
         }
         return decodeBase64DataUrl(dataUrl, MAX_VIDEO_BYTES);
+    }
+
+    /** 解码分片拼装后的纯 Base64 视频数据。 */
+    public static byte[] decodeRawBase64Video(String rawB64) {
+        if (rawB64 == null || rawB64.isEmpty() || rawB64.length() > MAX_VIDEO_BYTES * 2) return null;
+        try {
+            byte[] decoded = Base64.getDecoder().decode(rawB64);
+            return decoded.length >= 256 && decoded.length <= MAX_VIDEO_BYTES ? decoded : null;
+        } catch (Exception e) {
+            return null;
+        }
     }
 
     private static byte[] decodeBase64DataUrl(String dataUrl, int maxBytes) {

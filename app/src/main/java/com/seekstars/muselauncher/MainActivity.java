@@ -1656,9 +1656,13 @@ public class MainActivity extends AppCompatActivity {
                     // 新一次加载开始：清错误标记，失败会由 onReceivedError 重新置位
                     webErrored.put((int) a.id, false);
                 }
-                if (mergedPools != null && url != null && MuseUrlHelper.isMusePage(url)
-                        && mergedPools.findPoolForAccount(a.id) != null) {
-                    view.evaluateJavascript(MergedPoolBridgeHelper.buildEarlyNetworkSpyScript(), null);
+                if (url != null && MuseUrlHelper.isMusePage(url)) {
+                    if (!a.hasImage) {
+                        view.evaluateJavascript(MuseAvatarHelper.buildEarlyBlobHookScript(), null);
+                    }
+                    if (mergedPools != null && mergedPools.findPoolForAccount(a.id) != null) {
+                        view.evaluateJavascript(MergedPoolBridgeHelper.buildEarlyNetworkSpyScript(), null);
+                    }
                 }
                 if (a.id == store.getCurrentId()) {
                     updateBackToMuseButton();
@@ -2823,10 +2827,37 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private final class MuseAvatarBridge {
+        private static final int MAX_VIDEO_CHUNKS = 180;
         private final long accountId;
+        private final java.util.Map<String, String[]> chunkBuffers =
+                new java.util.concurrent.ConcurrentHashMap<>();
 
         MuseAvatarBridge(long accountId) {
             this.accountId = accountId;
+        }
+
+        @JavascriptInterface
+        public void onMuseVideoChunk(String txId, int index, int total, String chunk) {
+            if (txId == null || txId.isEmpty() || chunk == null) return;
+            if (total <= 0 || total > MAX_VIDEO_CHUNKS || index < 0 || index >= total) return;
+            if (chunkBuffers.size() > 4 && !chunkBuffers.containsKey(txId)) {
+                chunkBuffers.clear();
+            }
+            String[] arr = chunkBuffers.computeIfAbsent(txId, k -> new String[total]);
+            if (arr.length != total) return;
+            arr[index] = chunk;
+        }
+
+        private byte[] consumeChunkedVideo(String txId) {
+            if (txId == null || txId.isEmpty()) return null;
+            String[] arr = chunkBuffers.remove(txId);
+            if (arr == null || arr.length == 0) return null;
+            StringBuilder sb = new StringBuilder(arr.length * 65536);
+            for (String part : arr) {
+                if (part == null) return null;
+                sb.append(part);
+            }
+            return MuseAvatarHelper.decodeRawBase64Video(sb.toString());
         }
 
         @JavascriptInterface
@@ -2834,8 +2865,13 @@ public class MainActivity extends AppCompatActivity {
             MuseAvatarHelper.AvatarPayload payload = MuseAvatarHelper.parsePayload(json);
             if (payload == null) return;
             Account acct = store.findById(accountId);
-            if (acct == null || acct.hasImage) return;
+            if (acct == null || acct.hasImage) {
+                if (!payload.videoTxId.isEmpty()) chunkBuffers.remove(payload.videoTxId);
+                return;
+            }
             final String acctProxy = acct.proxy;
+            final byte[] chunkedVidBytes = !payload.videoTxId.isEmpty()
+                    ? consumeChunkedVideo(payload.videoTxId) : null;
             downloadExecutor.execute(() -> {
                 String cookie = null;
                 String cookieTarget = !payload.videoUrl.isEmpty() ? payload.videoUrl : payload.url;
@@ -2860,9 +2896,12 @@ public class MainActivity extends AppCompatActivity {
                     staticChanged = AvatarStore.persistMuseFromRaw(getApplicationContext(), accountId, staticBytes);
                 }
 
-                // 2. 480x480 24fps MP4/WebM 状态视频（支持 blob: 内联数据与 https:// URL，按内容/URL 去重缓存）
+                // 2. 480x480 24fps MP4/WebM 状态视频（支持 64KB 分片 blob: 数据、内联 dataUrl 与 https:// URL）
                 String activeVideoPath = null;
-                if (!payload.videoDataUrl.isEmpty()) {
+                if (chunkedVidBytes != null && chunkedVidBytes.length > 0) {
+                    activeVideoPath = AvatarStore.persistMuseVideoByBytes(
+                            getApplicationContext(), accountId, payload.videoMime, chunkedVidBytes);
+                } else if (!payload.videoDataUrl.isEmpty()) {
                     byte[] vidBytes = MuseAvatarHelper.decodeDataUrlVideo(payload.videoDataUrl);
                     if (vidBytes != null && vidBytes.length > 0) {
                         activeVideoPath = AvatarStore.persistMuseVideoByBytes(
@@ -2884,6 +2923,8 @@ public class MainActivity extends AppCompatActivity {
                 final boolean finalStaticChanged = staticChanged;
                 final int startPosMs = payload.currentTimeMs;
                 final int transitionMs = payload.transitionMs;
+                Log.i("MuseAvatar", "sync id=" + accountId + " hasVid=" + (finalVideoPath != null)
+                        + " staticChanged=" + finalStaticChanged + " curMs=" + startPosMs);
                 if (finalVideoPath != null || finalStaticChanged) {
                     mainHandler.post(() -> {
                         if (isFinishing() || isDestroyed()) return;

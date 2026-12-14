@@ -312,29 +312,40 @@ public class ProxySubscriptionAndBridgeTest {
 
     @Test
     public void museAvatarHelperParsesPayloadAndDecodesDataUrl() {
+        String earlyHook = MuseAvatarHelper.buildEarlyBlobHookScript();
+        assertTrue(earlyHook.contains("URL.createObjectURL"));
         String script = MuseAvatarHelper.buildExtractScript();
         assertTrue(script.contains("window.MuseAvatar.onMuseAvatar"));
+        assertTrue(script.contains("onMuseVideoChunk"));
         assertTrue(script.contains("data-hatch-media-owner"));
         assertTrue(script.contains("data-hatch-avatar-slot"));
 
         byte[] sample = new byte[]{(byte) 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A};
         String b64 = Base64.getEncoder().encodeToString(sample);
-        byte[] fakeMp4 = new byte[]{0x00, 0x00, 0x00, 0x18, 'f', 't', 'y', 'p'};
+        byte[] fakeMp4 = new byte[300];
+        fakeMp4[4] = 'f';
+        fakeMp4[5] = 't';
+        fakeMp4[6] = 'y';
+        fakeMp4[7] = 'p';
         String mp4B64 = Base64.getEncoder().encodeToString(fakeMp4);
         String json = "{\"sig\":\"VIDEO|blob:https://muse.ai/19c5768a|\",\"videoUrl\":\"\","
-                + "\"videoDataUrl\":\"data:video/mp4;base64," + mp4B64 + "\","
+                + "\"videoTxId\":\"v_123\",\"videoDataUrl\":\"data:video/mp4;base64," + mp4B64 + "\","
                 + "\"videoMime\":\"video/mp4\",\"currentTimeMs\":1240,\"transitionMs\":500,"
                 + "\"dataUrl\":\"data:image/png;base64," + b64 + "\","
                 + "\"url\":\"https://cdn.muse.ai/static.webp\"}";
         MuseAvatarHelper.AvatarPayload p = MuseAvatarHelper.parsePayload(json);
         assertNotNull(p);
         assertEquals("VIDEO|blob:https://muse.ai/19c5768a|", p.signature);
+        assertEquals("v_123", p.videoTxId);
         assertEquals(1240, p.currentTimeMs);
         assertEquals(500, p.transitionMs);
         assertEquals("https://cdn.muse.ai/static.webp", p.url);
         byte[] decodedVid = MuseAvatarHelper.decodeDataUrlVideo(p.videoDataUrl);
         assertNotNull(decodedVid);
         assertEquals(fakeMp4.length, decodedVid.length);
+        byte[] decodedRaw = MuseAvatarHelper.decodeRawBase64Video(mp4B64);
+        assertNotNull(decodedRaw);
+        assertEquals(fakeMp4.length, decodedRaw.length);
         byte[] decoded = MuseAvatarHelper.decodeDataUrlPng(p.dataUrl);
         assertNotNull(decoded);
         assertEquals(sample.length, decoded.length);
