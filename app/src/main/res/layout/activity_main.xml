@@ -338,6 +338,18 @@
                     android:layout_height="match_parent"
                     android:background="@color/chat_bg" />
 
+                <!-- 旁聊顶部居中悬浮 Muse 动态头像：仅在页面隐藏自身顶部头像时自动淡入，点击弹出状态面板 -->
+                <FrameLayout
+                    android:id="@+id/sideChatFloatingAvatar"
+                    android:layout_width="52dp"
+                    android:layout_height="52dp"
+                    android:layout_gravity="top|center_horizontal"
+                    android:layout_marginTop="8dp"
+                    android:elevation="6dp"
+                    android:visibility="gone"
+                    android:clickable="true"
+                    android:focusable="true" />
+
                 <!-- 空状态 -->
                 <LinearLayout
                     android:id="@+id/emptyState"

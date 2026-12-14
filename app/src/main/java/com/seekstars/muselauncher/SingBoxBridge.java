@@ -30,7 +30,7 @@ public final class SingBoxBridge {
 
     private static final String TAG = "MuseSingBoxBridge";
     private static final long WORKER_STACK_BYTES = 2L * 1024 * 1024;
-    private static final int MAX_CONCURRENT_NODES = 4;
+    private static final int MAX_CONCURRENT_NODES = 16;
     private static final AtomicInteger GENERATION = new AtomicInteger(0);
     private static final ExecutorService WORKER = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(null, r, "singbox-worker", WORKER_STACK_BYTES);

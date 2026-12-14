@@ -62,6 +62,82 @@ public final class MuseAvatarHelper {
     }
 
     /**
+     * 在 muse.ai 页面内触发弹出状态面板（可选直接切到 Approvals 审批标签）：
+     * 1. 若页面中已直接可见 Approvals 按钮且需要审批页，立刻点击；
+     * 2. 若页面中存在 Muse 头像/状态按钮，点击打开状态面板（需要时自动切到 Approvals）；
+     * 3. 若当前处于旁聊页且页面卸载了顶部 Muse 头像，自动点导航回主聊并立即弹出状态面板。
+     */
+    public static String buildOpenStatusPanelScript(boolean openApprovalsTab) {
+        return "(function(){"
+                + "var wantApprovals=" + (openApprovalsTab ? "true" : "false") + ";"
+                + "function isShown(el){"
+                + "  if(!el)return false;"
+                + "  var r=el.getBoundingClientRect();"
+                + "  if(!r||r.width<6||r.height<6)return false;"
+                + "  var st=window.getComputedStyle(el);"
+                + "  return st&&st.display!=='none'&&st.visibility!=='hidden'&&parseFloat(st.opacity||'1')>0.05;"
+                + "}"
+                + "function findApprovalsBtn(){"
+                + "  var b=document.querySelector('button[aria-label=\"Approvals\"], button[aria-label=\"审批\"]');"
+                + "  if(isShown(b))return b;"
+                + "  var btns=document.querySelectorAll('button,[role=\"tab\"],[role=\"button\"]');"
+                + "  for(var i=0;i<btns.length;i++){"
+                + "    var el=btns[i];"
+                + "    var al=(el.getAttribute('aria-label')||'').trim();"
+                + "    var tx=(el.innerText||'').trim();"
+                + "    if((/^approvals$/i.test(al)||/^approvals$/i.test(tx)||al==='审批'||tx==='审批')&&isShown(el))return el;"
+                + "  }"
+                + "  return null;"
+                + "}"
+                + "function findStatusTrigger(){"
+                + "  var sels=['[data-hatch-avatar-interaction=\"true\"][role=\"button\"]','[aria-label=\"Muse\"][role=\"button\"]','[data-hatch-avatar-interaction=\"true\"]','button[aria-label*=\"Status\" i]','[data-testid*=\"status-panel-open\"]'];"
+                + "  for(var i=0;i<sels.length;i++){"
+                + "    var el=document.querySelector(sels[i]);"
+                + "    if(el)return el;"
+                + "  }"
+                + "  return null;"
+                + "}"
+                + "function waitAndClickApprovals(){"
+                + "  if(!wantApprovals)return;"
+                + "  var tries=0;"
+                + "  var timer=setInterval(function(){"
+                + "    tries++;"
+                + "    var btn=findApprovalsBtn();"
+                + "    if(btn){clearInterval(timer);btn.click();return;}"
+                + "    if(tries>=18){clearInterval(timer);}"
+                + "  },80);"
+                + "}"
+                + "if(wantApprovals){"
+                + "  var direct=findApprovalsBtn();"
+                + "  if(direct){direct.click();return 'clicked_direct';}"
+                + "}"
+                + "var trigger=findStatusTrigger();"
+                + "if(trigger){"
+                + "  trigger.click();"
+                + "  waitAndClickApprovals();"
+                + "  return 'clicked_trigger';"
+                + "}"
+                + "var navChat=document.querySelector('a[data-testid=\"hatch-nav-chat\"], a[href=\"/\"]');"
+                + "if(navChat){"
+                + "  navChat.click();"
+                + "  var navTries=0;"
+                + "  var navTimer=setInterval(function(){"
+                + "    navTries++;"
+                + "    var t=findStatusTrigger();"
+                + "    if(t){clearInterval(navTimer);t.click();waitAndClickApprovals();return;}"
+                + "    if(navTries>=25){clearInterval(navTimer);}"
+                + "  },100);"
+                + "  return 'navigated_to_chat';"
+                + "}"
+                + "return 'not_found';"
+                + "})();";
+    }
+
+    public static String buildOpenApprovalsScript() {
+        return buildOpenStatusPanelScript(true);
+    }
+
+    /**
      * 在 onPageStarted 早期注入：拦截 URL.createObjectURL(blob)，把页面生成的视频 Blob 缓存在
      * window.__museBlobMap 中。即使页面有严格 CSP 禁止 fetch('blob:...') 或随后 revokeObjectURL，
      * 依然能直接通过 FileReader 读取原始 MP4/WebM 二进制。
@@ -249,6 +325,12 @@ public final class MuseAvatarHelper {
                 + "    });"
                 + "  });"
                 + "}"
+                + "function reportPageAvatarVisible(vis){"
+                + "  if(window.MuseAvatar&&window.MuseAvatar.onPageAvatarVisibility&&window.__musePageAvatarVis!==vis){"
+                + "    window.__musePageAvatarVis=vis;"
+                + "    window.MuseAvatar.onPageAvatarVisibility(!!vis);"
+                + "  }"
+                + "}"
                 + "function scanOnce(){"
                 + "  if(document.hidden)return;"
                 + "  var best=findHatchAvatarVideo();"
@@ -266,8 +348,12 @@ public final class MuseAvatarHelper {
                 + "        }catch(e){}"
                 + "      }"
                 + "    });"
-                + "    if(!best||bestScore<65)return;"
+                + "    if(!best||bestScore<65){"
+                + "      reportPageAvatarVisible(false);"
+                + "      return;"
+                + "    }"
                 + "  }"
+                + "  reportPageAvatarVisible(true);"
                 + "  var rawVideoSrc='';"
                 + "  var staticUrl='';"
                 + "  var curMs=0;"

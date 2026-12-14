@@ -22,6 +22,12 @@ public class Account {
     public String proxyNodeName = "";
     /** 标签（侧栏可按标签搜索） */
     public List<String> tags = new ArrayList<>();
+    /** 每账号持久化固定设备指纹种子（空表示未初始化；开启指纹隔离后自动生成并永久固定，可手动重置） */
+    public String fpSeed = "";
+    /** 每账号自定义时区（空=跟随系统，如 America/Los_Angeles、Asia/Tokyo） */
+    public String fpTimezone = "";
+    /** 每账号自定义语言（空=跟随系统，如 en-US、ja-JP、zh-CN） */
+    public String fpLanguage = "";
     /** 登录态：运行时从 CookieManager 探测，不持久化 */
     public boolean logged;
 

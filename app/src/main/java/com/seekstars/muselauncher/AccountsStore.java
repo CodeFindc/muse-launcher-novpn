@@ -29,6 +29,9 @@ public class AccountsStore {
     private static final String KEY_SHARED_SPACE_ENABLED = "shared_space_enabled_v2";
     private static final String KEY_SHARED_AUTO_ARCHIVE = "shared_space_auto_archive";
     private static final String KEY_LANGUAGE = "app_language";
+    private static final String KEY_WEBVIEW_CAPACITY = "webview_capacity";
+    private static final String KEY_BG_KEEP_ALIVE = "bg_keep_alive";
+    private static final String KEY_FINGERPRINT_ISOLATION = "fingerprint_isolation";
 
     private final KeyValueStore prefs;
     private final ProxyCrypto proxyCrypto;
@@ -139,6 +142,9 @@ public class AccountsStore {
             c.proxy = toPersistedProxy(a.proxy);
             c.proxySubId = a.proxySubId == null ? "" : a.proxySubId;
             c.proxyNodeName = a.proxyNodeName == null ? "" : a.proxyNodeName;
+            c.fpSeed = a.fpSeed == null ? "" : a.fpSeed;
+            c.fpTimezone = a.fpTimezone == null ? "" : a.fpTimezone;
+            c.fpLanguage = a.fpLanguage == null ? "" : a.fpLanguage;
             c.tags = a.tags != null ? new ArrayList<>(a.tags) : new ArrayList<>();
             copies.add(c);
         }
@@ -429,5 +435,33 @@ public class AccountsStore {
 
     public synchronized void setLanguage(String language) {
         prefs.putString(KEY_LANGUAGE, LocaleHelper.normalize(language));
+    }
+
+    /** 多号常驻 WebView 上限：0=自动（按内存），其他正整数为手动档位（6 / 10 / 16 / 99=不限） */
+    public synchronized int getWebViewCapacity() {
+        long v = prefs.getLong(KEY_WEBVIEW_CAPACITY, 0L);
+        return v <= 0L ? 0 : (int) Math.min(v, 99L);
+    }
+
+    public synchronized void setWebViewCapacity(int cap) {
+        prefs.putLong(KEY_WEBVIEW_CAPACITY, cap <= 0 ? 0L : Math.min(cap, 99));
+    }
+
+    /** 是否开启后台持续保活服务（挂轻量前台通知，退到后台/锁屏不暂停 WebView 与定时器） */
+    public synchronized boolean isBgKeepAliveEnabled() {
+        return prefs.getBoolean(KEY_BG_KEEP_ALIVE, false);
+    }
+
+    public synchronized void setBgKeepAliveEnabled(boolean enabled) {
+        prefs.putBoolean(KEY_BG_KEEP_ALIVE, enabled);
+    }
+
+    /** 是否开启多号独立设备指纹隔离（每号持久化固定机型/UA/WebGL/Canvas/Audio/WebRTC） */
+    public synchronized boolean isFingerprintIsolationEnabled() {
+        return prefs.getBoolean(KEY_FINGERPRINT_ISOLATION, false);
+    }
+
+    public synchronized void setFingerprintIsolationEnabled(boolean enabled) {
+        prefs.putBoolean(KEY_FINGERPRINT_ISOLATION, enabled);
     }
 }

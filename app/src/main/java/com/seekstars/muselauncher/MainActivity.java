@@ -178,6 +178,11 @@ public class MainActivity extends AppCompatActivity {
     private ImageView shieldIcon;
     private TextView drawerFootnote;
     private FrameLayout webContainer;
+    private FrameLayout sideChatFloatingAvatar;
+    private long floatingAvatarAccountId = -1;
+    private MuseVideoAvatarView floatingVideoView;
+    private final SparseArray<Boolean> pageAvatarVisibleMap = new SparseArray<>();
+    private Runnable pendingFloatingSingleTap;
     private View emptyState;
     private TextView emptyTile;
     private TextView emptyTitle;
@@ -348,6 +353,8 @@ public class MainActivity extends AppCompatActivity {
     private Context cachedThemedContext;
     private boolean timersPaused;
     private boolean inBackground;
+    private boolean bgKeepAliveEnabled;
+    private boolean prewarmRunning;
     private boolean delayedEvictPending;
     private long lastLoggedProbeAt;
     private final Runnable delayedEvictRunnable = () -> {
@@ -361,6 +368,8 @@ public class MainActivity extends AppCompatActivity {
 
     private final Map<Long, RailRowRef> railRowRefs = new HashMap<>();
     private boolean drawerAccountsDirty;
+    private long pendingRailTapAccountId = -1;
+    private Runnable pendingRailSingleTap;
     private static final class RailRowRef {
         final View bar;
         final FrameLayout wrap;
@@ -458,6 +467,16 @@ public class MainActivity extends AppCompatActivity {
         shieldIcon = findViewById(R.id.shieldIcon);
         drawerFootnote = findViewById(R.id.drawerFootnote);
         webContainer = findViewById(R.id.webContainer);
+        sideChatFloatingAvatar = findViewById(R.id.sideChatFloatingAvatar);
+        if (sideChatFloatingAvatar != null) {
+            GradientDrawable ringBg = new GradientDrawable();
+            ringBg.setShape(GradientDrawable.OVAL);
+            ringBg.setColor(0xFFFFFFFF);
+            ringBg.setStroke(dp(1), 0x22000000);
+            sideChatFloatingAvatar.setBackground(ringBg);
+            sideChatFloatingAvatar.setClipToOutline(true);
+            sideChatFloatingAvatar.setOnClickListener(v -> onSideChatFloatingAvatarTap());
+        }
         errorOverlay = findViewById(R.id.errorOverlay);
         errorTile = findViewById(R.id.errorTile);
         errorTitle = findViewById(R.id.errorTitle);
@@ -488,6 +507,10 @@ public class MainActivity extends AppCompatActivity {
         globalSettingsTitle = findViewById(R.id.globalSettingsTitle);
         globalSettingsBadge = findViewById(R.id.globalSettingsBadge);
         autoApproveLevel = store.getAutoApproveLevel();
+        bgKeepAliveEnabled = store.isBgKeepAliveEnabled();
+        if (bgKeepAliveEnabled) {
+            KeepAliveService.start(this, Math.max(1, webViews.size()));
+        }
         updateBadgeDot = findViewById(R.id.updateBadgeDot);
         updateVersionSub = findViewById(R.id.updateVersionSub);
         if (downloadBanner != null) {
@@ -1008,6 +1031,85 @@ public class MainActivity extends AppCompatActivity {
             });
         }
 
+        // 多号常驻上限、后台保活服务与一键静默预热
+        TextView gsKeepAliveBadge = content.findViewById(R.id.gsKeepAliveBadge);
+        TextView gsCapAuto = content.findViewById(R.id.gsCapAuto);
+        TextView gsCap6 = content.findViewById(R.id.gsCap6);
+        TextView gsCap10 = content.findViewById(R.id.gsCap10);
+        TextView gsCap16 = content.findViewById(R.id.gsCap16);
+        TextView gsCapAll = content.findViewById(R.id.gsCapAll);
+        TextView gsBtnBgKeepAlive = content.findViewById(R.id.gsBtnBgKeepAlive);
+        TextView gsBtnPrewarm = content.findViewById(R.id.gsBtnPrewarm);
+        TextView gsBtnFpIsolation = content.findViewById(R.id.gsBtnFpIsolation);
+        Runnable refreshKeepAliveCard = () -> {
+            Context cardCtx = themedContext();
+            int storedCap = store.getWebViewCapacity();
+            int effCap = webViews != null ? webViews.getMaxAlive() : resolveWebViewCapacity();
+            int aliveNow = webViews != null ? webViews.size() : 0;
+            if (gsKeepAliveBadge != null) {
+                gsKeepAliveBadge.setText("常驻 " + aliveNow + "/" + (effCap >= 99 ? "不限" : effCap));
+            }
+            styleLangButton(cardCtx, gsCapAuto, storedCap == 0);
+            styleLangButton(cardCtx, gsCap6, storedCap == 6);
+            styleLangButton(cardCtx, gsCap10, storedCap == 10);
+            styleLangButton(cardCtx, gsCap16, storedCap == 16);
+            styleLangButton(cardCtx, gsCapAll, storedCap >= 99);
+            if (gsBtnBgKeepAlive != null) {
+                gsBtnBgKeepAlive.setText(bgKeepAliveEnabled ? "后台保活：开" : "后台保活：关");
+                styleLangButton(cardCtx, gsBtnBgKeepAlive, bgKeepAliveEnabled);
+            }
+            if (gsBtnPrewarm != null) {
+                gsBtnPrewarm.setText(prewarmRunning ? "预热中…" : "预热已登录号");
+            }
+            if (gsBtnFpIsolation != null) {
+                boolean fpOn = store.isFingerprintIsolationEnabled();
+                gsBtnFpIsolation.setText(fpOn
+                        ? "多号独立指纹隔离：开（各号独立设备/时区/语言）"
+                        : "多号独立指纹隔离：关（各号配置仍可单独设时区/语言）");
+                styleLangButton(cardCtx, gsBtnFpIsolation, fpOn);
+            }
+        };
+        refreshKeepAliveCard.run();
+        View.OnClickListener capClick = v -> {
+            int chosen = v == gsCap6 ? 6
+                    : v == gsCap10 ? 10
+                    : v == gsCap16 ? 16
+                    : v == gsCapAll ? 99 : 0;
+            store.setWebViewCapacity(chosen);
+            int eff = resolveWebViewCapacity();
+            if (webViews != null) webViews.setMaxAlive(eff);
+            refreshKeepAliveCard.run();
+            toast(chosen == 0 ? "已恢复自动常驻上限（" + eff + " 个）"
+                    : (chosen >= 99 ? "已设为全部账号常驻" : "已将多号常驻上限设为 " + eff + " 个"));
+        };
+        if (gsCapAuto != null) gsCapAuto.setOnClickListener(capClick);
+        if (gsCap6 != null) gsCap6.setOnClickListener(capClick);
+        if (gsCap10 != null) gsCap10.setOnClickListener(capClick);
+        if (gsCap16 != null) gsCap16.setOnClickListener(capClick);
+        if (gsCapAll != null) gsCapAll.setOnClickListener(capClick);
+        if (gsBtnBgKeepAlive != null) {
+            gsBtnBgKeepAlive.setOnClickListener(v -> {
+                setBgKeepAliveEnabled(!bgKeepAliveEnabled);
+                refreshKeepAliveCard.run();
+            });
+        }
+        if (gsBtnPrewarm != null) {
+            gsBtnPrewarm.setOnClickListener(v -> {
+                dialog.dismiss();
+                prewarmLoggedAccounts();
+            });
+        }
+        if (gsBtnFpIsolation != null) {
+            gsBtnFpIsolation.setOnClickListener(v -> {
+                boolean next = !store.isFingerprintIsolationEnabled();
+                store.setFingerprintIsolationEnabled(next);
+                refreshKeepAliveCard.run();
+                toast(next
+                        ? "已开启多号独立指纹隔离（重开/新建会话生效）"
+                        : "已关闭多号独立指纹隔离（重开会话恢复默认设备）");
+            });
+        }
+
         // 主任务面板（跨账号简报，默认关闭）
         TextView gsTaskBoardSub = content.findViewById(R.id.gsTaskBoardSub);
         TextView gsBtnTaskBoard = content.findViewById(R.id.gsBtnTaskBoard);
@@ -1166,12 +1268,88 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private boolean shouldKeepInactiveWebViewAlive(long accountId) {
-        // 前台使用期间，所有 LRU 常驻池内的账号保持活跃（不调用 onPause、不设 View.GONE），
-        // 保证切号后其他账号的流式回复、WebSocket 与 Muse 动态头像持续运行，且切回 0ms 瞬开；
-        // 仅在 App 整体退到后台时才由 onPause / onStop 统一休眠省电。
+        // 前台使用期间，或开启「后台保活」时，所有常驻池内的账号保持活跃（不调用 onPause、不设 View.GONE），
+        // 保证切号/锁屏后其他账号的流式回复、WebSocket 与 Muse 动态头像持续运行，且切回 0ms 瞬开。
         return !inBackground
+                || bgKeepAliveEnabled
                 || autoApproveLevel >= AutoApproveHelper.LEVEL_MULTI_ACCOUNT
                 || (taskBoardEnabled && taskBoard.hasRunningTask(accountId));
+    }
+
+    private void setBgKeepAliveEnabled(boolean enabled) {
+        bgKeepAliveEnabled = enabled;
+        store.setBgKeepAliveEnabled(enabled);
+        if (enabled) {
+            if (android.os.Build.VERSION.SDK_INT >= 33
+                    && ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
+                    != PackageManager.PERMISSION_GRANTED) {
+                ActivityCompat.requestPermissions(this,
+                        new String[]{Manifest.permission.POST_NOTIFICATIONS}, 4202);
+            }
+            KeepAliveService.start(this, Math.max(1, webViews != null ? webViews.size() : 1));
+            toast("已开启后台持续保活（锁屏/切应用不断线）");
+        } else {
+            KeepAliveService.stop(this);
+            toast("已关闭后台持续保活");
+        }
+    }
+
+    /** 按 1.2s 错峰在后台静默预热其余已登录账号，避免同时爆发拉满 CPU/内存，预热后切号 0ms 瞬开。 */
+    private void prewarmLoggedAccounts() {
+        if (prewarmRunning || store == null || webViews == null) return;
+        int cap = webViews.getMaxAlive();
+        int room = cap - webViews.size();
+        if (room <= 0) {
+            toast("已达当前常驻上限（" + cap + " 个），请先调高上限");
+            return;
+        }
+        List<Account> candidates = new ArrayList<>();
+        for (Account a : store.all()) {
+            if (a.logged && !webViews.contains(a.id)) candidates.add(a);
+        }
+        if (candidates.isEmpty()) {
+            for (Account a : store.all()) {
+                if (!webViews.contains(a.id)) candidates.add(a);
+            }
+        }
+        if (candidates.isEmpty()) {
+            toast("所有账号均已在后台常驻，可直接秒切");
+            return;
+        }
+        final int targetCount = Math.min(room, candidates.size());
+        final List<Account> queue = new ArrayList<>(candidates.subList(0, targetCount));
+        prewarmRunning = true;
+        toast("开始后台静默预热 " + targetCount + " 个账号…");
+        scheduleNextPrewarmStep(queue, 0);
+    }
+
+    private void scheduleNextPrewarmStep(List<Account> queue, int index) {
+        if (isFinishing() || isDestroyed() || index >= queue.size()) {
+            prewarmRunning = false;
+            if (!isFinishing() && !isDestroyed()) {
+                if (bgKeepAliveEnabled && webViews != null) {
+                    KeepAliveService.start(this, Math.max(1, webViews.size()));
+                }
+                toast("预热完成，当前共常驻 " + (webViews != null ? webViews.size() : 0) + " 个账号");
+            }
+            return;
+        }
+        mainHandler.postDelayed(() -> {
+            if (isFinishing() || isDestroyed()) {
+                prewarmRunning = false;
+                return;
+            }
+            Account a = queue.get(index);
+            if (store.findById(a.id) != null && !webViews.contains(a.id)
+                    && webViews.size() < webViews.getMaxAlive()) {
+                WebView wv = getOrCreateWebView(a);
+                if (wv != null && wv != currentWebView) {
+                    wv.setVisibility(View.INVISIBLE);
+                    wv.onResume();
+                }
+            }
+            scheduleNextPrewarmStep(queue, index + 1);
+        }, index == 0 ? 150L : 1200L);
     }
 
     private void setAutoApproveLevel(int level) {
@@ -1649,12 +1827,35 @@ public class MainActivity extends AppCompatActivity {
             s.setUserAgentString(chromeUa);
         }
 
+        // 多号自洽设备指纹 + 时区/语言/WebRTC 防泄露（字节 0 注入：DOCUMENT_START_SCRIPT + onPageStarted 兜底）
+        boolean fpOn = store != null && store.isFingerprintIsolationEnabled();
+        if (fpOn && (a.fpSeed == null || a.fpSeed.trim().isEmpty())) {
+            a.fpSeed = FingerprintProfile.generateSeed();
+            store.save();
+        }
+        FingerprintProfile fpProfile = FingerprintProfile.resolve(
+                a.id, a.fpSeed, ua, a.fpTimezone, a.fpLanguage, fpOn);
+        if (fpOn) {
+            s.setUserAgentString(fpProfile.userAgent);
+        }
+        boolean hasAccountProxy = a.proxy != null && !a.proxy.trim().isEmpty();
+        final String fpInitScript = FingerprintProfile.buildDocumentStartScript(fpProfile, hasAccountProxy);
+        if (!fpInitScript.isEmpty() && WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+            try {
+                WebViewCompat.addDocumentStartJavaScript(wv, fpInitScript, java.util.Collections.singleton("*"));
+            } catch (Throwable ignored) {
+            }
+        }
+
         wv.setWebViewClient(new WebViewClient() {
             @Override
             public void onPageStarted(WebView view, String url, Bitmap favicon) {
                 if (webErrored.get((int) a.id, false)) {
                     // 新一次加载开始：清错误标记，失败会由 onReceivedError 重新置位
                     webErrored.put((int) a.id, false);
+                }
+                if (!fpInitScript.isEmpty()) {
+                    view.evaluateJavascript(fpInitScript, null);
                 }
                 if (url != null && MuseUrlHelper.isMusePage(url)) {
                     if (!a.hasImage) {
@@ -1666,6 +1867,7 @@ public class MainActivity extends AppCompatActivity {
                 }
                 if (a.id == store.getCurrentId()) {
                     updateBackToMuseButton();
+                    refreshSideChatFloatingAvatar();
                 }
             }
 
@@ -1675,6 +1877,7 @@ public class MainActivity extends AppCompatActivity {
                 onWebViewPoolUrlChanged(a.id, url);
                 if (a.id == store.getCurrentId()) {
                     updateBackToMuseButton();
+                    refreshSideChatFloatingAvatar();
                 }
             }
 
@@ -2285,7 +2488,7 @@ public class MainActivity extends AppCompatActivity {
 
     @Override
     protected void onPause() {
-        if (autoApproveLevel < AutoApproveHelper.LEVEL_FULL_BACKGROUND) {
+        if (!bgKeepAliveEnabled && autoApproveLevel < AutoApproveHelper.LEVEL_FULL_BACKGROUND) {
             for (WebView wv : webViews.snapshot().values()) {
                 if (wv != null) wv.onPause();
             }
@@ -2307,11 +2510,13 @@ public class MainActivity extends AppCompatActivity {
     protected void onStop() {
         super.onStop();
         inBackground = true;
-        if (!isChangingConfigurations() && autoApproveLevel < AutoApproveHelper.LEVEL_FULL_BACKGROUND) {
+        if (!isChangingConfigurations() && !bgKeepAliveEnabled
+                && autoApproveLevel < AutoApproveHelper.LEVEL_FULL_BACKGROUND) {
             scheduleDelayedEviction();
         }
-        // 退到后台且无正在进行的语音通话/文件下载/L3 全后台保活时暂停 WebView 定时器，降低耗电
+        // 退到后台且无正在进行的语音通话/文件下载/后台保活/L3 自动审批时暂停 WebView 定时器，降低耗电
         if (currentWebView != null && !timersPaused
+                && !bgKeepAliveEnabled
                 && autoApproveLevel < AutoApproveHelper.LEVEL_FULL_BACKGROUND
                 && activeWebDownloads.isEmpty() && !hasActiveAudioRecording()) {
             try {
@@ -2333,7 +2538,15 @@ public class MainActivity extends AppCompatActivity {
                 downloadExecutor.execute(() -> mergedPools.pruneHandoffMedia());
             }
         }
-        if (ResourcePolicy.shouldEvictInactiveWebViewsImmediately(level)) {
+        boolean manualHighCap = bgKeepAliveEnabled || (store != null && store.getWebViewCapacity() > 0);
+        if (manualHighCap) {
+            // 用户主动开启多号常驻/后台保活时，仅在真正濒临 OOM（RUNNING_CRITICAL）才兜底回收，防止整包被杀
+            if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL
+                    && level < android.content.ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) {
+                cancelDelayedEviction();
+                evictInactiveWebViews(true);
+            }
+        } else if (ResourcePolicy.shouldEvictInactiveWebViewsImmediately(level)) {
             cancelDelayedEviction();
             evictInactiveWebViews(false);
         } else if (ResourcePolicy.shouldScheduleDelayedEviction(level)) {
@@ -2377,6 +2590,10 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private int resolveWebViewCapacity() {
+        if (store != null) {
+            int custom = store.getWebViewCapacity();
+            if (custom > 0) return Math.max(2, custom);
+        }
         try {
             ActivityManager am = (ActivityManager) getSystemService(ACTIVITY_SERVICE);
             if (am != null) {
@@ -2461,6 +2678,7 @@ public class MainActivity extends AppCompatActivity {
             activeUpdateCancelFlag = null;
         }
         mainHandler.removeCallbacksAndMessages(null);
+        KeepAliveService.stop(this);
         SingBoxBridge.stop();
         if (webContainer != null) webContainer.removeCallbacks(hideSplashRunnable);
         probeQueue = null;
@@ -2837,6 +3055,17 @@ public class MainActivity extends AppCompatActivity {
         }
 
         @JavascriptInterface
+        public void onPageAvatarVisibility(boolean visible) {
+            pageAvatarVisibleMap.put((int) accountId, visible);
+            mainHandler.post(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                if (accountId == store.getCurrentId()) {
+                    refreshSideChatFloatingAvatar();
+                }
+            });
+        }
+
+        @JavascriptInterface
         public void onMuseVideoChunk(String txId, int index, int total, String chunk) {
             if (txId == null || txId.isEmpty() || chunk == null) return;
             if (total <= 0 || total > MAX_VIDEO_CHUNKS || index < 0 || index >= total) return;
@@ -2931,9 +3160,15 @@ public class MainActivity extends AppCompatActivity {
                         if (finalVideoPath != null
                                 && AvatarTile.updateLiveVideoTile(getApplicationContext(), accountId,
                                         finalVideoPath, startPosMs, transitionMs)) {
+                            if (accountId == store.getCurrentId()) {
+                                updateSideChatFloatingVideoInPlace(accountId, finalVideoPath, startPosMs, transitionMs);
+                            }
                             return; // 已原地双槽交叉淡入切换状态视频，无需重建左侧栏
                         }
                         renderAccounts();
+                        if (accountId == store.getCurrentId()) {
+                            refreshSideChatFloatingAvatar();
+                        }
                     });
                 }
             });
@@ -4093,10 +4328,14 @@ public class MainActivity extends AppCompatActivity {
             }
         }
         if (markedEvicted) renderTaskBoard();
+        if (bgKeepAliveEnabled && webViews != null) {
+            KeepAliveService.start(this, Math.max(1, webViews.size()));
+        }
 
         hideErrorOverlay();
         resetPageLoadProgress();
         updateBackToMuseButton();
+        refreshSideChatFloatingAvatar();
 
         if (animate && !alreadyLoaded) {
             showSplashFor(a);
@@ -4658,8 +4897,170 @@ public class MainActivity extends AppCompatActivity {
         dlp.bottomMargin = dp(2);
         wrap.addView(dot, dlp);
 
-        row.setOnClickListener(v -> switchTo(a.id, true));
+        row.setOnClickListener(v -> onRailAccountTap(a.id));
         return row;
+    }
+
+    /**
+     * 左侧栏头像交互：
+     * - 点击非当前账号：0ms 立即切换账号；
+     * - 点击当前账号 1 次（260ms 去重后）：刷新当前页面；
+     * - 连续点击当前账号 2 次：在页面内弹出 Approvals（审批）面板。
+     */
+    private void onRailAccountTap(long accountId) {
+        if (accountId != store.getCurrentId()) {
+            cancelPendingRailTap();
+            switchTo(accountId, true);
+            return;
+        }
+        if (pendingRailSingleTap != null && pendingRailTapAccountId == accountId) {
+            cancelPendingRailTap();
+            openMuseStatusPanel(accountId, true);
+            return;
+        }
+        cancelPendingRailTap();
+        pendingRailTapAccountId = accountId;
+        pendingRailSingleTap = () -> {
+            pendingRailSingleTap = null;
+            pendingRailTapAccountId = -1;
+            reloadCurrentAccountPage(accountId);
+        };
+        mainHandler.postDelayed(pendingRailSingleTap, 260L);
+    }
+
+    private void cancelPendingRailTap() {
+        if (pendingRailSingleTap != null) {
+            mainHandler.removeCallbacks(pendingRailSingleTap);
+            pendingRailSingleTap = null;
+        }
+        pendingRailTapAccountId = -1;
+    }
+
+    private void reloadCurrentAccountPage(long accountId) {
+        if (isFinishing() || isDestroyed() || store.getCurrentId() != accountId) return;
+        WebView wv = currentWebView;
+        if (wv == null) return;
+        webErrored.put((int) accountId, false);
+        hideErrorOverlay();
+        loadStartAt.put((int) accountId, SystemClock.uptimeMillis());
+        updatePageLoadProgress(12);
+        wv.reload();
+    }
+
+    private void openMuseStatusPanel(long accountId, boolean openApprovalsTab) {
+        if (isFinishing() || isDestroyed() || store.getCurrentId() != accountId) return;
+        WebView wv = currentWebView;
+        if (wv == null) return;
+        String url = wv.getUrl();
+        if (url != null && !url.isEmpty() && !MuseUrlHelper.isMusePage(url)) {
+            return;
+        }
+        wv.evaluateJavascript(MuseAvatarHelper.buildOpenStatusPanelScript(openApprovalsTab), null);
+    }
+
+    /** 旁聊顶部悬浮 Muse 头像交互：单击弹出状态面板，双击直达 Approvals 审批页。 */
+    private void onSideChatFloatingAvatarTap() {
+        long curId = store.getCurrentId();
+        if (curId < 0) return;
+        if (pendingFloatingSingleTap != null) {
+            mainHandler.removeCallbacks(pendingFloatingSingleTap);
+            pendingFloatingSingleTap = null;
+            openMuseStatusPanel(curId, true);
+            return;
+        }
+        pendingFloatingSingleTap = () -> {
+            pendingFloatingSingleTap = null;
+            openMuseStatusPanel(curId, false);
+        };
+        mainHandler.postDelayed(pendingFloatingSingleTap, 240L);
+    }
+
+    private void updateSideChatFloatingVideoInPlace(long accountId, String videoPath, int startPosMs, int transitionMs) {
+        if (sideChatFloatingAvatar == null || floatingAvatarAccountId != accountId) return;
+        if (floatingVideoView != null && floatingVideoView.isAttachedToWindow()) {
+            floatingVideoView.switchVideo(videoPath, AvatarStore.loadMuse(this, accountId), startPosMs, transitionMs);
+        } else {
+            refreshSideChatFloatingAvatar();
+        }
+    }
+
+    /** 仅当处于 muse.ai 旁聊（页面自身隐藏顶部 Muse 头像）且存在已同步 Muse 头像时，顶部居中淡入悬浮头像。 */
+    private void refreshSideChatFloatingAvatar() {
+        if (sideChatFloatingAvatar == null || store == null) return;
+        long curId = store.getCurrentId();
+        Account a = store.findById(curId);
+        WebView wv = currentWebView;
+        String url = wv != null ? wv.getUrl() : null;
+        boolean onMuse = url != null && !url.isEmpty() && MuseUrlHelper.isMusePage(url);
+        boolean pageAvatarVisible = pageAvatarVisibleMap.get((int) curId, true);
+        boolean overlayBlocking = (errorOverlay != null && errorOverlay.getVisibility() == View.VISIBLE)
+                || (emptyState != null && emptyState.getVisibility() == View.VISIBLE);
+
+        String vidPath = a != null ? AvatarStore.loadMuseVideoPath(this, a.id) : null;
+        Bitmap staticMuse = a != null ? AvatarStore.loadMuse(this, a.id) : null;
+        Bitmap customBmp = (a != null && a.hasImage) ? AvatarStore.load(this, a.id) : null;
+        boolean hasAvatar = (vidPath != null && !vidPath.isEmpty()) || staticMuse != null || customBmp != null;
+
+        boolean shouldShow = a != null && onMuse && !pageAvatarVisible && !overlayBlocking && hasAvatar;
+        if (!shouldShow) {
+            if (sideChatFloatingAvatar.getVisibility() == View.VISIBLE) {
+                sideChatFloatingAvatar.animate().cancel();
+                sideChatFloatingAvatar.animate()
+                        .alpha(0f)
+                        .scaleX(0.88f)
+                        .scaleY(0.88f)
+                        .setDuration(140)
+                        .withEndAction(() -> {
+                            if (sideChatFloatingAvatar != null) {
+                                sideChatFloatingAvatar.setVisibility(View.GONE);
+                                sideChatFloatingAvatar.removeAllViews();
+                                floatingVideoView = null;
+                                floatingAvatarAccountId = -1;
+                            }
+                        })
+                        .start();
+            }
+            return;
+        }
+
+        int sizePx = dp(50);
+        boolean needMount = floatingAvatarAccountId != a.id || sideChatFloatingAvatar.getChildCount() == 0;
+        if (needMount) {
+            sideChatFloatingAvatar.removeAllViews();
+            floatingVideoView = null;
+            if (vidPath != null && !vidPath.isEmpty()) {
+                MuseVideoAvatarView v = new MuseVideoAvatarView(
+                        this, sizePx, vidPath, staticMuse != null ? staticMuse : customBmp, true);
+                floatingVideoView = v;
+                sideChatFloatingAvatar.addView(v, new FrameLayout.LayoutParams(sizePx, sizePx, Gravity.CENTER));
+            } else {
+                Bitmap bmp = staticMuse != null ? staticMuse : customBmp;
+                ImageView iv = new ImageView(this);
+                iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
+                iv.setImageBitmap(bmp);
+                GradientDrawable bg = new GradientDrawable();
+                bg.setShape(GradientDrawable.OVAL);
+                bg.setColor(0xFFFFFFFF);
+                iv.setBackground(bg);
+                iv.setClipToOutline(true);
+                sideChatFloatingAvatar.addView(iv, new FrameLayout.LayoutParams(sizePx, sizePx, Gravity.CENTER));
+            }
+            floatingAvatarAccountId = a.id;
+        }
+
+        if (sideChatFloatingAvatar.getVisibility() != View.VISIBLE) {
+            sideChatFloatingAvatar.animate().cancel();
+            sideChatFloatingAvatar.setAlpha(0f);
+            sideChatFloatingAvatar.setScaleX(0.88f);
+            sideChatFloatingAvatar.setScaleY(0.88f);
+            sideChatFloatingAvatar.setVisibility(View.VISIBLE);
+            sideChatFloatingAvatar.animate()
+                    .alpha(1f)
+                    .scaleX(1f)
+                    .scaleY(1f)
+                    .setDuration(180)
+                    .start();
+        }
     }
 
     private View makeDrawerRow(Context tc, Account a) {

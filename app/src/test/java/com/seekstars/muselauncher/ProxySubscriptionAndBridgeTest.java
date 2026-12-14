@@ -311,10 +311,17 @@ public class ProxySubscriptionAndBridgeTest {
     }
 
     @Test
-    public void museAvatarHelperParsesPayloadAndDecodesDataUrl() {
+    public void museAvatarHelperParsesPayloadAndDecodesDataUrl() throws Exception {
         String earlyHook = MuseAvatarHelper.buildEarlyBlobHookScript();
         assertTrue(earlyHook.contains("URL.createObjectURL"));
+        String approvalsScript = MuseAvatarHelper.buildOpenApprovalsScript();
+        assertTrue(approvalsScript.contains("Approvals"));
+        assertTrue(approvalsScript.contains("data-hatch-avatar-interaction"));
+        String statusScript = MuseAvatarHelper.buildOpenStatusPanelScript(false);
+        assertTrue(statusScript.contains("wantApprovals=false"));
+        assertTrue(statusScript.contains("hatch-nav-chat"));
         String script = MuseAvatarHelper.buildExtractScript();
+        assertTrue(script.contains("onPageAvatarVisibility"));
         assertTrue(script.contains("window.MuseAvatar.onMuseAvatar"));
         assertTrue(script.contains("onMuseVideoChunk"));
         assertTrue(script.contains("data-hatch-media-owner"));
@@ -348,8 +355,66 @@ public class ProxySubscriptionAndBridgeTest {
         assertEquals(fakeMp4.length, decodedRaw.length);
         byte[] decoded = MuseAvatarHelper.decodeDataUrlPng(p.dataUrl);
         assertNotNull(decoded);
+
+        // 验证多号常驻上限与后台保活配置持久化 + LruAccountRegistry 动态扩容
+        InMemoryKv kv = new InMemoryKv();
+        AccountsStore s = new AccountsStore(kv, new ProxyCrypto(new ProxyCrypto.MemoryKeyProvider()));
+        assertEquals(0, s.getWebViewCapacity());
+        assertFalse(s.isBgKeepAliveEnabled());
+        s.setWebViewCapacity(16);
+        s.setBgKeepAliveEnabled(true);
+        assertEquals(16, s.getWebViewCapacity());
+        assertTrue(s.isBgKeepAliveEnabled());
+
+        LruAccountRegistry<String> reg = new LruAccountRegistry<>(3);
+        reg.setMaxAlive(16);
+        assertEquals(16, reg.getMaxAlive());
+        for (long i = 1; i <= 16; i++) {
+            assertTrue(reg.touchAndEvict(i, "w" + i).isEmpty());
+        }
+        assertEquals(16, reg.size());
         assertEquals(sample.length, decoded.length);
         assertNull(MuseAvatarHelper.decodeDataUrlPng("not-a-data-url"));
+    }
+
+    @Test
+    public void fingerprintProfileIsDeterministicCoherentAndPersistsTimezoneLanguage() throws Exception {
+        String realUa = "Mozilla/5.0 (Linux; Android 14; Pixel 7) AppleWebKit/537.36 Chrome/134.0.6998.135 Mobile Safari/537.36";
+        FingerprintProfile p1 = FingerprintProfile.resolve(1L, "aabbccddeeff", realUa, "America/Los_Angeles", "en-US", true);
+        FingerprintProfile p1Same = FingerprintProfile.resolve(1L, "aabbccddeeff", realUa, "America/Los_Angeles", "en-US", true);
+        FingerprintProfile p2 = FingerprintProfile.resolve(2L, "112233445566", realUa, "Asia/Tokyo", "ja-JP", true);
+
+        // 相同种子完全确定，Chrome 主版本与真实内核自洽
+        assertEquals(p1.userAgent, p1Same.userAgent);
+        assertEquals(p1.canvasNoiseSeed, p1Same.canvasNoiseSeed);
+        assertEquals("134", p1.chromeMajor);
+        assertTrue(p1.userAgent.contains("Chrome/134.0.6998.135"));
+        assertTrue(p1.canvasNoiseSeed != p2.canvasNoiseSeed);
+
+        String js1 = FingerprintProfile.buildDocumentStartScript(p1, true);
+        assertTrue(js1.contains("userAgentData"));
+        assertTrue(js1.contains("America/Los_Angeles"));
+        assertTrue(js1.contains("en-US"));
+        assertTrue(js1.contains("iceTransportPolicy='relay'"));
+        assertTrue(js1.contains("getTimezoneOffset"));
+
+        // AccountJsonCodec 持久化往返验证 fpSeed / fpTimezone / fpLanguage
+        InMemoryKv kv = new InMemoryKv();
+        AccountsStore store = new AccountsStore(kv, new ProxyCrypto(new ProxyCrypto.MemoryKeyProvider()));
+        Account a = store.addDefault();
+        a.fpSeed = "aabbccddeeff";
+        a.fpTimezone = "Asia/Tokyo";
+        a.fpLanguage = "ja-JP";
+        store.save();
+        store.setFingerprintIsolationEnabled(true);
+
+        AccountsStore reloaded = new AccountsStore(kv, new ProxyCrypto(new ProxyCrypto.MemoryKeyProvider()));
+        assertTrue(reloaded.isFingerprintIsolationEnabled());
+        Account ra = reloaded.findById(a.id);
+        assertNotNull(ra);
+        assertEquals("aabbccddeeff", ra.fpSeed);
+        assertEquals("Asia/Tokyo", ra.fpTimezone);
+        assertEquals("ja-JP", ra.fpLanguage);
     }
 
     @Test

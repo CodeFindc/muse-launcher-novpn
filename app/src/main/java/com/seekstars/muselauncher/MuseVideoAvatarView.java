@@ -34,12 +34,16 @@ final class MuseVideoAvatarView extends FrameLayout {
     private boolean windowVisible = true;
 
     MuseVideoAvatarView(Context context, int sizePx, String videoPath, Bitmap fallbackBitmap) {
+        this(context, sizePx, videoPath, fallbackBitmap, false);
+    }
+
+    MuseVideoAvatarView(Context context, int sizePx, String videoPath, Bitmap fallbackBitmap, boolean circular) {
         super(context);
         this.currentVideoPath = videoPath;
 
         GradientDrawable bg = new GradientDrawable();
         bg.setColor(0xFFFFFFFF);
-        bg.setCornerRadius(sizePx * 0.275f);
+        bg.setCornerRadius(circular ? (sizePx * 0.5f) : (sizePx * 0.275f));
         setBackground(bg);
         setClipToOutline(true);
         setLayoutParams(new ViewGroup.LayoutParams(sizePx, sizePx));

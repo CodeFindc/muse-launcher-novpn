@@ -30,6 +30,15 @@ final class AccountJsonCodec {
                 if (a.proxyNodeName != null && !a.proxyNodeName.isEmpty()) {
                     o.put("proxy_node_name", a.proxyNodeName);
                 }
+                if (a.fpSeed != null && !a.fpSeed.isEmpty()) {
+                    o.put("fp_seed", a.fpSeed);
+                }
+                if (a.fpTimezone != null && !a.fpTimezone.isEmpty()) {
+                    o.put("fp_timezone", a.fpTimezone);
+                }
+                if (a.fpLanguage != null && !a.fpLanguage.isEmpty()) {
+                    o.put("fp_language", a.fpLanguage);
+                }
                 JSONArray tagArr = new JSONArray();
                 for (String t : a.tags) tagArr.put(t);
                 o.put("tags", tagArr);
@@ -68,6 +77,9 @@ final class AccountJsonCodec {
                 a.proxy = o.optString("proxy", "");
                 a.proxySubId = o.optString("proxy_sub_id", "");
                 a.proxyNodeName = o.optString("proxy_node_name", "");
+                a.fpSeed = o.optString("fp_seed", "");
+                a.fpTimezone = o.optString("fp_timezone", "");
+                a.fpLanguage = o.optString("fp_language", "");
                 JSONArray tagArr = o.optJSONArray("tags");
                 if (tagArr != null) {
                     for (int j = 0; j < tagArr.length(); j++) {

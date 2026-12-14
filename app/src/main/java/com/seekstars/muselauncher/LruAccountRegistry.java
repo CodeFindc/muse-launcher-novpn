@@ -13,11 +13,19 @@ import java.util.Map;
  */
 public class LruAccountRegistry<T> {
 
-    private final int maxAlive;
+    private int maxAlive;
     /** accessOrder=true：get/put 都会刷新访问顺序， eldest 是最久未用 */
     private final LinkedHashMap<Long, T> map = new LinkedHashMap<>(16, 0.75f, true);
 
     public LruAccountRegistry(int maxAlive) {
+        this.maxAlive = Math.max(1, maxAlive);
+    }
+
+    public int getMaxAlive() {
+        return maxAlive;
+    }
+
+    public void setMaxAlive(int maxAlive) {
         this.maxAlive = Math.max(1, maxAlive);
     }
 

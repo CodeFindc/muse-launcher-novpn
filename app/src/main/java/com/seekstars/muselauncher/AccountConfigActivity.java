@@ -65,6 +65,13 @@ public class AccountConfigActivity extends AppCompatActivity {
     private String selectedProxySubId = "";
     private String selectedProxyNodeName = "";
     private boolean updatingProxyProgrammatically = false;
+    private View fpCard;
+    private TextView fpSummaryView;
+    private TextView fpTimezoneBtn;
+    private TextView fpLanguageBtn;
+    private String draftFpSeed = "";
+    private String draftFpTimezone = "";
+    private String draftFpLanguage = "";
 
     /** 头像图片草稿：选择后仅驻内存预览，点保存才写盘（失败/取消不污染正在使用的配置） */
     private byte[] pendingPng;
@@ -174,7 +181,34 @@ public class AccountConfigActivity extends AppCompatActivity {
             proxyInput.setText(account.proxy);
             selectedProxySubId = account.proxySubId != null ? account.proxySubId : "";
             selectedProxyNodeName = account.proxyNodeName != null ? account.proxyNodeName : "";
+            draftFpSeed = account.fpSeed != null ? account.fpSeed : "";
+            draftFpTimezone = account.fpTimezone != null ? account.fpTimezone : "";
+            draftFpLanguage = account.fpLanguage != null ? account.fpLanguage : "";
             tagsInput.setText(TextUtils.join(", ", account.tags));
+        }
+        fpCard = findViewById(R.id.cfgFpCard);
+        fpSummaryView = findViewById(R.id.cfgFpSummary);
+        fpTimezoneBtn = findViewById(R.id.cfgFpTimezone);
+        fpLanguageBtn = findViewById(R.id.cfgFpLanguage);
+        TextView fpResetBtn = findViewById(R.id.cfgFpReset);
+        if (fpCard != null) {
+            fpCard.setVisibility(isPoolMode ? View.GONE : View.VISIBLE);
+        }
+        if (!isPoolMode && account != null) {
+            updateFingerprintUi();
+            if (fpResetBtn != null) {
+                fpResetBtn.setOnClickListener(v -> {
+                    draftFpSeed = FingerprintProfile.generateSeed();
+                    updateFingerprintUi();
+                    Toast.makeText(this, "已生成新设备指纹种子，保存后生效", Toast.LENGTH_SHORT).show();
+                });
+            }
+            if (fpTimezoneBtn != null) {
+                fpTimezoneBtn.setOnClickListener(v -> showTimezonePicker());
+            }
+            if (fpLanguageBtn != null) {
+                fpLanguageBtn.setOnClickListener(v -> showLanguagePicker());
+            }
         }
         updateProxyNodeBadge();
         proxyInput.addTextChangedListener(new TextWatcher() {
@@ -410,6 +444,9 @@ public class AccountConfigActivity extends AppCompatActivity {
         }
         String proxy = proxyInput.getText().toString().trim();
         if (!TextUtils.equals(proxy, account.proxy != null ? account.proxy : "")) return true;
+        if (!TextUtils.equals(draftFpSeed, account.fpSeed != null ? account.fpSeed : "")) return true;
+        if (!TextUtils.equals(draftFpTimezone, account.fpTimezone != null ? account.fpTimezone : "")) return true;
+        if (!TextUtils.equals(draftFpLanguage, account.fpLanguage != null ? account.fpLanguage : "")) return true;
         String tags = TextUtils.join(", ", account.tags);
         return !TextUtils.equals(tagsInput.getText().toString().trim(), tags);
     }
@@ -535,6 +572,9 @@ public class AccountConfigActivity extends AppCompatActivity {
         account.proxy = proxy;
         account.proxySubId = selectedProxySubId;
         account.proxyNodeName = selectedProxyNodeName;
+        account.fpSeed = draftFpSeed;
+        account.fpTimezone = draftFpTimezone;
+        account.fpLanguage = draftFpLanguage;
         account.tags = tags;
         if (!store.save()) {
             if (pendingPng != null) {
@@ -553,6 +593,62 @@ public class AccountConfigActivity extends AppCompatActivity {
         ShortcutsHelper.refresh(this, account, AvatarStore.shortcutIcon(this, account));
         updateTile();
         return true;
+    }
+
+    private void updateFingerprintUi() {
+        if (account == null) return;
+        boolean fpOn = store != null && store.isFingerprintIsolationEnabled();
+        FingerprintProfile fp = FingerprintProfile.resolve(
+                account.id, draftFpSeed, null, draftFpTimezone, draftFpLanguage, fpOn);
+        if (fpSummaryView != null) {
+            fpSummaryView.setText((fpOn ? "已启用独立指纹：" : "全局指纹隔离未开（预览）：") + fp.summaryText());
+        }
+        if (fpTimezoneBtn != null) {
+            fpTimezoneBtn.setText("时区：" + FingerprintProfile.labelForTimezone(draftFpTimezone));
+        }
+        if (fpLanguageBtn != null) {
+            fpLanguageBtn.setText("语言：" + FingerprintProfile.labelForLanguage(draftFpLanguage));
+        }
+    }
+
+    private void showTimezonePicker() {
+        String[] labels = new String[FingerprintProfile.TIMEZONE_OPTIONS.length];
+        int checked = 0;
+        for (int i = 0; i < FingerprintProfile.TIMEZONE_OPTIONS.length; i++) {
+            labels[i] = FingerprintProfile.TIMEZONE_OPTIONS[i][1];
+            if (FingerprintProfile.TIMEZONE_OPTIONS[i][0].equals(draftFpTimezone)) {
+                checked = i;
+            }
+        }
+        new androidx.appcompat.app.AlertDialog.Builder(this)
+                .setTitle("选择账号时区")
+                .setSingleChoiceItems(labels, checked, (d, which) -> {
+                    draftFpTimezone = FingerprintProfile.TIMEZONE_OPTIONS[which][0];
+                    updateFingerprintUi();
+                    d.dismiss();
+                })
+                .setNegativeButton(R.string.btn_cancel, null)
+                .show();
+    }
+
+    private void showLanguagePicker() {
+        String[] labels = new String[FingerprintProfile.LANGUAGE_OPTIONS.length];
+        int checked = 0;
+        for (int i = 0; i < FingerprintProfile.LANGUAGE_OPTIONS.length; i++) {
+            labels[i] = FingerprintProfile.LANGUAGE_OPTIONS[i][1];
+            if (FingerprintProfile.LANGUAGE_OPTIONS[i][0].equalsIgnoreCase(draftFpLanguage)) {
+                checked = i;
+            }
+        }
+        new androidx.appcompat.app.AlertDialog.Builder(this)
+                .setTitle("选择账号语言")
+                .setSingleChoiceItems(labels, checked, (d, which) -> {
+                    draftFpLanguage = FingerprintProfile.LANGUAGE_OPTIONS[which][0];
+                    updateFingerprintUi();
+                    d.dismiss();
+                })
+                .setNegativeButton(R.string.btn_cancel, null)
+                .show();
     }
 
     private void openNodePicker() {
