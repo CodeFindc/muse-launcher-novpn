@@ -204,6 +204,59 @@ public class ProxyHelper {
         return target;
     }
 
+    /** 判断代理是否支持 SOCKS5 UDP Associate（sing-box mixed 入站或显式 socks5 代理），可供本地 TURN 转发 WebRTC UDP。 */
+    public static boolean supportsSocks5Udp(String rawProxy) {
+        String target = normalizedProxyKey(rawProxy);
+        if (target.isEmpty()) return false;
+        if (ProxyUriParser.isBridgeProtocol(target)) return true;
+        String lower = target.toLowerCase(java.util.Locale.ROOT);
+        return lower.startsWith("socks5://") || lower.startsWith("socks5h://");
+    }
+
+    /** 解析账号对应的 SOCKS5 UDP 上游地址（sing-box mixed 本地端口或 socks5 代理服务器）。 */
+    public static LocalTurnProxyServer.Socks5Upstream resolveSocks5Upstream(String rawProxy) {
+        String target = normalizedProxyKey(rawProxy);
+        if (target.isEmpty()) return null;
+        if (ProxyUriParser.isBridgeProtocol(target)) {
+            String local = SingBoxBridge.peekRunningLocalProxyUrl(target);
+            if (local == null || local.isEmpty()) {
+                local = SingBoxBridge.ensureStarted(target);
+            }
+            if (local == null || local.isEmpty()) return null;
+            try {
+                java.net.URI u = java.net.URI.create(local);
+                if (u.getHost() != null && u.getPort() > 0) {
+                    return new LocalTurnProxyServer.Socks5Upstream(u.getHost(), u.getPort(), "", "");
+                }
+            } catch (Exception ignored) {
+            }
+            return null;
+        }
+        String lower = target.toLowerCase(java.util.Locale.ROOT);
+        if (lower.startsWith("socks5://") || lower.startsWith("socks5h://")) {
+            try {
+                java.net.URI u = java.net.URI.create(target);
+                if (u.getHost() != null && u.getPort() > 0) {
+                    String user = "";
+                    String pass = "";
+                    String ui = u.getRawUserInfo();
+                    if (ui != null && !ui.isEmpty()) {
+                        int colon = ui.indexOf(':');
+                        if (colon >= 0) {
+                            user = java.net.URLDecoder.decode(ui.substring(0, colon), "UTF-8");
+                            pass = java.net.URLDecoder.decode(ui.substring(colon + 1), "UTF-8");
+                        } else {
+                            user = java.net.URLDecoder.decode(ui, "UTF-8");
+                        }
+                    }
+                    return new LocalTurnProxyServer.Socks5Upstream(u.getHost(), u.getPort(), user, pass);
+                }
+            } catch (Exception ignored) {
+            }
+        }
+        return null;
+    }
+
     /** 最近一次应用代理的账号 id（测试/日志用）。 */
     public static long getLastAppliedAccountId() {
         return lastAppliedAccountId;

@@ -436,15 +436,21 @@ public final class FingerprintProfile {
         return formatAcceptLanguage(language);
     }
 
+    public static String buildDocumentStartScript(FingerprintProfile p, boolean blockWebRtcLeak) {
+        return buildDocumentStartScript(p, blockWebRtcLeak, 0, "", "");
+    }
+
     /**
      * 生成 DOCUMENT_START 早期注入脚本：
      * - 封装为可复用的 applyToWindow(win)，同时自动同步覆盖动态创建的同源 about:blank/srcdoc iframe
-     *   以及 Blob Classic Worker；
+     *   以及 Blob Classic/Module Worker；
+     * - 当 localTurnPort > 0 时，为 muse.ai 语音电话注入本地 127.0.0.1 TCP TURN（经 sing-box 真 UDP 转发）；
      * - 零 window 私有属性、零 window Symbol 泄露（全闭包 WeakSet 跟踪）。
      */
-    public static String buildDocumentStartScript(FingerprintProfile p, boolean blockWebRtcLeak) {
+    public static String buildDocumentStartScript(FingerprintProfile p, boolean blockWebRtcLeak,
+                                                  int localTurnPort, String localTurnUser, String localTurnPass) {
         if (p == null) return "";
-        if (!p.spoofDevice && p.timezone.isEmpty() && p.language.isEmpty() && !blockWebRtcLeak) {
+        if (!p.spoofDevice && p.timezone.isEmpty() && p.language.isEmpty() && !blockWebRtcLeak && localTurnPort <= 0) {
             return "";
         }
         String brandsJson = buildBrandsArrayJs(p.orderedBrands, false);
@@ -468,7 +474,10 @@ public final class FingerprintProfile {
                 .append("batD:").append(p.batteryDurationSec).append(",")
                 .append("tz:").append(jsStr(p.timezone)).append(",")
                 .append("lang:").append(jsStr(p.language)).append(",")
-                .append("rtc:").append(blockWebRtcLeak)
+                .append("rtc:").append(blockWebRtcLeak).append(",")
+                .append("turnPort:").append(Math.max(0, localTurnPort)).append(",")
+                .append("turnUser:").append(jsStr(localTurnUser == null ? "" : localTurnUser)).append(",")
+                .append("turnPass:").append(jsStr(localTurnPass == null ? "" : localTurnPass))
                 .append("};")
                 // 可复用的核心作用域补丁（Window 与 Worker 通用部分 + Window 专属部分）
                 .append("function applyToScope(G,isWorker){")
@@ -694,16 +703,23 @@ public final class FingerprintProfile {
                 .append("G.Date.prototype[fn]=makeMethod(fn,0,function(loc,opt){var l=normDateLoc(loc);var o=opt?Object.assign({},opt):{};if(targetTz&&!o.timeZone)o.timeZone=targetTz;return orig.call(this,l,o);});});")
                 .append("}catch(e){}}")
 
-                // 7. WebRTC 防泄露双锁（仅对非 muse.ai / meta.ai 第三方域强制 relay，避免阻断 Muse 语音电话 ICE 建连报无网络）
-                .append("if(!isWorker&&CFG.rtc){")
+                // 7. WebRTC 路由与防泄露双锁：
+                // - muse.ai / meta.ai 且有本地 TCP TURN（经 sing-box 真 UDP）：前置注入 127.0.0.1 TCP TURN + relay，无 VPN 语音低延迟且防 IP 泄露；
+                // - muse.ai / meta.ai 无本地 TURN：保持原生 RTCPeerConnection；
+                // - 第三方域且有代理：强锁 iceTransportPolicy='relay' 防 STUN 泄露真实 IP。
+                .append("if(!isWorker&&(CFG.rtc||CFG.turnPort>0)){")
                 .append("try{")
                 .append("var rtcHost=(G.location&&G.location.hostname||'').toLowerCase();")
                 .append("var isMuseCallHost=(rtcHost==='muse.ai'||rtcHost.endsWith('.muse.ai')||rtcHost==='meta.ai'||rtcHost.endsWith('.meta.ai'));")
-                .append("var OrigPC=!isMuseCallHost&&(G.RTCPeerConnection||G.webkitRTCPeerConnection);")
+                .append("var useLocalTurn=isMuseCallHost&&CFG.turnPort>0;")
+                .append("var useThirdPartyRelay=!isMuseCallHost&&CFG.rtc;")
+                .append("var OrigPC=(useLocalTurn||useThirdPartyRelay)&&(G.RTCPeerConnection||G.webkitRTCPeerConnection);")
                 .append("if(OrigPC){")
+                .append("var localTurnEntry=useLocalTurn?{urls:['turn:127.0.0.1:'+CFG.turnPort+'?transport=tcp'],username:CFG.turnUser,credential:CFG.turnPass}:null;")
+                .append("function patchRtcCfg(cfg){var c=cfg?Object.assign({},cfg):{};if(localTurnEntry){var arr=Array.isArray(c.iceServers)?c.iceServers.slice():[];arr.unshift(localTurnEntry);c.iceServers=arr;}c.iceTransportPolicy='relay';return c;}")
                 .append("var origSetCfg=OrigPC.prototype.setConfiguration;")
-                .append("if(origSetCfg){OrigPC.prototype.setConfiguration=makeMethod('setConfiguration',1,function(cfg){var c=cfg?Object.assign({},cfg):{};c.iceTransportPolicy='relay';return origSetCfg.call(this,c);});}")
-                .append("var PatchedPC=markNative(function(cfg,constraints){var c=cfg?Object.assign({},cfg):{};c.iceTransportPolicy='relay';return new OrigPC(c,constraints);},'RTCPeerConnection',0);")
+                .append("if(origSetCfg){OrigPC.prototype.setConfiguration=makeMethod('setConfiguration',1,function(cfg){return origSetCfg.call(this,patchRtcCfg(cfg));});}")
+                .append("var PatchedPC=markNative(function(cfg,constraints){return new OrigPC(patchRtcCfg(cfg),constraints);},'RTCPeerConnection',0);")
                 .append("PatchedPC.prototype=OrigPC.prototype;")
                 .append("try{Object.defineProperty(PatchedPC.prototype,'constructor',{value:PatchedPC,configurable:true,writable:true});}catch(e){}")
                 .append("if(OrigPC.generateCertificate)PatchedPC.generateCertificate=OrigPC.generateCertificate;")

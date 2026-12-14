@@ -1908,7 +1908,19 @@ public class MainActivity extends AppCompatActivity {
         // 无论指纹开关是否开启，均同步 HTTP Sec-CH-UA* 以剥离 "Android WebView" 标识
         applyUserAgentMetadata(s, fpProfile, fpOn);
         boolean hasAccountProxy = a.proxy != null && !a.proxy.trim().isEmpty();
-        final String fpInitScript = FingerprintProfile.buildDocumentStartScript(fpProfile, hasAccountProxy);
+        int turnPort = 0;
+        String turnUser = "";
+        String turnPass = "";
+        if (ProxyHelper.supportsSocks5Udp(a.proxy)) {
+            LocalTurnProxyServer turnSrv = ensureLocalTurnServer();
+            turnPort = turnSrv.ensureStarted();
+            if (turnPort > 0) {
+                turnUser = turnSrv.usernameForAccount(a.id);
+                turnPass = turnSrv.getPassword();
+            }
+        }
+        final String fpInitScript = FingerprintProfile.buildDocumentStartScript(
+                fpProfile, hasAccountProxy, turnPort, turnUser, turnPass);
         final boolean hasDocStartApi = WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT);
         if (!fpInitScript.isEmpty() && hasDocStartApi) {
             try {
@@ -2182,6 +2194,15 @@ public class MainActivity extends AppCompatActivity {
         return wv;
     }
 
+    private LocalTurnProxyServer ensureLocalTurnServer() {
+        LocalTurnProxyServer srv = LocalTurnProxyServer.getInstance();
+        srv.setUpstreamResolver(accountId -> {
+            Account acct = store != null ? store.findById(accountId) : null;
+            return acct != null ? ProxyHelper.resolveSocks5Upstream(acct.proxy) : null;
+        });
+        return srv;
+    }
+
     private void loadUrlWithAccountHeaders(WebView wv, long accountId, String url) {
         if (wv == null || url == null || url.isEmpty()) return;
         Account acct = store != null ? store.findById(accountId) : null;
@@ -2422,8 +2443,20 @@ public class MainActivity extends AppCompatActivity {
                 cs.setUserAgentString(pfp.userAgent);
             }
             applyUserAgentMetadata(cs, pfp, popupFpOn);
+            int pTurnPort = 0;
+            String pTurnUser = "";
+            String pTurnPass = "";
+            if (ProxyHelper.supportsSocks5Udp(popupAcct.proxy)) {
+                LocalTurnProxyServer turnSrv = ensureLocalTurnServer();
+                pTurnPort = turnSrv.ensureStarted();
+                if (pTurnPort > 0) {
+                    pTurnUser = turnSrv.usernameForAccount(popupAcct.id);
+                    pTurnPass = turnSrv.getPassword();
+                }
+            }
             String pScript = FingerprintProfile.buildDocumentStartScript(
-                    pfp, popupAcct.proxy != null && !popupAcct.proxy.trim().isEmpty());
+                    pfp, popupAcct.proxy != null && !popupAcct.proxy.trim().isEmpty(),
+                    pTurnPort, pTurnUser, pTurnPass);
             if (!pScript.isEmpty() && WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
                 try {
                     WebViewCompat.addDocumentStartJavaScript(child, pScript, java.util.Collections.singleton("*"));
@@ -3079,6 +3112,7 @@ public class MainActivity extends AppCompatActivity {
         pendingPoolStitches.clear();
         pendingRevealActions.clear();
         pendingPreloadReveals.clear();
+        LocalTurnProxyServer.getInstance().stop();
         bridgeExecutor.shutdownNow();
         downloadExecutor.shutdownNow();
         super.onDestroy();
