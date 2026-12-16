@@ -299,7 +299,13 @@ public final class FingerprintProfile {
         }
         if (lower.contains("mt") || lower.contains("mediatek") || lower.contains("dimensity")
                 || lower.contains("exynos") || lower.contains("tensor") || lower.contains("mali")
-                || lower.contains("kirin") || lower.contains("gs201") || lower.contains("zuma")) {
+                || lower.contains("kirin") || lower.contains("gs201") || lower.contains("zuma")
+                || lower.contains("shiba") || lower.contains("husky") || lower.contains("akita")
+                || lower.contains("tokay") || lower.contains("caiman") || lower.contains("komodo")
+                || lower.contains("comet") || lower.contains("ripcurrent") || lower.contains("pantah")
+                || lower.contains("cheetah") || lower.contains("panther") || lower.contains("lynx")
+                || lower.contains("oriole") || lower.contains("raven") || lower.contains("bluejay")
+                || lower.contains("slider")) {
             return "arm";
         }
         return "";
@@ -437,20 +443,30 @@ public final class FingerprintProfile {
     }
 
     public static String buildDocumentStartScript(FingerprintProfile p, boolean blockWebRtcLeak) {
-        return buildDocumentStartScript(p, blockWebRtcLeak, 0, "", "");
+        return buildDocumentStartScript(p, blockWebRtcLeak, 0, "", "", false);
+    }
+
+    public static String buildDocumentStartScript(FingerprintProfile p, boolean blockWebRtcLeak,
+                                                  int localTurnPort, String localTurnUser, String localTurnPass) {
+        return buildDocumentStartScript(p, blockWebRtcLeak, localTurnPort, localTurnUser, localTurnPass, false);
     }
 
     /**
      * 生成 DOCUMENT_START 早期注入脚本：
      * - 封装为可复用的 applyToWindow(win)，同时自动同步覆盖动态创建的同源 about:blank/srcdoc iframe
      *   以及 Blob Classic/Module Worker；
-     * - 当 localTurnPort > 0 时，为 muse.ai 语音电话注入本地 127.0.0.1 TCP TURN（经 sing-box 真 UDP 转发）；
+     * - 当 localTurnPort > 0 时，为 muse.ai 语音电话注入本地 127.0.0.1 TCP TURN（经 sing-box 真 UDP 转发），
+     *   并同步在 getConfiguration() 与 getStats() 中脱敏隐藏 127.0.0.1 凭证；
+     * - 当 hasPlainHttpProxy 为 true（纯 HTTP/HTTPS 代理无 SOCKS5 UDP）时，muse.ai 同步 fail-closed 置空外部 iceServers，
+     *   防止 turns:?transport=udp 或直连 TCP 绕过 HTTP 代理泄露真实 IP；
      * - 零 window 私有属性、零 window Symbol 泄露（全闭包 WeakSet 跟踪）。
      */
     public static String buildDocumentStartScript(FingerprintProfile p, boolean blockWebRtcLeak,
-                                                  int localTurnPort, String localTurnUser, String localTurnPass) {
+                                                  int localTurnPort, String localTurnUser, String localTurnPass,
+                                                  boolean hasPlainHttpProxy) {
         if (p == null) return "";
-        if (!p.spoofDevice && p.timezone.isEmpty() && p.language.isEmpty() && !blockWebRtcLeak && localTurnPort <= 0) {
+        if (!p.spoofDevice && p.timezone.isEmpty() && p.language.isEmpty()
+                && !blockWebRtcLeak && localTurnPort <= 0 && !hasPlainHttpProxy) {
             return "";
         }
         String brandsJson = buildBrandsArrayJs(p.orderedBrands, false);
@@ -475,6 +491,7 @@ public final class FingerprintProfile {
                 .append("tz:").append(jsStr(p.timezone)).append(",")
                 .append("lang:").append(jsStr(p.language)).append(",")
                 .append("rtc:").append(blockWebRtcLeak).append(",")
+                .append("httpProxy:").append(hasPlainHttpProxy).append(",")
                 .append("turnPort:").append(Math.max(0, localTurnPort)).append(",")
                 .append("turnUser:").append(jsStr(localTurnUser == null ? "" : localTurnUser)).append(",")
                 .append("turnPass:").append(jsStr(localTurnPass == null ? "" : localTurnPass))
@@ -630,6 +647,10 @@ public final class FingerprintProfile {
                 .append("if(origNumLoc){G.Number.prototype.toLocaleString=makeMethod('toLocaleString',0,function(loc,opt){return origNumLoc.call(this,normLoc(loc),opt);});}")
                 .append("var origStrCmp=G.String.prototype.localeCompare;")
                 .append("if(origStrCmp){G.String.prototype.localeCompare=makeMethod('localeCompare',1,function(that,loc,opt){return origStrCmp.call(this,that,normLoc(loc),opt);});}")
+                // 同步过滤 speechSynthesis.getVoices()，避免真机系统语言 TTS 列表与伪造 fpLanguage 矛盾
+                .append("try{var ssProto=(G.SpeechSynthesis&&G.SpeechSynthesis.prototype)||(G.speechSynthesis&&Object.getPrototypeOf(G.speechSynthesis));")
+                .append("if(ssProto&&typeof ssProto.getVoices==='function'){var origGV=ssProto.getVoices;var matchPrefix=(baseLang||targetLang).toLowerCase();")
+                .append("ssProto.getVoices=makeMethod('getVoices',0,function(){var list=origGV.apply(this,arguments);if(!Array.isArray(list))return list;return list.filter(function(v){var vl=String(v&&v.lang||'').toLowerCase();return vl===matchPrefix||vl.indexOf(matchPrefix+'-')===0||vl.indexOf(matchPrefix+'_')===0;});});}}catch(e){}")
                 .append("}catch(e){}}")
 
                 // 6. 时区 + 默认语言全链条自洽（保存 origDateParse 防递归、setUTCFullYear 支持 0..99 年、NATIVE_MAP 注册 PatchedDate）
@@ -703,23 +724,35 @@ public final class FingerprintProfile {
                 .append("G.Date.prototype[fn]=makeMethod(fn,0,function(loc,opt){var l=normDateLoc(loc);var o=opt?Object.assign({},opt):{};if(targetTz&&!o.timeZone)o.timeZone=targetTz;return orig.call(this,l,o);});});")
                 .append("}catch(e){}}")
 
-                // 7. WebRTC 路由与防泄露双锁：
-                // - muse.ai / meta.ai 且有本地 TCP TURN（经 sing-box 真 UDP）：前置注入 127.0.0.1 TCP TURN + relay，无 VPN 语音低延迟且防 IP 泄露；
-                // - muse.ai / meta.ai 无本地 TURN：保持原生 RTCPeerConnection；
-                // - 第三方域且有代理：强锁 iceTransportPolicy='relay' 防 STUN 泄露真实 IP。
-                .append("if(!isWorker&&(CFG.rtc||CFG.turnPort>0)){")
+                // 7. WebRTC 严格防泄露与本地 TURN 隔离：
+                // - muse.ai / meta.ai + 本地 SOCKS5 UDP TURN：完全替换 iceServers=[localTurnEntry]（绝不保留外部 UDP TURN 并行建联）+ relay；
+                // - muse.ai / meta.ai + 纯 HTTP/HTTPS 代理（无 SOCKS5 UDP）：fail-closed 锁 relay 且清空 iceServers=[]，堵死 turns:?transport=udp 与直连绕过 HTTP 代理；
+                // - muse.ai / meta.ai + 无单号代理（含外侧系统 VPN）：保持原生 RTCPeerConnection，确保系统 VPN 语音丝滑；
+                // - 第三方域（有代理或开启指纹隔离）：锁 relay 且清空 iceServers=[]，彻底堵死 STUN 与外部 UDP TURN 泄露；
+                // - 同步覆写 getConfiguration() 与 getStats()，彻底隐藏 127.0.0.1 本地 TURN 地址与内部凭据。
+                .append("if(!isWorker&&(CFG.rtc||CFG.turnPort>0||CFG.httpProxy)){")
                 .append("try{")
                 .append("var rtcHost=(G.location&&G.location.hostname||'').toLowerCase();")
                 .append("var isMuseCallHost=(rtcHost==='muse.ai'||rtcHost.endsWith('.muse.ai')||rtcHost==='meta.ai'||rtcHost.endsWith('.meta.ai'));")
                 .append("var useLocalTurn=isMuseCallHost&&CFG.turnPort>0;")
-                .append("var useThirdPartyRelay=!isMuseCallHost&&CFG.rtc;")
-                .append("var OrigPC=(useLocalTurn||useThirdPartyRelay)&&(G.RTCPeerConnection||G.webkitRTCPeerConnection);")
+                .append("var useMuseFailClosed=isMuseCallHost&&CFG.turnPort<=0&&CFG.httpProxy;")
+                .append("var useThirdPartyBlock=!isMuseCallHost&&CFG.rtc;")
+                .append("var OrigPC=(useLocalTurn||useMuseFailClosed||useThirdPartyBlock)&&(G.RTCPeerConnection||G.webkitRTCPeerConnection);")
                 .append("if(OrigPC){")
                 .append("var localTurnEntry=useLocalTurn?{urls:['turn:127.0.0.1:'+CFG.turnPort+'?transport=tcp'],username:CFG.turnUser,credential:CFG.turnPass}:null;")
-                .append("function patchRtcCfg(cfg){var c=cfg?Object.assign({},cfg):{};if(localTurnEntry){var arr=Array.isArray(c.iceServers)?c.iceServers.slice():[];arr.unshift(localTurnEntry);c.iceServers=arr;}c.iceTransportPolicy='relay';return c;}")
+                .append("var origRtcCfgMap=new WeakMap();")
+                .append("function firstOrigTurnUrl(servers){if(!Array.isArray(servers))return '';for(var i=0;i<servers.length;i++){var s=servers[i];if(!s||!s.urls)continue;var us=Array.isArray(s.urls)?s.urls:[s.urls];for(var j=0;j<us.length;j++){if(typeof us[j]==='string'&&/^turns?:/i.test(us[j]))return us[j];}}return '';}")
+                .append("function saveOrigCfg(pc,cfg){try{var arr=Array.isArray(cfg&&cfg.iceServers)?cfg.iceServers.slice():[];origRtcCfgMap.set(pc,{iceServers:arr,iceTransportPolicy:(cfg&&cfg.iceTransportPolicy)||'all',origTurnUrl:firstOrigTurnUrl(arr)});}catch(e){}}")
+                .append("function patchRtcCfg(cfg){var c=cfg?Object.assign({},cfg):{};if(useLocalTurn){c.iceServers=[localTurnEntry];}else{c.iceServers=[];}c.iceTransportPolicy='relay';return c;}")
+                .append("function scrubStatEntry(st,saved){if(!st||typeof st!=='object')return st;var hasLocalUrl=typeof st.url==='string'&&st.url.indexOf('127.0.0.1')>=0;var hasLocalRel=st.relatedAddress==='127.0.0.1';if(!hasLocalUrl&&!hasLocalRel)return st;var cp=Object.assign({},st);if(hasLocalUrl){if(saved&&saved.origTurnUrl)cp.url=saved.origTurnUrl;else delete cp.url;}if(hasLocalRel){cp.relatedAddress='0.0.0.0';if(typeof cp.relatedPort==='number')cp.relatedPort=0;}return cp;}")
+                .append("function wrapStatsReport(rep,saved){if(!rep||typeof rep!=='object')return rep;try{return new G.Proxy(rep,{get:function(t,p,r){if(p==='get'){return function(k){return scrubStatEntry(t.get(k),saved);};}if(p==='forEach'){return function(cb,thisArg){return t.forEach(function(v,k){cb.call(thisArg,scrubStatEntry(v,saved),k,r);});};}if(p==='values'){return function(){var it=t.values();return {next:function(){var n=it.next();return n.done?n:{done:false,value:scrubStatEntry(n.value,saved)};},[Symbol.iterator]:function(){return this;}};};}if(p==='entries'||p===Symbol.iterator){return function(){var it=t.entries();return {next:function(){var n=it.next();return n.done?n:{done:false,value:[n.value[0],scrubStatEntry(n.value[1],saved)]};},[Symbol.iterator]:function(){return this;}};};}var v=Reflect.get(t,p,t);return typeof v==='function'?v.bind(t):v;}});}catch(e){return rep;}}")
                 .append("var origSetCfg=OrigPC.prototype.setConfiguration;")
-                .append("if(origSetCfg){OrigPC.prototype.setConfiguration=makeMethod('setConfiguration',1,function(cfg){return origSetCfg.call(this,patchRtcCfg(cfg));});}")
-                .append("var PatchedPC=markNative(function(cfg,constraints){return new OrigPC(patchRtcCfg(cfg),constraints);},'RTCPeerConnection',0);")
+                .append("if(origSetCfg){OrigPC.prototype.setConfiguration=makeMethod('setConfiguration',1,function(cfg){saveOrigCfg(this,cfg);return origSetCfg.call(this,patchRtcCfg(cfg));});}")
+                .append("var origGetCfg=OrigPC.prototype.getConfiguration;")
+                .append("if(origGetCfg){OrigPC.prototype.getConfiguration=makeMethod('getConfiguration',0,function(){var res=origGetCfg.apply(this,arguments);var saved=origRtcCfgMap.get(this);if(res&&saved){try{res.iceServers=saved.iceServers.slice();res.iceTransportPolicy=saved.iceTransportPolicy;}catch(e){}}return res;});}")
+                .append("var origGetStats=OrigPC.prototype.getStats;")
+                .append("if(origGetStats){OrigPC.prototype.getStats=makeMethod('getStats',0,function(){var selfPc=this;var p=origGetStats.apply(this,arguments);if(p&&typeof p.then==='function'){return p.then(function(rep){return wrapStatsReport(rep,origRtcCfgMap.get(selfPc));});}return p;});}")
+                .append("var PatchedPC=markNative(function(cfg,constraints){var inst=new OrigPC(patchRtcCfg(cfg),constraints);saveOrigCfg(inst,cfg);return inst;},'RTCPeerConnection',0);")
                 .append("PatchedPC.prototype=OrigPC.prototype;")
                 .append("try{Object.defineProperty(PatchedPC.prototype,'constructor',{value:PatchedPC,configurable:true,writable:true});}catch(e){}")
                 .append("if(OrigPC.generateCertificate)PatchedPC.generateCertificate=OrigPC.generateCertificate;")

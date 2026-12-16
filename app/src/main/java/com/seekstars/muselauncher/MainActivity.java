@@ -400,6 +400,7 @@ public class MainActivity extends AppCompatActivity {
     private ValueCallback<Uri[]> fileCallback;
     private File pendingCameraFile;
     private Uri pendingCameraUri;
+    private volatile AtomicBoolean activeUploadStageCancel;
     private PermissionRequest pendingPermissionRequest;
     private String[] pendingPermissionResources;
     private boolean fullscreen;
@@ -641,6 +642,8 @@ public class MainActivity extends AppCompatActivity {
             });
         }
         initSharedSpaceUi();
+        downloadExecutor.execute(() -> AttachmentStagingHelper.wipeStaleStagingFiles(
+                getCacheDir(), AttachmentStagingHelper.STALE_TTL_MS));
         if (btnClearAllTasks != null) {
             btnClearAllTasks.setOnClickListener(v -> {
                 if (taskBoard.clearAll() > 0) {
@@ -1908,6 +1911,7 @@ public class MainActivity extends AppCompatActivity {
         // 无论指纹开关是否开启，均同步 HTTP Sec-CH-UA* 以剥离 "Android WebView" 标识
         applyUserAgentMetadata(s, fpProfile, fpOn);
         boolean hasAccountProxy = a.proxy != null && !a.proxy.trim().isEmpty();
+        boolean blockWebRtcLeak = hasAccountProxy || fpOn;
         int turnPort = 0;
         String turnUser = "";
         String turnPass = "";
@@ -1919,12 +1923,22 @@ public class MainActivity extends AppCompatActivity {
                 turnPass = turnSrv.getPassword();
             }
         }
+        boolean hasPlainHttpProxy = hasAccountProxy && turnPort <= 0;
         final String fpInitScript = FingerprintProfile.buildDocumentStartScript(
-                fpProfile, hasAccountProxy, turnPort, turnUser, turnPass);
+                fpProfile, blockWebRtcLeak, turnPort, turnUser, turnPass, hasPlainHttpProxy);
         final boolean hasDocStartApi = WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT);
         if (!fpInitScript.isEmpty() && hasDocStartApi) {
             try {
                 WebViewCompat.addDocumentStartJavaScript(wv, fpInitScript, java.util.Collections.singleton("*"));
+            } catch (Throwable ignored) {
+            }
+        }
+        if (!a.hasImage && hasDocStartApi) {
+            try {
+                java.util.Set<String> museOrigins = new java.util.HashSet<>(
+                        java.util.Arrays.asList("https://muse.ai", "https://*.muse.ai"));
+                WebViewCompat.addDocumentStartJavaScript(
+                        wv, MuseAvatarHelper.buildEarlyBlobHookScript(), museOrigins);
             } catch (Throwable ignored) {
             }
         }
@@ -2454,9 +2468,11 @@ public class MainActivity extends AppCompatActivity {
                     pTurnPass = turnSrv.getPassword();
                 }
             }
+            boolean pHasProxy = popupAcct.proxy != null && !popupAcct.proxy.trim().isEmpty();
+            boolean pPlainHttp = pHasProxy && pTurnPort <= 0;
             String pScript = FingerprintProfile.buildDocumentStartScript(
-                    pfp, popupAcct.proxy != null && !popupAcct.proxy.trim().isEmpty(),
-                    pTurnPort, pTurnUser, pTurnPass);
+                    pfp, pHasProxy || popupFpOn,
+                    pTurnPort, pTurnUser, pTurnPass, pPlainHttp);
             if (!pScript.isEmpty() && WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
                 try {
                     WebViewCompat.addDocumentStartJavaScript(child, pScript, java.util.Collections.singleton("*"));
@@ -2587,6 +2603,63 @@ public class MainActivity extends AppCompatActivity {
             fileCallback = null;
             cb.onReceiveValue(null);
         }
+    }
+
+    /**
+     * 后台 64 KiB 流式暂存系统选择器返回的附件到 cacheDir/uploads 并转为本应用 FileProvider Uri，
+     * 防止国产 ROM 临时 content:// 权限失效、中文特殊文件名异常及超大文件 OOM；无论成败必回调 ValueCallback。
+     */
+    private void stageSelectedFilesForWebView(Uri[] rawUris, ValueCallback<Uri[]> callback) {
+        AtomicBoolean prev = activeUploadStageCancel;
+        if (prev != null) prev.set(true);
+        AtomicBoolean cancel = new AtomicBoolean(false);
+        activeUploadStageCancel = cancel;
+        final Context appCtx = getApplicationContext();
+        downloadExecutor.execute(() -> {
+            List<Uri> stagedUris = new ArrayList<>(rawUris.length);
+            int tooLargeCount = 0;
+            int emptyCount = 0;
+            int readErrCount = 0;
+            try {
+                for (Uri uri : rawUris) {
+                    if (uri == null || cancel.get() || isFinishing() || isDestroyed()) break;
+                    try {
+                        Uri staged = AttachmentStagingHelper.stageUri(
+                                appCtx, uri, AttachmentStagingHelper.DEFAULT_MAX_FILE_BYTES, cancel);
+                        if (staged != null) stagedUris.add(staged);
+                    } catch (AttachmentStagingHelper.AttachmentTooLargeException e) {
+                        tooLargeCount++;
+                    } catch (AttachmentStagingHelper.EmptyAttachmentException e) {
+                        emptyCount++;
+                    } catch (java.util.concurrent.CancellationException e) {
+                        break;
+                    } catch (Exception e) {
+                        readErrCount++;
+                        Log.w("MuseUpload", "stage uri failed: " + e.getMessage());
+                    }
+                }
+            } finally {
+                final Uri[] finalResult = (!cancel.get() && !stagedUris.isEmpty())
+                        ? stagedUris.toArray(new Uri[0]) : null;
+                final int fTooLarge = tooLargeCount;
+                final int fEmpty = emptyCount;
+                final int fReadErr = readErrCount;
+                mainHandler.post(() -> {
+                    try {
+                        callback.onReceiveValue(finalResult);
+                    } catch (Throwable ignored) {
+                    }
+                    if (isFinishing() || isDestroyed()) return;
+                    if (fTooLarge > 0) {
+                        toast("有 " + fTooLarge + " 个文件超过 250MB 上限，已跳过");
+                    } else if (fEmpty > 0) {
+                        toast("所选文件为空，无法上传");
+                    } else if (fReadErr > 0 && finalResult == null) {
+                        toast("无法读取所选文件，请重试");
+                    }
+                });
+            }
+        });
     }
 
     private boolean launchSystemFilePicker(WebChromeClient.FileChooserParams params) {
@@ -2788,7 +2861,11 @@ public class MainActivity extends AppCompatActivity {
             }
             ValueCallback<Uri[]> cb = fileCallback;
             fileCallback = null;
-            cb.onReceiveValue(results);
+            if (results == null || results.length == 0 || cameraReady) {
+                cb.onReceiveValue(results);
+            } else {
+                stageSelectedFilesForWebView(results, cb);
+            }
             return;
         }
         if (requestCode == REQ_CONFIG && resultCode == RESULT_OK && store != null) {
@@ -3112,6 +3189,9 @@ public class MainActivity extends AppCompatActivity {
         pendingPoolStitches.clear();
         pendingRevealActions.clear();
         pendingPreloadReveals.clear();
+        AtomicBoolean stageCancel = activeUploadStageCancel;
+        if (stageCancel != null) stageCancel.set(true);
+        AttachmentStagingHelper.wipeAllStagingFiles(getCacheDir());
         LocalTurnProxyServer.getInstance().stop();
         bridgeExecutor.shutdownNow();
         downloadExecutor.shutdownNow();
@@ -3554,6 +3634,11 @@ public class MainActivity extends AppCompatActivity {
                                     getApplicationContext(), accountId, payload.videoUrl, vidBytes);
                         }
                     }
+                }
+
+                if (activeVideoPath != null && staticBytes == null) {
+                    staticChanged = AvatarStore.persistMusePosterFromVideo(
+                            getApplicationContext(), accountId, activeVideoPath) || staticChanged;
                 }
 
                 final String finalVideoPath = activeVideoPath;

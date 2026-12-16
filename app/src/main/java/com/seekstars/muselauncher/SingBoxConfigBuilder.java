@@ -93,15 +93,35 @@ public final class SingBoxConfigBuilder {
                 idx++;
             }
 
-            // DNS（sing-box 1.12+/1.14+ 新格式：typed udp server + route.default_domain_resolver）
+            // DNS（sing-box 1.12+/1.14+ 新格式：多节点时每个节点独立 dns-remote-<i> 经对应 proxy-<i> 出站，杜绝跨账号 DNS 串流）
             JSONObject dns = new JSONObject();
             JSONArray dnsServers = new JSONArray();
-            JSONObject remoteDns = new JSONObject();
-            remoteDns.put("type", "udp");
-            remoteDns.put("tag", "dns-remote");
-            remoteDns.put("server", "1.1.1.1");
-            remoteDns.put("detour", defaultProxyTag);
-            dnsServers.put(remoteDns);
+            JSONArray dnsRules = new JSONArray();
+            if (singleMode) {
+                JSONObject remoteDns = new JSONObject();
+                remoteDns.put("type", "udp");
+                remoteDns.put("tag", "dns-remote");
+                remoteDns.put("server", "1.1.1.1");
+                remoteDns.put("detour", defaultProxyTag);
+                dnsServers.put(remoteDns);
+            } else {
+                for (int i = 0; i < idx; i++) {
+                    String dTag = "dns-remote-" + i;
+                    JSONObject remoteDns = new JSONObject();
+                    remoteDns.put("type", "udp");
+                    remoteDns.put("tag", dTag);
+                    remoteDns.put("server", "1.1.1.1");
+                    remoteDns.put("detour", "proxy-" + i);
+                    dnsServers.put(remoteDns);
+
+                    JSONObject dRule = new JSONObject();
+                    JSONArray inArr = new JSONArray();
+                    inArr.put("mixed-" + i);
+                    dRule.put("inbound", inArr);
+                    dRule.put("server", dTag);
+                    dnsRules.put(dRule);
+                }
+            }
 
             JSONObject directDns = new JSONObject();
             directDns.put("type", "udp");
@@ -109,7 +129,10 @@ public final class SingBoxConfigBuilder {
             directDns.put("server", "223.5.5.5");
             dnsServers.put(directDns);
             dns.put("servers", dnsServers);
-            dns.put("final", "dns-remote");
+            if (dnsRules.length() > 0) {
+                dns.put("rules", dnsRules);
+            }
+            dns.put("final", singleMode ? "dns-remote" : "dns-remote-0");
             dns.put("strategy", "prefer_ipv4");
             root.put("dns", dns);
 

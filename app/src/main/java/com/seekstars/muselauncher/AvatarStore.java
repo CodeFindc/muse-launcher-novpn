@@ -355,6 +355,55 @@ final class AvatarStore {
         }
     }
 
+    /** 从本地已缓存的 Muse 状态视频提取首帧作为静态兜底图（自愈历史上可能残留的错误兜底图）。 */
+    static boolean persistMusePosterFromVideo(Context c, long id, String videoPath) {
+        if (videoPath == null || videoPath.isEmpty()) return false;
+        File vf = new File(videoPath);
+        if (!vf.exists() || vf.length() < 256) return false;
+        android.media.MediaMetadataRetriever mmr = new android.media.MediaMetadataRetriever();
+        Bitmap frame = null;
+        Bitmap cropped = null;
+        try {
+            mmr.setDataSource(videoPath);
+            frame = mmr.getFrameAtTime(0, android.media.MediaMetadataRetriever.OPTION_CLOSEST_SYNC);
+            if (frame == null) return false;
+            int side = Math.min(frame.getWidth(), frame.getHeight());
+            if (side <= 0) return false;
+            int sx = (frame.getWidth() - side) / 2;
+            int sy = (frame.getHeight() - side) / 2;
+            cropped = Bitmap.createBitmap(OUT_SIZE, OUT_SIZE, Bitmap.Config.ARGB_8888);
+            Canvas canvas = new Canvas(cropped);
+            Paint paint = new Paint(Paint.FILTER_BITMAP_FLAG | Paint.ANTI_ALIAS_FLAG);
+            canvas.drawBitmap(frame, new Rect(sx, sy, sx + side, sy + side),
+                    new Rect(0, 0, OUT_SIZE, OUT_SIZE), paint);
+            ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+            if (!cropped.compress(Bitmap.CompressFormat.PNG, 95, bytes)) return false;
+            byte[] png = bytes.toByteArray();
+            if (java.util.Arrays.equals(png, savedMuseBytes(c, id))) return false;
+            AtomicFile atomic = new AtomicFile(museFile(c, id));
+            FileOutputStream out = null;
+            try {
+                out = atomic.startWrite();
+                out.write(png);
+                atomic.finishWrite(out);
+                out = null;
+                evictMuse(id);
+                return true;
+            } finally {
+                if (out != null) atomic.failWrite(out);
+            }
+        } catch (Throwable ignored) {
+            return false;
+        } finally {
+            if (cropped != null && !cropped.isRecycled()) cropped.recycle();
+            if (frame != null && !frame.isRecycled()) frame.recycle();
+            try {
+                mmr.release();
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
     static File poolFile(Context c, String poolId) {
         String safe = poolId == null ? "pool" : poolId.replaceAll("[^A-Za-z0-9_-]", "_");
         return new File(new File(c.getFilesDir(), "avatars"), "pool_" + safe + ".png");

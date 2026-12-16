@@ -4,6 +4,9 @@
         name="upload_captures"
         path="captures/" />
     <cache-path
+        name="upload_staging"
+        path="uploads/" />
+    <cache-path
         name="app_updates"
         path="updates/" />
     <files-path

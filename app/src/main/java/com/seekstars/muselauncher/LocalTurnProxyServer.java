@@ -97,8 +97,6 @@ public final class LocalTurnProxyServer {
 
     private static final String REALM = "muse.local";
     private static final int DEFAULT_LIFETIME_SEC = 600;
-    /** 合成给 WebRTC 客户端的非回环单播中继 IP（ICE-Lite SFU 按实际出站 UDP 源地址回包） */
-    private static final byte[] SYNTHETIC_RELAY_IP = new byte[]{(byte) 198, 18, 0, 1};
 
     private static final SecureRandom RNG = new SecureRandom();
     private static volatile LocalTurnProxyServer INSTANCE;
@@ -107,6 +105,8 @@ public final class LocalTurnProxyServer {
     private final String password;
     private final String nonce;
     private volatile UpstreamResolver resolver;
+    /** 默认严禁向私有/回环/局域网目标 IP 建权限或转发，防止经 sing-box direct 规则探测本机局域网；仅单元测试可开启 */
+    private volatile boolean allowPrivatePeers = false;
 
     private ServerSocket serverSocket;
     private volatile int listenPort = -1;
@@ -133,6 +133,100 @@ public final class LocalTurnProxyServer {
 
     public void setUpstreamResolver(UpstreamResolver resolver) {
         this.resolver = resolver;
+    }
+
+    private static final class CachedExitIp {
+        final byte[] ipv4;
+        final long expireAtMs;
+
+        CachedExitIp(byte[] ipv4, long expireAtMs) {
+            this.ipv4 = ipv4;
+            this.expireAtMs = expireAtMs;
+        }
+    }
+
+    private static final long EXIT_IP_CACHE_TTL_MS = 5 * 60 * 1000L;
+    private static final int STUN_PROBE_TIMEOUT_MS = 650;
+    private static final InetSocketAddress[] DEFAULT_STUN_PROBES = buildDefaultStunProbes();
+
+    private static InetSocketAddress[] buildDefaultStunProbes() {
+        try {
+            return new InetSocketAddress[]{
+                    new InetSocketAddress(InetAddress.getByAddress(new byte[]{74, 125, (byte) 250, (byte) 129}), 19302),
+                    new InetSocketAddress(InetAddress.getByAddress(new byte[]{64, (byte) 233, (byte) 163, 127}), 19302)
+            };
+        } catch (Exception e) {
+            return new InetSocketAddress[0];
+        }
+    }
+
+    private final Map<String, CachedExitIp> exitIpCache = new ConcurrentHashMap<>();
+    private volatile InetSocketAddress[] stunProbeTargets = DEFAULT_STUN_PROBES;
+
+    /** 仅单元测试用：自定义 STUN 探测目标（传空数组可跳过探测验证回退逻辑）。 */
+    void setStunProbeTargetsForTest(InetSocketAddress... targets) {
+        this.stunProbeTargets = targets != null ? targets : new InetSocketAddress[0];
+        this.exitIpCache.clear();
+    }
+
+    /** 仅单元测试用：允许向 127.0.0.1 本地模拟 SFU 建权限与转发。 */
+    void setAllowPrivatePeersForTest(boolean allow) {
+        this.allowPrivatePeers = allow;
+    }
+
+    /** 判断目标对端 IP 是否为私网/回环/链路本地/CGNAT/Fake-IP/文档保留/组播地址（默认拒绝转发防探测局域网）。 */
+    static boolean isBlockedPeerAddress(InetAddress addr) {
+        if (addr == null) return true;
+        if (addr.isAnyLocalAddress()
+                || addr.isLoopbackAddress()
+                || addr.isLinkLocalAddress()
+                || addr.isSiteLocalAddress()
+                || addr.isMulticastAddress()) {
+            return true;
+        }
+        byte[] b = addr.getAddress();
+        if (b.length == 4) {
+            int b0 = b[0] & 0xFF;
+            int b1 = b[1] & 0xFF;
+            int b2 = b[2] & 0xFF;
+            if (b0 == 0 || b0 == 10 || b0 == 127) return true;
+            if (b0 == 100 && (b1 >= 64 && b1 <= 127)) return true;         // 100.64.0.0/10 CGNAT
+            if (b0 == 169 && b1 == 254) return true;                       // 169.254.0.0/16 link-local
+            if (b0 == 172 && (b1 >= 16 && b1 <= 31)) return true;          // 172.16.0.0/12
+            if (b0 == 192 && b1 == 0 && (b2 == 0 || b2 == 2)) return true; // 192.0.0.0/24 & 192.0.2.0/24 TEST-NET-1
+            if (b0 == 192 && b1 == 168) return true;                       // 192.168.0.0/16
+            if (b0 == 198 && (b1 == 18 || b1 == 19)) return true;          // 198.18.0.0/15 RFC 2544 / Fake-IP
+            if (b0 == 198 && b1 == 51 && b2 == 100) return true;           // 198.51.100.0/24 TEST-NET-2
+            if (b0 == 203 && b1 == 0 && b2 == 113) return true;            // 203.0.113.0/24 TEST-NET-3
+            if (b0 >= 224) return true;                                    // multicast / reserved
+        } else if (b.length == 16) {
+            int b0 = b[0] & 0xFF;
+            if ((b0 & 0xFE) == 0xFC) return true; // fc00::/7 ULA
+        }
+        return false;
+    }
+
+    /** 仅当 STUN 探测代理出口 IP 失败时的兜底：避开全部私网、RFC 5737 测试段及美军 DoD 保留段。 */
+    static byte[] randomUnicastRelayIp() {
+        byte[] ip = new byte[4];
+        for (int attempt = 0; attempt < 64; attempt++) {
+            int b0 = 34 + RNG.nextInt(175); // 34..208，自然避开 11/21/22/26/28/29/30/33/214/215
+            if (b0 == 55) continue;         // DoD 55.0.0.0/8
+            int b1 = 1 + RNG.nextInt(250);
+            int b2 = 1 + RNG.nextInt(250);
+            int b3 = 2 + RNG.nextInt(250);
+            ip[0] = (byte) b0;
+            ip[1] = (byte) b1;
+            ip[2] = (byte) b2;
+            ip[3] = (byte) b3;
+            try {
+                if (!isBlockedPeerAddress(InetAddress.getByAddress(ip))) {
+                    return ip;
+                }
+            } catch (Exception ignored) {
+            }
+        }
+        return new byte[]{45, 67, (byte) (1 + RNG.nextInt(250)), (byte) (2 + RNG.nextInt(250))};
     }
 
     public String usernameForAccount(long accountId) {
@@ -220,6 +314,7 @@ public final class LocalTurnProxyServer {
         private Socket socks5Ctrl;
         private DatagramSocket udpSocket;
         private InetSocketAddress socks5UdpRelay;
+        private byte[] sessionRelayIp;
         private long boundAccountId = -1L;
         private String authedUsername;
         private byte[] authKey;
@@ -290,6 +385,9 @@ public final class LocalTurnProxyServer {
                 InetSocketAddress peer = findXorAddr(attrs, ATTR_XOR_PEER_ADDRESS, txId);
                 byte[] data = findBytes(attrs, ATTR_DATA);
                 if (peer != null && data != null) {
+                    if (!allowPrivatePeers && isBlockedPeerAddress(peer.getAddress())) {
+                        return;
+                    }
                     permittedPeers.add(peer.getAddress());
                     sendUdpViaSocks5(peer, data, data.length);
                 }
@@ -357,8 +455,12 @@ public final class LocalTurnProxyServer {
                 }
             }
             int relayPort = udpSocket.getLocalPort();
-            InetSocketAddress relayed = new InetSocketAddress(InetAddress.getByAddress(SYNTHETIC_RELAY_IP), relayPort);
-            InetSocketAddress mapped = (InetSocketAddress) tcpSocket.getRemoteSocketAddress();
+            if (sessionRelayIp == null) {
+                sessionRelayIp = randomUnicastRelayIp();
+            }
+            InetSocketAddress relayed = new InetSocketAddress(InetAddress.getByAddress(sessionRelayIp), relayPort);
+            // 使用 RFC 隐私脱敏地址 0.0.0.0:0 作为 XOR-MAPPED-ADDRESS，避免 SDP candidate 暴露 raddr 127.0.0.1
+            InetSocketAddress mapped = new InetSocketAddress(InetAddress.getByAddress(new byte[]{0, 0, 0, 0}), 0);
 
             ByteArrayOutputStream body = new ByteArrayOutputStream();
             writeXorAddressAttr(body, ATTR_XOR_RELAYED_ADDRESS, relayed, txId);
@@ -384,6 +486,10 @@ public final class LocalTurnProxyServer {
                 if (a.type == ATTR_XOR_PEER_ADDRESS) {
                     InetSocketAddress peer = decodeXorAddress(a.value, txId);
                     if (peer != null) {
+                        if (!allowPrivatePeers && isBlockedPeerAddress(peer.getAddress())) {
+                            sendError(MSG_CREATE_PERM_ERR, txId, 403, "Forbidden", authKey);
+                            return;
+                        }
                         permittedPeers.add(peer.getAddress());
                     }
                 }
@@ -396,6 +502,10 @@ public final class LocalTurnProxyServer {
             InetSocketAddress peer = findXorAddr(attrs, ATTR_XOR_PEER_ADDRESS, txId);
             if (chBytes == null || chBytes.length < 2 || peer == null) {
                 sendError(MSG_CHANNEL_BIND_ERR, txId, 400, "Bad Request", authKey);
+                return;
+            }
+            if (!allowPrivatePeers && isBlockedPeerAddress(peer.getAddress())) {
+                sendError(MSG_CHANNEL_BIND_ERR, txId, 403, "Forbidden", authKey);
                 return;
             }
             int ch = ((chBytes[0] & 0xFF) << 8) | (chBytes[1] & 0xFF);
@@ -412,6 +522,7 @@ public final class LocalTurnProxyServer {
         private void handleChannelData(int channel, byte[] payload, int actualLen) {
             InetSocketAddress peer = channelToPeer.get(channel);
             if (peer == null) return;
+            if (!allowPrivatePeers && isBlockedPeerAddress(peer.getAddress())) return;
             sendUdpViaSocks5(peer, payload, actualLen);
         }
 
@@ -491,10 +602,76 @@ public final class LocalTurnProxyServer {
             this.socks5UdpRelay = new InetSocketAddress(bndAddr, bndPort);
             this.udpSocket = ds;
 
+            // 优先经已建立的 SOCKS5 UDP 通道探测当前代理节点真实公网出口 IPv4（带 5 分钟缓存），
+            // 使 SDP typ relay IP 与 SFU 实收 UDP 源 IP 100% 一致，杜绝国家不符或 prflx 冲突。
+            String cacheKey = upstream.host + ":" + upstream.port;
+            CachedExitIp cached = exitIpCache.get(cacheKey);
+            long now = System.currentTimeMillis();
+            if (cached != null && now < cached.expireAtMs) {
+                this.sessionRelayIp = cached.ipv4;
+            } else {
+                byte[] probed = probeExitIpViaSocks5Udp(ds);
+                if (probed != null) {
+                    exitIpCache.put(cacheKey, new CachedExitIp(probed, now + EXIT_IP_CACHE_TTL_MS));
+                    this.sessionRelayIp = probed;
+                }
+            }
+
             ExecutorService exec = pool;
             if (exec != null && !exec.isShutdown()) {
                 exec.execute(this::udpReceiveLoop);
             }
+        }
+
+        private byte[] probeExitIpViaSocks5Udp(DatagramSocket ds) {
+            InetSocketAddress[] targets = stunProbeTargets;
+            if (targets == null || targets.length == 0) return null;
+            byte[] txId = new byte[12];
+            RNG.nextBytes(txId);
+            byte[] req = new byte[20];
+            req[0] = 0x00;
+            req[1] = 0x01; // STUN Binding Request
+            System.arraycopy(MAGIC_BYTES, 0, req, 4, 4);
+            System.arraycopy(txId, 0, req, 8, 12);
+            for (InetSocketAddress t : targets) {
+                if (t != null) sendUdpViaSocks5(t, req, req.length);
+            }
+            byte[] buf = new byte[1024];
+            DatagramPacket pkt = new DatagramPacket(buf, buf.length);
+            long deadline = System.currentTimeMillis() + STUN_PROBE_TIMEOUT_MS;
+            try {
+                while (System.currentTimeMillis() < deadline && !closed) {
+                    int rem = (int) Math.max(20L, deadline - System.currentTimeMillis());
+                    ds.setSoTimeout(rem);
+                    ds.receive(pkt);
+                    int n = pkt.getLength();
+                    if (n < 30 || buf[2] != 0) continue;
+                    int atyp = buf[3] & 0xFF;
+                    int dataOff;
+                    if (atyp == 0x01) dataOff = 10;
+                    else if (atyp == 0x04) dataOff = 22;
+                    else if (atyp == 0x03) dataOff = 7 + (buf[4] & 0xFF);
+                    else continue;
+                    if (n - dataOff < 20) continue;
+                    byte[] stun = Arrays.copyOfRange(buf, dataOff, n);
+                    int mt = ((stun[0] & 0xFF) << 8) | (stun[1] & 0xFF);
+                    if (mt != MSG_BINDING_OK || readInt(stun, 4) != STUN_MAGIC) continue;
+                    if (!Arrays.equals(txId, Arrays.copyOfRange(stun, 8, 20))) continue;
+                    List<StunAttr> attrs = parseAttrs(stun);
+                    InetSocketAddress mapped = findXorAddr(attrs, ATTR_XOR_MAPPED_ADDRESS, txId);
+                    if (mapped != null && mapped.getAddress() instanceof Inet4Address
+                            && !isBlockedPeerAddress(mapped.getAddress())) {
+                        return mapped.getAddress().getAddress();
+                    }
+                }
+            } catch (IOException ignored) {
+            } finally {
+                try {
+                    ds.setSoTimeout(0);
+                } catch (Exception ignored) {
+                }
+            }
+            return null;
         }
 
         private void sendUdpViaSocks5(InetSocketAddress peer, byte[] data, int len) {
