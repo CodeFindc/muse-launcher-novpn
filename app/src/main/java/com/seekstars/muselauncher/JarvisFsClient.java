@@ -1,0 +1,665 @@
+package com.seekstars.muselauncher;
+
+import android.util.Base64;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.BufferedInputStream;
+import java.io.BufferedOutputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.Authenticator;
+import java.net.HttpURLConnection;
+import java.net.InetSocketAddress;
+import java.net.PasswordAuthentication;
+import java.net.Proxy;
+import java.net.URI;
+import java.net.URL;
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
+import java.security.SecureRandom;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
+
+/**
+ * Jarvis FS 客户端（Java 版，对应 fs_client.py 与《接口文档》）：
+ * - 强制走账号代理（Fail-Closed：若配置了代理但桥接不可用则拒绝直连，防真实 IP 泄露）；
+ * - 严格仅放行 https://（与 AndroidManifest usesCleartextTraffic="false" 对齐）；
+ * - 文件名清洗覆盖主名与扩展名，防路径穿越与 multipart 头注入；
+ * - 支持流式下载到任意 OutputStream（适配 Android 10+ MediaStore/SAF）。
+ */
+public final class JarvisFsClient {
+
+    public static final String UPLOAD_PATH_PREFIX = "workspace/user/files/";
+    public static final int COPY_BUFFER = 64 * 1024;
+    public static final long DEFAULT_MAX_ATTACHMENT_BYTES = 100L * 1024L * 1024L;
+    public static final int DEFAULT_UPLOAD_ATTEMPTS = 3;
+    private static final AtomicLong SEQ = new AtomicLong(0);
+    private static final SecureRandom RAND = new SecureRandom();
+    private static final ConcurrentHashMap<String, PasswordAuthentication> PROXY_AUTH_TABLE = new ConcurrentHashMap<>();
+    private static final AtomicBoolean PROXY_AUTH_INSTALLED = new AtomicBoolean(false);
+
+    private final String baseUrl;
+    private final String jwt;
+    private final String rawProxy;
+    private final int defaultTimeoutMs;
+
+    public JarvisFsClient(String baseUrl, String jwt) {
+        this(baseUrl, jwt, null, 600_000);
+    }
+
+    public JarvisFsClient(String baseUrl, String jwt, String rawProxy) {
+        this(baseUrl, jwt, rawProxy, 600_000);
+    }
+
+    public JarvisFsClient(String baseUrl, String jwt, String rawProxy, int defaultTimeoutMs) {
+        if (baseUrl == null || !baseUrl.startsWith("https://")) {
+            throw new IllegalArgumentException("baseUrl must start with https:// (cleartext traffic is disabled)");
+        }
+        this.baseUrl = baseUrl.endsWith("/") ? baseUrl : baseUrl + "/";
+        this.jwt = jwt == null ? "" : jwt.trim();
+        this.rawProxy = rawProxy == null ? "" : rawProxy.trim();
+        this.defaultTimeoutMs = defaultTimeoutMs;
+    }
+
+    public static final class WriteResult {
+        public final boolean ok;
+        public final String path;
+        public final long bytesWritten;
+        public final String message;
+        public final String code;
+        public final int httpStatus;
+
+        public WriteResult(boolean ok, String path, long bytesWritten, String message, String code, int httpStatus) {
+            this.ok = ok;
+            this.path = path;
+            this.bytesWritten = bytesWritten;
+            this.message = message;
+            this.code = code;
+            this.httpStatus = httpStatus;
+        }
+    }
+
+    public static final class FsEntry {
+        public final String name;
+        public final String path;
+        public final boolean isDir;
+        public final long size;
+        public final String rawJson;
+
+        public FsEntry(String name, String path, boolean isDir, long size, String rawJson) {
+            this.name = name;
+            this.path = path;
+            this.isDir = isDir;
+            this.size = size;
+            this.rawJson = rawJson;
+        }
+    }
+
+    public static final class ListResult {
+        public final boolean ok;
+        public final String path;
+        public final List<FsEntry> entries;
+        public final String message;
+
+        public ListResult(boolean ok, String path, List<FsEntry> entries, String message) {
+            this.ok = ok;
+            this.path = path;
+            this.entries = entries;
+            this.message = message;
+        }
+    }
+
+    public interface ProgressCallback {
+        void onProgress(long transferredBytes, long totalBytes);
+    }
+
+    // ---------------- 路径与 URL 工具 ---------------- //
+
+    /**
+     * 清洗文件名（主名与扩展名均严格过滤，复用 AttachmentStagingHelper 规则，防止 ../ 路径穿越与 CRLF 头注入）。
+     */
+    public static String sanitizeFilename(String name) {
+        return AttachmentStagingHelper.sanitizeUploadFilename(name);
+    }
+
+    public static String makeUploadPath(String fileName, String prefix) {
+        String p = (prefix == null || prefix.isEmpty()) ? UPLOAD_PATH_PREFIX : prefix;
+        if (!p.endsWith("/")) p += "/";
+        String clean = sanitizeFilename(fileName);
+        int dot = clean.lastIndexOf('.');
+        String base = dot > 0 ? clean.substring(0, dot) : clean;
+        String ext = dot > 0 ? clean.substring(dot) : "";
+        long seq = SEQ.getAndIncrement();
+        int rand = RAND.nextInt(256);
+        return String.format(Locale.US, "%s%s_%d_%02x%s", p, base, seq, rand, ext);
+    }
+
+    /**
+     * 解析 https:// 或 wss://.../gateway/.../ws 为规范的 https://.../ 基址。
+     * 因应用启用了 usesCleartextTraffic="false"，拒绝 http:// 与 ws:// 并校验 host 非空。
+     */
+    public static String jarvisHttpBaseUrl(String gatewayUrl) {
+        if (gatewayUrl == null) return null;
+        String s = gatewayUrl.trim();
+        if (s.startsWith("https://")) {
+            try {
+                URI u = URI.create(s);
+                if (u.getHost() == null || u.getHost().trim().isEmpty()) return null;
+                return s.endsWith("/") ? s : s + "/";
+            } catch (Exception e) {
+                return null;
+            }
+        }
+        if (!s.startsWith("wss://")) {
+            return null;
+        }
+        String http = "https://" + s.substring(6);
+        try {
+            URI u = URI.create(http);
+            String host = u.getHost();
+            if (host == null || host.trim().isEmpty()) return null;
+            String path = u.getPath() == null ? "" : u.getPath();
+            if (!path.contains("/gateway")) return null;
+            path = path.replaceFirst("/gateway", "");
+            if (path.endsWith("/ws")) {
+                path = path.substring(0, path.length() - 3);
+            }
+            String port = (u.getPort() > 0) ? (":" + u.getPort()) : "";
+            String base = u.getScheme() + "://" + host + port + path;
+            return base.endsWith("/") ? base : base + "/";
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    public static String quotePath(String path) {
+        if (path == null) return "";
+        String trimmed = path.startsWith("/") ? path.substring(1) : path;
+        String[] parts = trimmed.split("/", -1);
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < parts.length; i++) {
+            if (i > 0) sb.append('/');
+            try {
+                sb.append(URLEncoder.encode(parts[i], "UTF-8").replace("+", "%20"));
+            } catch (Exception e) {
+                sb.append(parts[i]);
+            }
+        }
+        return sb.toString();
+    }
+
+    public static long uploadDeadlineMs(long size) {
+        long safeSize = Math.max(0L, size);
+        return Math.max(60_000L, 60_000L + (safeSize * 1000L) / (256L * 1024L));
+    }
+
+    // ---------------- 代理路由连接（Fail-Closed） ---------------- //
+
+    private HttpURLConnection openConnection(URL url) throws IOException {
+        if (rawProxy.isEmpty()) {
+            return (HttpURLConnection) url.openConnection();
+        }
+        String effective = ProxyHelper.resolveEffectiveProxy(rawProxy);
+        if (effective == null || effective.isEmpty()) {
+            throw new IOException("账号代理不可用，已阻止直连以防泄露真实 IP");
+        }
+        MediaDownloadHelper.ProxySpec spec = MediaDownloadHelper.parseProxy(effective);
+        if (spec == null) {
+            throw new IOException("账号代理地址无效，已阻止直连");
+        }
+        if (spec.user != null) {
+            System.setProperty("jdk.http.auth.tunneling.disabledSchemes", "");
+            String authKey = spec.host.toLowerCase(Locale.ROOT) + ":" + spec.port;
+            PROXY_AUTH_TABLE.put(authKey, new PasswordAuthentication(spec.user, spec.pass.toCharArray()));
+            if (PROXY_AUTH_INSTALLED.compareAndSet(false, true)) {
+                Authenticator.setDefault(new Authenticator() {
+                    @Override
+                    protected PasswordAuthentication getPasswordAuthentication() {
+                        if (getRequestorType() == RequestorType.PROXY && getRequestingHost() != null) {
+                            String k = getRequestingHost().toLowerCase(Locale.ROOT) + ":" + getRequestingPort();
+                            return PROXY_AUTH_TABLE.get(k);
+                        }
+                        return null;
+                    }
+                });
+            }
+        }
+        Proxy proxy = new Proxy(spec.type, InetSocketAddress.createUnresolved(spec.host, spec.port));
+        HttpURLConnection conn = (HttpURLConnection) url.openConnection(proxy);
+        if (spec.type == Proxy.Type.HTTP && spec.user != null) {
+            String cred = spec.user + ":" + spec.pass;
+            String encoded = Base64.encodeToString(cred.getBytes(StandardCharsets.UTF_8), Base64.NO_WRAP);
+            conn.setRequestProperty("Proxy-Authorization", "Basic " + encoded);
+        }
+        return conn;
+    }
+
+    // ---------------- 上传 ---------------- //
+
+    public WriteResult uploadFile(File file, String relativePath, Map<String, String> extraFormFields,
+                                  boolean overwrite, boolean optimisticForSend, String requestId,
+                                  ProgressCallback progressCallback) {
+        if (file == null || !file.exists() || !file.isFile() || file.length() <= 0) {
+            return new WriteResult(false, null, 0, "Empty or missing file", "empty_or_missing_file", 0);
+        }
+        String targetPath = (relativePath == null || relativePath.isEmpty())
+                ? makeUploadPath(file.getName(), UPLOAD_PATH_PREFIX)
+                : relativePath;
+        String rawFilename = targetPath.contains("/")
+                ? targetPath.substring(targetPath.lastIndexOf('/') + 1)
+                : file.getName();
+        String filename = sanitizeFilename(rawFilename.isEmpty() ? file.getName() : rawFilename);
+
+        long totalSize = file.length();
+        int timeoutMs = (int) Math.min(Integer.MAX_VALUE, Math.max(defaultTimeoutMs, uploadDeadlineMs(totalSize)));
+        String boundary = "----MuseJarvisBoundary" + UUID.randomUUID().toString().replace("-", "");
+
+        HttpURLConnection conn = null;
+        try {
+            URL url = new URL(baseUrl + "fs/upload");
+            conn = openConnection(url);
+            conn.setRequestMethod("POST");
+            conn.setDoOutput(true);
+            conn.setConnectTimeout(30_000);
+            conn.setReadTimeout(timeoutMs);
+            conn.setChunkedStreamingMode(COPY_BUFFER);
+            conn.setRequestProperty("Authorization", "Bearer " + jwt);
+            if (requestId != null && !requestId.isEmpty()) {
+                conn.setRequestProperty("x-request-id", requestId);
+            }
+            conn.setRequestProperty("Content-Type", "multipart/form-data; boundary=" + boundary);
+
+            try (OutputStream out = new BufferedOutputStream(conn.getOutputStream(), COPY_BUFFER)) {
+                if (extraFormFields != null) {
+                    for (Map.Entry<String, String> entry : extraFormFields.entrySet()) {
+                        writeFormField(out, boundary, entry.getKey(), entry.getValue());
+                    }
+                }
+                writeFormField(out, boundary, "path", targetPath);
+                writeFormField(out, boundary, "create_parent", "true");
+                writeFormField(out, boundary, "overwrite", overwrite ? "true" : "false");
+                if (optimisticForSend) {
+                    writeFormField(out, boundary, "optimistic_upload_for_send", "true");
+                }
+
+                String safeHeaderName = filename.replaceAll("[\"\\r\\n]", "_");
+                String fileHeader = "--" + boundary + "\r\n"
+                        + "Content-Disposition: form-data; name=\"file\"; filename=\"" + safeHeaderName + "\"\r\n"
+                        + "Content-Type: application/octet-stream\r\n\r\n";
+                out.write(fileHeader.getBytes(StandardCharsets.UTF_8));
+
+                byte[] buf = new byte[COPY_BUFFER];
+                long sent = 0;
+                try (InputStream in = new BufferedInputStream(new FileInputStream(file), COPY_BUFFER)) {
+                    int n;
+                    while ((n = in.read(buf)) != -1) {
+                        out.write(buf, 0, n);
+                        sent += n;
+                        if (progressCallback != null) {
+                            progressCallback.onProgress(sent, totalSize);
+                        }
+                    }
+                }
+                out.write(("\r\n--" + boundary + "--\r\n").getBytes(StandardCharsets.UTF_8));
+                out.flush();
+            }
+
+            int code = conn.getResponseCode();
+            String respText = readResponseText(conn, code);
+            return parseUploadResponse(code, respText);
+        } catch (Exception e) {
+            return new WriteResult(false, null, 0, e.getMessage(), "transport", 0);
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+    }
+
+    private static void writeFormField(OutputStream out, String boundary, String name, String value) throws IOException {
+        String safeName = name == null ? "" : name.replaceAll("[\"\\r\\n]", "_");
+        String part = "--" + boundary + "\r\n"
+                + "Content-Disposition: form-data; name=\"" + safeName + "\"\r\n\r\n"
+                + (value == null ? "" : value) + "\r\n";
+        out.write(part.getBytes(StandardCharsets.UTF_8));
+    }
+
+    private static WriteResult parseUploadResponse(int http, String respText) {
+        JSONObject body = null;
+        try {
+            if (respText != null && !respText.isEmpty()) {
+                body = new JSONObject(respText);
+            }
+        } catch (Exception ignored) {
+        }
+        if (http == 200 && body != null && body.optBoolean("ok", false) && !body.optString("path", "").isEmpty()) {
+            return new WriteResult(true, body.optString("path"), body.optLong("bytes_written", 0L), null, null, http);
+        }
+        String code;
+        if (http != 200) code = "http_status";
+        else if (body == null) code = "undecodable_response";
+        else if (!body.optBoolean("ok", false)) code = "ok_false";
+        else code = "missing_path";
+
+        String msg = "Jarvis /fs/upload failed: HTTP " + http;
+        if (body != null) {
+            JSONObject err = body.optJSONObject("error");
+            if (err != null && !err.optString("message", "").isEmpty()) {
+                msg += " - " + err.optString("message");
+            }
+        }
+        return new WriteResult(false, null, 0, msg, code, http);
+    }
+
+    // ---------------- 列表 / 删 / 重命名 / 下载 ---------------- //
+
+    public ListResult listDirectory(String path, List<String> extensions) {
+        String normalizedPath = (path == null || path.trim().isEmpty()) ? UPLOAD_PATH_PREFIX : path.trim();
+        try {
+            JSONObject payload = new JSONObject();
+            payload.put("path", normalizedPath);
+            JSONArray exts = new JSONArray();
+            if (extensions != null) {
+                for (String ext : extensions) exts.put(ext);
+            }
+            payload.put("extensions", exts);
+
+            HttpResp resp = postJson("fs/list", payload);
+            if (resp.code == 200 && resp.json != null && resp.json.isNull("error")) {
+                JSONArray arr = resp.json.optJSONArray("entries");
+                List<FsEntry> list = new ArrayList<>();
+                if (arr != null) {
+                    String basePrefix = normalizedPath.endsWith("/") ? normalizedPath : normalizedPath + "/";
+                    for (int i = 0; i < arr.length(); i++) {
+                        JSONObject o = arr.optJSONObject(i);
+                        if (o == null) continue;
+                        String name = o.optString("name", "");
+                        String entryPath = o.optString("path", "");
+                        if (entryPath.isEmpty() && !name.isEmpty()) {
+                            entryPath = basePrefix + name;
+                        }
+                        if (name.isEmpty() && !entryPath.isEmpty()) {
+                            int slash = entryPath.lastIndexOf('/');
+                            name = slash >= 0 ? entryPath.substring(slash + 1) : entryPath;
+                        }
+                        boolean isDir = o.optBoolean("is_dir", false)
+                                || "dir".equalsIgnoreCase(o.optString("type"))
+                                || "directory".equalsIgnoreCase(o.optString("type"));
+                        long size = o.optLong("size", o.optLong("bytes", 0L));
+                        list.add(new FsEntry(name, entryPath, isDir, size, o.toString()));
+                    }
+                }
+                return new ListResult(true, normalizedPath, list, null);
+            }
+            return new ListResult(false, normalizedPath, new ArrayList<>(), "fs/list failed: HTTP " + resp.code);
+        } catch (Exception e) {
+            return new ListResult(false, normalizedPath, new ArrayList<>(), e.getMessage());
+        }
+    }
+
+    public WriteResult deleteFile(String path, boolean recursive) {
+        try {
+            JSONObject payload = new JSONObject();
+            payload.put("path", path);
+            payload.put("recursive", recursive);
+            HttpResp resp = postJson("fs/delete", payload);
+            boolean ok = resp.code == 200 && resp.json != null && path.equals(resp.json.optString("path"));
+            return new WriteResult(ok, ok ? path : null, 0, ok ? null : "fs/delete failed: HTTP " + resp.code,
+                    ok ? null : "http_status", resp.code);
+        } catch (Exception e) {
+            return new WriteResult(false, null, 0, e.getMessage(), "transport", 0);
+        }
+    }
+
+    public WriteResult rename(String source, String destination, boolean createParent) {
+        try {
+            JSONObject payload = new JSONObject();
+            payload.put("source", source);
+            payload.put("destination", destination);
+            payload.put("create_parent", createParent);
+            HttpResp resp = postJson("fs/rename", payload);
+            boolean ok = resp.code == 200 && resp.json != null && destination.equals(resp.json.optString("destination"));
+            return new WriteResult(ok, ok ? destination : null, 0, ok ? null : "fs/rename failed: HTTP " + resp.code,
+                    ok ? null : "http_status", resp.code);
+        } catch (Exception e) {
+            return new WriteResult(false, null, 0, e.getMessage(), "transport", 0);
+        }
+    }
+
+    /**
+     * 流式下载到调用方提供的 OutputStream（供 MediaStore / SAF 使用，不发送有 416/损坏风险的 Range）。
+     */
+    public boolean downloadToStream(String remotePath, OutputStream out, ProgressCallback progressCallback) throws IOException {
+        HttpURLConnection conn = null;
+        try {
+            URL url = new URL(baseUrl + "fs/raw/" + quotePath(remotePath));
+            conn = openConnection(url);
+            conn.setRequestMethod("GET");
+            conn.setConnectTimeout(30_000);
+            conn.setReadTimeout(defaultTimeoutMs);
+            conn.setRequestProperty("Authorization", "Bearer " + jwt);
+
+            int code = conn.getResponseCode();
+            if (code != 200) {
+                return false;
+            }
+            long total = conn.getContentLengthLong();
+            try (InputStream in = new BufferedInputStream(conn.getInputStream(), COPY_BUFFER)) {
+                byte[] buf = new byte[COPY_BUFFER];
+                long received = 0L;
+                int n;
+                while ((n = in.read(buf)) != -1) {
+                    out.write(buf, 0, n);
+                    received += n;
+                    if (progressCallback != null) {
+                        progressCallback.onProgress(received, total);
+                    }
+                }
+                out.flush();
+            }
+            return true;
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+    }
+
+    /**
+     * 下载到本地文件（先写 .part 临时文件再原子替换，避免重下 416 或覆盖损坏）。
+     */
+    public boolean downloadToFile(String remotePath, File dest, ProgressCallback progressCallback) throws IOException {
+        File parent = dest.getParentFile();
+        if (parent != null && !parent.exists()) parent.mkdirs();
+        File part = new File(parent, dest.getName() + ".part." + System.currentTimeMillis());
+        boolean ok = false;
+        try (OutputStream out = new BufferedOutputStream(new FileOutputStream(part), COPY_BUFFER)) {
+            ok = downloadToStream(remotePath, out, progressCallback);
+        } catch (IOException e) {
+            if (part.exists()) part.delete();
+            throw e;
+        }
+        if (!ok) {
+            if (part.exists()) part.delete();
+            return false;
+        }
+        if (dest.exists() && !dest.delete()) {
+            if (part.exists()) part.delete();
+            return false;
+        }
+        if (!part.renameTo(dest)) {
+            if (part.exists()) part.delete();
+            return false;
+        }
+        return true;
+    }
+
+    // ---------------- 大文件重试上传 & chat.stream 帧组装 ---------------- //
+
+    public static final class AttachmentResult {
+        public final String uploadedPath;
+        public final String mimeType;
+        public final String fileName;
+        public final long byteLen;
+
+        public AttachmentResult(String uploadedPath, String mimeType, String fileName, long byteLen) {
+            this.uploadedPath = uploadedPath;
+            this.mimeType = mimeType;
+            this.fileName = fileName;
+            this.byteLen = byteLen;
+        }
+    }
+
+    public AttachmentResult uploadAttachmentWithRetry(File file, String displayName, String mimeType,
+                                                      int attempts, long maxBytes, boolean optimistic,
+                                                      ProgressCallback progressCallback) {
+        if (file == null || !file.exists() || !file.isFile()) return null;
+        long size = file.length();
+        if (size <= 0 || size > maxBytes) return null;
+
+        String name = (displayName != null && !displayName.isEmpty()) ? displayName : file.getName();
+        String mime = (mimeType != null && !mimeType.isEmpty()) ? mimeType : "application/octet-stream";
+
+        for (int attempt = 1; attempt <= Math.max(1, attempts); attempt++) {
+            String freshPath = makeUploadPath(name, UPLOAD_PATH_PREFIX);
+            WriteResult wr = uploadFile(file, freshPath, null, true, optimistic, null, progressCallback);
+            if (wr.ok && wr.path != null) {
+                long written = wr.bytesWritten > 0 ? wr.bytesWritten : size;
+                return new AttachmentResult(wr.path, mime, name, written);
+            }
+            if (attempt < attempts) {
+                try {
+                    Thread.sleep(400L * attempt);
+                } catch (InterruptedException ignored) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
+            }
+        }
+        return null;
+    }
+
+    public static String buildChatStreamFrame(String text, List<AttachmentResult> attachments,
+                                              String requestId, String sessionId) {
+        return buildChatStreamFrame(text, attachments, requestId, sessionId, null);
+    }
+
+    public static String buildChatStreamFrame(String text, List<AttachmentResult> attachments,
+                                              String requestId, String sessionId, String acceptLanguage) {
+        try {
+            JSONArray items = new JSONArray();
+            if (attachments != null) {
+                for (AttachmentResult att : attachments) {
+                    JSONObject item = new JSONObject();
+                    item.put("type", "file_ref");
+                    if (att.mimeType != null && !att.mimeType.isEmpty()) {
+                        item.put("mime_type", att.mimeType);
+                    }
+                    item.put("path", att.uploadedPath);
+                    if (att.fileName != null && !att.fileName.isEmpty()) {
+                        item.put("filename", att.fileName);
+                    }
+                    items.put(item);
+                }
+            }
+            if (text != null && !text.isEmpty()) {
+                JSONObject txt = new JSONObject();
+                txt.put("type", "text");
+                txt.put("text", text);
+                items.put(txt);
+            }
+
+            JSONObject params = new JSONObject();
+            params.put("message", text == null ? "" : text);
+            if (sessionId != null && !sessionId.isEmpty()) {
+                JSONObject meta = new JSONObject();
+                meta.put("mobile_app_session_id", sessionId);
+                params.put("metadata", meta);
+            }
+            if (items.length() > 0) {
+                params.put("items", items);
+            }
+
+            String lang = (acceptLanguage != null && !acceptLanguage.trim().isEmpty())
+                    ? acceptLanguage.trim()
+                    : Locale.getDefault().toLanguageTag();
+            if (lang == null || lang.isEmpty()) lang = "zh-CN";
+
+            JSONObject env = new JSONObject();
+            env.put("type", "req");
+            env.put("id", (requestId != null && !requestId.isEmpty()) ? requestId : UUID.randomUUID().toString());
+            env.put("method", "chat.stream");
+            env.put("accept_language", lang);
+            env.put("params", params);
+            return env.toString(2);
+        } catch (Exception e) {
+            return "{}";
+        }
+    }
+
+    // ---------------- 内部 HTTP 辅助 ---------------- //
+
+    private static final class HttpResp {
+        final int code;
+        final JSONObject json;
+
+        HttpResp(int code, JSONObject json) {
+            this.code = code;
+            this.json = json;
+        }
+    }
+
+    private HttpResp postJson(String endpoint, JSONObject payload) throws IOException {
+        HttpURLConnection conn = null;
+        try {
+            URL url = new URL(baseUrl + endpoint);
+            conn = openConnection(url);
+            conn.setRequestMethod("POST");
+            conn.setDoOutput(true);
+            conn.setConnectTimeout(30_000);
+            conn.setReadTimeout(defaultTimeoutMs);
+            conn.setRequestProperty("Authorization", "Bearer " + jwt);
+            conn.setRequestProperty("Content-Type", "application/json; charset=utf-8");
+
+            byte[] bodyBytes = payload.toString().getBytes(StandardCharsets.UTF_8);
+            conn.setFixedLengthStreamingMode(bodyBytes.length);
+            try (OutputStream out = conn.getOutputStream()) {
+                out.write(bodyBytes);
+            }
+
+            int code = conn.getResponseCode();
+            String text = readResponseText(conn, code);
+            JSONObject json = null;
+            try {
+                if (text != null && !text.isEmpty()) json = new JSONObject(text);
+            } catch (Exception ignored) {
+            }
+            return new HttpResp(code, json);
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+    }
+
+    private static String readResponseText(HttpURLConnection conn, int code) throws IOException {
+        InputStream stream = (code >= 200 && code < 400) ? conn.getInputStream() : conn.getErrorStream();
+        if (stream == null) return "";
+        try (InputStream in = new BufferedInputStream(stream);
+             ByteArrayOutputStream bos = new ByteArrayOutputStream()) {
+            byte[] buf = new byte[8192];
+            int n;
+            while ((n = in.read(buf)) != -1) {
+                bos.write(buf, 0, n);
+            }
+            return bos.toString(StandardCharsets.UTF_8.name());
+        }
+    }
+}

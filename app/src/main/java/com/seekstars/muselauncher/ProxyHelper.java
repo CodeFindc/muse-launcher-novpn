@@ -287,7 +287,8 @@ public class ProxyHelper {
         }
         String lower = p.toLowerCase();
         if (lower.startsWith("http://") || lower.startsWith("https://")
-                || lower.startsWith("socks5://") || lower.startsWith("socks4://")) {
+                || lower.startsWith("socks5://") || lower.startsWith("socks5h://")
+                || lower.startsWith("socks4://")) {
             return p;
         }
         return "http://" + p;

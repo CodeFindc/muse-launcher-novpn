@@ -337,6 +337,9 @@ public class MainActivity extends AppCompatActivity {
     /** 闲置 30 秒自动回收下载工作线程，不下载时零后台线程常驻 */
     private final ExecutorService downloadExecutor = new ThreadPoolExecutor(
             0, 1, 30L, TimeUnit.SECONDS, new LinkedBlockingQueue<>());
+    /** 独立附件流式暂存执行器，避免大文件下载期间阻塞选图上传 */
+    private final ExecutorService uploadStageExecutor = new ThreadPoolExecutor(
+            0, 1, 30L, TimeUnit.SECONDS, new LinkedBlockingQueue<>());
     /** 专用于 WebMessageListener JSON 解析与消息分发的单线程 FIFO 执行器（闲置 30 秒回收，杜绝主线程解析大块 Base64 掉帧） */
     private final ExecutorService bridgeExecutor = new ThreadPoolExecutor(
             0, 1, 30L, TimeUnit.SECONDS, new LinkedBlockingQueue<>());
@@ -544,6 +547,16 @@ public class MainActivity extends AppCompatActivity {
                 } else {
                     openLastDownloadedMedia();
                 }
+            });
+        }
+        if (btnGlobalSettings != null) {
+            btnGlobalSettings.setOnLongClickListener(v -> {
+                Intent fmIntent = new Intent(this, FileManagerActivity.class);
+                if (store != null) {
+                    fmIntent.putExtra(FileManagerActivity.EXTRA_ACCOUNT_ID, store.getCurrentId());
+                }
+                startActivity(fmIntent);
+                return true;
             });
         }
         // 启动时异步清理过期拍照缓存与旧版安装包，避免缓存目录膨胀
@@ -2615,7 +2628,7 @@ public class MainActivity extends AppCompatActivity {
         AtomicBoolean cancel = new AtomicBoolean(false);
         activeUploadStageCancel = cancel;
         final Context appCtx = getApplicationContext();
-        downloadExecutor.execute(() -> {
+        uploadStageExecutor.execute(() -> {
             List<Uri> stagedUris = new ArrayList<>(rawUris.length);
             int tooLargeCount = 0;
             int emptyCount = 0;
@@ -3194,6 +3207,7 @@ public class MainActivity extends AppCompatActivity {
         AttachmentStagingHelper.wipeAllStagingFiles(getCacheDir());
         LocalTurnProxyServer.getInstance().stop();
         bridgeExecutor.shutdownNow();
+        uploadStageExecutor.shutdownNow();
         downloadExecutor.shutdownNow();
         super.onDestroy();
     }
@@ -5439,6 +5453,10 @@ public class MainActivity extends AppCompatActivity {
         wrap.addView(dot, dlp);
 
         row.setOnClickListener(v -> onRailAccountTap(a.id));
+        row.setOnLongClickListener(v -> {
+            showAccountToolboxMenu(a);
+            return true;
+        });
         return row;
     }
 
@@ -5688,7 +5706,13 @@ public class MainActivity extends AppCompatActivity {
         // 常规态
         row.setBackground(ContextCompat.getDrawable(tc, a.id == store.getCurrentId()
                 ? R.drawable.bg_row_active : R.drawable.bg_row));
-        row.addView(makeTile(tc, a, dp(40), 20f));
+        View avatarTile = makeTile(tc, a, dp(40), 20f);
+        avatarTile.setOnClickListener(v -> switchTo(a.id, true));
+        avatarTile.setOnLongClickListener(v -> {
+            showAccountToolboxMenu(a);
+            return true;
+        });
+        row.addView(avatarTile);
 
         LinearLayout info = new LinearLayout(this);
         info.setOrientation(LinearLayout.VERTICAL);
@@ -5741,6 +5765,93 @@ public class MainActivity extends AppCompatActivity {
 
         row.setOnClickListener(v -> switchTo(a.id, true));
         return row;
+    }
+
+    private void showAccountToolboxMenu(Account a) {
+        AccountToolboxHelper.showToolboxMenu(this, a, new AccountToolboxHelper.HostBridge() {
+            @Override
+            public WebView getWebView(long accountId) {
+                return webViews.get(accountId);
+            }
+
+            @Override
+            public List<Account> getAllAccounts() {
+                return store.all();
+            }
+
+            @Override
+            public void switchToAccount(long accountId) {
+                switchTo(accountId, true);
+            }
+
+            @Override
+            public void configureIsolatedWebView(WebView wv, Account account) {
+                if (wv == null || account == null) return;
+                if (WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) {
+                    try {
+                        WebViewCompat.setProfile(wv, profileName(account.id));
+                    } catch (Throwable ignored) {
+                    }
+                }
+                WebSettings s = wv.getSettings();
+                if (WebViewFeature.isFeatureSupported(WebViewFeature.REQUESTED_WITH_HEADER_ALLOW_LIST)) {
+                    try {
+                        WebSettingsCompat.setRequestedWithHeaderOriginAllowList(s, java.util.Collections.emptySet());
+                    } catch (Throwable ignored) {
+                    }
+                }
+                String ua = s.getUserAgentString();
+                if (ua != null) {
+                    String chromeUa = ua.replace("; wv", "").replaceAll("\\s*Version/[\\d.]+", "");
+                    s.setUserAgentString(chromeUa);
+                }
+                boolean fpOn = store != null && store.isFingerprintIsolationEnabled();
+                if (fpOn && (account.fpSeed == null || account.fpSeed.trim().isEmpty())) {
+                    account.fpSeed = FingerprintProfile.generateSeed();
+                    store.save();
+                }
+                String hostGpu = FingerprintProfile.detectHostGpuFamily(
+                        android.os.Build.HARDWARE + " " + android.os.Build.BOARD);
+                FingerprintProfile fpProfile = FingerprintProfile.resolve(
+                        account.id, account.fpSeed, ua, account.fpTimezone, account.fpLanguage,
+                        fpOn, hostGpu, account.fpDeviceModel);
+                if (fpOn) {
+                    s.setUserAgentString(fpProfile.userAgent);
+                }
+                applyUserAgentMetadata(s, fpProfile, fpOn);
+                boolean hasAccountProxy = account.proxy != null && !account.proxy.trim().isEmpty();
+                boolean blockWebRtcLeak = hasAccountProxy || fpOn;
+                int turnPort = 0;
+                String turnUser = "";
+                String turnPass = "";
+                if (ProxyHelper.supportsSocks5Udp(account.proxy)) {
+                    LocalTurnProxyServer turnSrv = ensureLocalTurnServer();
+                    turnPort = turnSrv.ensureStarted();
+                    if (turnPort > 0) {
+                        turnUser = turnSrv.usernameForAccount(account.id);
+                        turnPass = turnSrv.getPassword();
+                    }
+                }
+                boolean hasPlainHttpProxy = hasAccountProxy && turnPort <= 0;
+                String fpInitScript = FingerprintProfile.buildDocumentStartScript(
+                        fpProfile, blockWebRtcLeak, turnPort, turnUser, turnPass, hasPlainHttpProxy);
+                if (!fpInitScript.isEmpty() && WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+                    try {
+                        WebViewCompat.addDocumentStartJavaScript(wv, fpInitScript, java.util.Collections.singleton("*"));
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
+
+            @Override
+            public void ensureAccountProxy(Account account, ProxyHelper.ApplyCallback callback) {
+                if (account == null) {
+                    if (callback != null) callback.onDone(false, "无效账号");
+                    return;
+                }
+                ProxyHelper.applyForAccount(account.id, account.proxy, callback);
+            }
+        });
     }
 
     /** 抽屉账号列表的拖动落点处理（跳过非独立账号行，兼容联合工作组卡片）。 */

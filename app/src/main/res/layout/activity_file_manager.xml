@@ -1,0 +1,189 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/rootFm"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:orientation="vertical"
+    android:fitsSystemWindows="true"
+    android:background="#121418"
+    android:padding="12dp">
+
+    <!-- 顶部标题栏 -->
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="horizontal"
+        android:gravity="center_vertical"
+        android:paddingBottom="8dp">
+
+        <Button
+            android:id="@+id/btnFmBack"
+            android:layout_width="wrap_content"
+            android:layout_height="38dp"
+            android:text="返回"
+            android:textSize="13sp"
+            android:backgroundTint="#252A34"
+            android:textColor="#FFFFFF" />
+
+        <TextView
+            android:id="@+id/tvFmTitle"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:paddingStart="12dp"
+            android:paddingEnd="8dp"
+            android:text="Jarvis 文件管理"
+            android:textColor="#F3F4F6"
+            android:textSize="16sp"
+            android:textStyle="bold"
+            android:maxLines="1"
+            android:ellipsize="end" />
+
+        <Button
+            android:id="@+id/btnFmConfigToggle"
+            android:layout_width="wrap_content"
+            android:layout_height="38dp"
+            android:text="账号凭据"
+            android:textSize="13sp"
+            android:backgroundTint="#252A34"
+            android:textColor="#93C5FD" />
+    </LinearLayout>
+
+    <!-- 可折叠凭据配置区 -->
+    <LinearLayout
+        android:id="@+id/layoutFmConfig"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="vertical"
+        android:background="#1B1F27"
+        android:padding="10dp"
+        android:layout_marginBottom="8dp"
+        android:visibility="gone">
+
+        <EditText
+            android:id="@+id/etFmBaseUrl"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:hint="https://... 或 wss://.../gateway/.../ws"
+            android:textColor="#F3F4F6"
+            android:textColorHint="#6B7280"
+            android:textSize="13sp"
+            android:singleLine="true"
+            android:backgroundTint="#374151" />
+
+        <EditText
+            android:id="@+id/etFmJwt"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:hint="VM_JWT（不带 Bearer 前缀，按账号 Keystore 加密存储）"
+            android:inputType="textPassword"
+            android:textColor="#F3F4F6"
+            android:textColorHint="#6B7280"
+            android:textSize="13sp"
+            android:singleLine="true"
+            android:backgroundTint="#374151" />
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="horizontal"
+            android:layout_marginTop="8dp"
+            android:gravity="end">
+
+            <Button
+                android:id="@+id/btnFmSaveConfig"
+                android:layout_width="wrap_content"
+                android:layout_height="36dp"
+                android:text="加密保存并连接"
+                android:textSize="13sp"
+                android:backgroundTint="#2563EB"
+                android:textColor="#FFFFFF" />
+        </LinearLayout>
+    </LinearLayout>
+
+    <!-- 路径与操作栏 -->
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="horizontal"
+        android:gravity="center_vertical"
+        android:layout_marginBottom="6dp">
+
+        <Button
+            android:id="@+id/btnFmUp"
+            android:layout_width="48dp"
+            android:layout_height="38dp"
+            android:text=".."
+            android:textSize="14sp"
+            android:backgroundTint="#252A34"
+            android:textColor="#E5E7EB" />
+
+        <EditText
+            android:id="@+id/etFmPath"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:layout_marginStart="6dp"
+            android:layout_marginEnd="6dp"
+            android:text="workspace/user/files"
+            android:textColor="#E5E7EB"
+            android:textSize="13sp"
+            android:singleLine="true"
+            android:backgroundTint="#374151" />
+
+        <Button
+            android:id="@+id/btnFmRefresh"
+            android:layout_width="wrap_content"
+            android:layout_height="38dp"
+            android:text="刷新"
+            android:textSize="13sp"
+            android:backgroundTint="#252A34"
+            android:textColor="#E5E7EB" />
+    </LinearLayout>
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="horizontal"
+        android:gravity="center_vertical"
+        android:layout_marginBottom="8dp">
+
+        <Button
+            android:id="@+id/btnFmUpload"
+            android:layout_width="0dp"
+            android:layout_height="40dp"
+            android:layout_weight="1"
+            android:text="选择文件上传（支持多选）"
+            android:textSize="14sp"
+            android:backgroundTint="#10B981"
+            android:textColor="#FFFFFF" />
+    </LinearLayout>
+
+    <ProgressBar
+        android:id="@+id/pbFmProgress"
+        style="?android:attr/progressBarStyleHorizontal"
+        android:layout_width="match_parent"
+        android:layout_height="6dp"
+        android:max="100"
+        android:visibility="gone"
+        android:layout_marginBottom="4dp" />
+
+    <TextView
+        android:id="@+id/tvFmStatus"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:text="请先配置账号凭据或点击刷新"
+        android:textColor="#9CA3AF"
+        android:textSize="12sp"
+        android:paddingBottom="6dp" />
+
+    <ListView
+        android:id="@+id/lvFmEntries"
+        android:layout_width="match_parent"
+        android:layout_height="0dp"
+        android:layout_weight="1"
+        android:divider="#252A34"
+        android:dividerHeight="1dp" />
+
+</LinearLayout>

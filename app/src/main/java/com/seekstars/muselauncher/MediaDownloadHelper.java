@@ -584,7 +584,8 @@ public final class MediaDownloadHelper {
             int port = uri.getPort();
             if (host == null || host.isEmpty() || port <= 0) return null;
             Proxy.Type type;
-            if ("socks5".equals(scheme) || "socks4".equals(scheme) || "socks".equals(scheme)) {
+            if ("socks5".equals(scheme) || "socks5h".equals(scheme)
+                    || "socks4".equals(scheme) || "socks".equals(scheme)) {
                 type = Proxy.Type.SOCKS;
             } else if ("http".equals(scheme)) {
                 type = Proxy.Type.HTTP;
