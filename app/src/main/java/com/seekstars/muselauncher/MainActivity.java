@@ -2069,6 +2069,7 @@ public class MainActivity extends AppCompatActivity {
                 }
                 if (MuseUrlHelper.isMusePage(url)) {
                     view.evaluateJavascript(ThemeCookieHelper.buildDomThemeSyncScript(darkTheme), null);
+                    view.evaluateJavascript(JarvisSessionStore.buildAutoCaptureScript(), null);
                     if (autoApproveLevel > AutoApproveHelper.LEVEL_OFF) {
                         view.evaluateJavascript(AutoApproveHelper.buildSyncScript(autoApproveLevel), null);
                     }
