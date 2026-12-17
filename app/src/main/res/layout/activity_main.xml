@@ -141,6 +141,23 @@
                         android:paddingBottom="2dp" />
                 </ScrollView>
 
+                <!-- 一键直传 / Jarvis 文件管理 -->
+                <FrameLayout
+                    android:layout_width="48dp"
+                    android:layout_height="48dp"
+                    android:layout_gravity="center_horizontal">
+
+                    <ImageButton
+                        android:id="@+id/btnRailQuickUpload"
+                        android:layout_width="40dp"
+                        android:layout_height="40dp"
+                        android:layout_gravity="center"
+                        android:background="@drawable/bg_rail_btn"
+                        android:contentDescription="一键直传文件"
+                        android:src="@drawable/ic_quick_upload"
+                        app:tint="@color/icon_primary" />
+                </FrameLayout>
+
                 <!-- 日夜模式切换 -->
                 <FrameLayout
                     android:layout_width="48dp"

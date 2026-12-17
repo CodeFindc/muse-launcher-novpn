@@ -164,6 +164,7 @@ public class MainActivity extends AppCompatActivity {
     private View edgeSwipe;
     private View mainContentArea;
     private ImageButton btnRailExpand;
+    private ImageButton btnRailQuickUpload;
     private ImageButton btnThemeToggle;
     private ImageButton btnFullscreen;
     private ImageButton btnRailAdd;
@@ -461,6 +462,7 @@ public class MainActivity extends AppCompatActivity {
         edgeSwipe = findViewById(R.id.edgeSwipe);
         mainContentArea = findViewById(R.id.mainContentArea);
         btnRailExpand = findViewById(R.id.btnRailExpand);
+        btnRailQuickUpload = findViewById(R.id.btnRailQuickUpload);
         btnThemeToggle = findViewById(R.id.btnThemeToggle);
         btnFullscreen = findViewById(R.id.btnFullscreen);
         btnRailAdd = findViewById(R.id.btnRailAdd);
@@ -610,6 +612,24 @@ public class MainActivity extends AppCompatActivity {
 
         btnRailExpand.setOnClickListener(v -> drawerLayout.openDrawer(drawerContent));
         btnCollapse.setOnClickListener(v -> drawerLayout.closeDrawer(drawerContent));
+        if (btnRailQuickUpload != null) {
+            btnRailQuickUpload.setOnClickListener(v -> {
+                Intent fmIntent = new Intent(this, FileManagerActivity.class);
+                if (store != null) {
+                    fmIntent.putExtra(FileManagerActivity.EXTRA_ACCOUNT_ID, store.getCurrentId());
+                }
+                fmIntent.putExtra(FileManagerActivity.EXTRA_AUTO_PICK_UPLOAD, true);
+                startActivity(fmIntent);
+            });
+            btnRailQuickUpload.setOnLongClickListener(v -> {
+                Intent fmIntent = new Intent(this, FileManagerActivity.class);
+                if (store != null) {
+                    fmIntent.putExtra(FileManagerActivity.EXTRA_ACCOUNT_ID, store.getCurrentId());
+                }
+                startActivity(fmIntent);
+                return true;
+            });
+        }
         btnThemeToggle.setOnClickListener(v -> setDarkTheme(!darkTheme, true));
         btnDrawerThemeToggle.setOnClickListener(v -> setDarkTheme(!darkTheme, true));
         btnRailAdd.setOnClickListener(v -> addAccount());
@@ -1588,6 +1608,10 @@ public class MainActivity extends AppCompatActivity {
             btnRailExpand.setBackground(ContextCompat.getDrawable(tc, R.drawable.bg_rail_btn));
             btnRailExpand.setImageTintList(iconPrimaryTint);
         }
+        if (btnRailQuickUpload != null) {
+            btnRailQuickUpload.setBackground(ContextCompat.getDrawable(tc, R.drawable.bg_rail_btn));
+            btnRailQuickUpload.setImageTintList(iconPrimaryTint);
+        }
         if (btnThemeToggle != null) {
             btnThemeToggle.setImageResource(toggleIcon);
             btnThemeToggle.setContentDescription(toggleCd);
@@ -1955,6 +1979,22 @@ public class MainActivity extends AppCompatActivity {
             } catch (Throwable ignored) {
             }
         }
+        // 自动捕获当前账号的 Jarvis Base URL 与 VM_JWT（fetch / XHR / WebSocket），免手动填凭据
+        final long captureAccountId = a.id;
+        final Context captureAppCtx = getApplicationContext();
+        wv.addJavascriptInterface(new Object() {
+            @android.webkit.JavascriptInterface
+            public void onCaptured(String url, String authHeader) {
+                JarvisSessionStore.captureFromJsHook(captureAppCtx, captureAccountId, url, authHeader);
+            }
+        }, "__museJarvisBridge");
+        if (hasDocStartApi) {
+            try {
+                WebViewCompat.addDocumentStartJavaScript(
+                        wv, JarvisSessionStore.buildAutoCaptureScript(), java.util.Collections.singleton("*"));
+            } catch (Throwable ignored) {
+            }
+        }
 
         wv.setWebViewClient(new WebViewClient() {
             @Override
@@ -2081,6 +2121,10 @@ public class MainActivity extends AppCompatActivity {
 
             @Override
             public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
+                if (request != null && request.getUrl() != null) {
+                    JarvisSessionStore.captureFromNativeRequest(
+                            captureAppCtx, captureAccountId, request.getUrl().toString(), request.getRequestHeaders());
+                }
                 WebResourceResponse handoffResp = tryServeVirtualHandoffMedia(request);
                 if (handoffResp != null) return handoffResp;
                 return super.shouldInterceptRequest(view, request);
@@ -2526,6 +2570,10 @@ public class MainActivity extends AppCompatActivity {
         child.setWebViewClient(new WebViewClient() {
             @Override
             public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
+                if (request != null && request.getUrl() != null) {
+                    JarvisSessionStore.captureFromNativeRequest(
+                            getApplicationContext(), accountId, request.getUrl().toString(), request.getRequestHeaders());
+                }
                 WebResourceResponse handoffResp = tryServeVirtualHandoffMedia(request);
                 if (handoffResp != null) return handoffResp;
                 return super.shouldInterceptRequest(view, request);

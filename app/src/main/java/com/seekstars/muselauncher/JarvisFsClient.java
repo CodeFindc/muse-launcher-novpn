@@ -249,33 +249,64 @@ public final class JarvisFsClient {
 
     // ---------------- 上传 ---------------- //
 
-    public WriteResult uploadFile(File file, String relativePath, Map<String, String> extraFormFields,
-                                  boolean overwrite, boolean optimisticForSend, String requestId,
-                                  ProgressCallback progressCallback) {
-        if (file == null || !file.exists() || !file.isFile() || file.length() <= 0) {
-            return new WriteResult(false, null, 0, "Empty or missing file", "empty_or_missing_file", 0);
+    /**
+     * 零拷贝流式上传（直接从 ContentResolver InputStream 推向网关，免写 cacheDir 临时文件）：
+     * - 已知 contentLength > 0 时精确计算 multipart 总字节并使用 setFixedLengthStreamingMode，兼容性与速度最优；
+     * - 未知长度时自动回退 setChunkedStreamingMode(64 KiB)。
+     */
+    public WriteResult uploadStream(InputStream sourceStream, long contentLength, String originalFileName,
+                                    String relativePath, Map<String, String> extraFormFields,
+                                    boolean overwrite, boolean optimisticForSend, String requestId,
+                                    ProgressCallback progressCallback) {
+        if (sourceStream == null) {
+            return new WriteResult(false, null, 0, "Empty or missing stream", "empty_or_missing_file", 0);
         }
+        String fallbackName = (originalFileName != null && !originalFileName.isEmpty()) ? originalFileName : "upload";
         String targetPath = (relativePath == null || relativePath.isEmpty())
-                ? makeUploadPath(file.getName(), UPLOAD_PATH_PREFIX)
+                ? makeUploadPath(fallbackName, UPLOAD_PATH_PREFIX)
                 : relativePath;
         String rawFilename = targetPath.contains("/")
                 ? targetPath.substring(targetPath.lastIndexOf('/') + 1)
-                : file.getName();
-        String filename = sanitizeFilename(rawFilename.isEmpty() ? file.getName() : rawFilename);
+                : fallbackName;
+        String filename = sanitizeFilename(rawFilename.isEmpty() ? fallbackName : rawFilename);
 
-        long totalSize = file.length();
-        int timeoutMs = (int) Math.min(Integer.MAX_VALUE, Math.max(defaultTimeoutMs, uploadDeadlineMs(totalSize)));
+        long knownSize = Math.max(0L, contentLength);
+        int timeoutMs = (int) Math.min(Integer.MAX_VALUE, Math.max(defaultTimeoutMs, uploadDeadlineMs(knownSize)));
         String boundary = "----MuseJarvisBoundary" + UUID.randomUUID().toString().replace("-", "");
 
         HttpURLConnection conn = null;
         try {
+            ByteArrayOutputStream prefixBuf = new ByteArrayOutputStream(512);
+            if (extraFormFields != null) {
+                for (Map.Entry<String, String> entry : extraFormFields.entrySet()) {
+                    writeFormField(prefixBuf, boundary, entry.getKey(), entry.getValue());
+                }
+            }
+            writeFormField(prefixBuf, boundary, "path", targetPath);
+            writeFormField(prefixBuf, boundary, "create_parent", "true");
+            writeFormField(prefixBuf, boundary, "overwrite", overwrite ? "true" : "false");
+            if (optimisticForSend) {
+                writeFormField(prefixBuf, boundary, "optimistic_upload_for_send", "true");
+            }
+            String safeHeaderName = filename.replaceAll("[\"\\r\\n]", "_");
+            String fileHeader = "--" + boundary + "\r\n"
+                    + "Content-Disposition: form-data; name=\"file\"; filename=\"" + safeHeaderName + "\"\r\n"
+                    + "Content-Type: application/octet-stream\r\n\r\n";
+            prefixBuf.write(fileHeader.getBytes(StandardCharsets.UTF_8));
+            byte[] prefixBytes = prefixBuf.toByteArray();
+            byte[] suffixBytes = ("\r\n--" + boundary + "--\r\n").getBytes(StandardCharsets.UTF_8);
+
             URL url = new URL(baseUrl + "fs/upload");
             conn = openConnection(url);
             conn.setRequestMethod("POST");
             conn.setDoOutput(true);
             conn.setConnectTimeout(30_000);
             conn.setReadTimeout(timeoutMs);
-            conn.setChunkedStreamingMode(COPY_BUFFER);
+            if (contentLength > 0) {
+                conn.setFixedLengthStreamingMode(prefixBytes.length + contentLength + suffixBytes.length);
+            } else {
+                conn.setChunkedStreamingMode(COPY_BUFFER);
+            }
             conn.setRequestProperty("Authorization", "Bearer " + jwt);
             if (requestId != null && !requestId.isEmpty()) {
                 conn.setRequestProperty("x-request-id", requestId);
@@ -283,37 +314,18 @@ public final class JarvisFsClient {
             conn.setRequestProperty("Content-Type", "multipart/form-data; boundary=" + boundary);
 
             try (OutputStream out = new BufferedOutputStream(conn.getOutputStream(), COPY_BUFFER)) {
-                if (extraFormFields != null) {
-                    for (Map.Entry<String, String> entry : extraFormFields.entrySet()) {
-                        writeFormField(out, boundary, entry.getKey(), entry.getValue());
-                    }
-                }
-                writeFormField(out, boundary, "path", targetPath);
-                writeFormField(out, boundary, "create_parent", "true");
-                writeFormField(out, boundary, "overwrite", overwrite ? "true" : "false");
-                if (optimisticForSend) {
-                    writeFormField(out, boundary, "optimistic_upload_for_send", "true");
-                }
-
-                String safeHeaderName = filename.replaceAll("[\"\\r\\n]", "_");
-                String fileHeader = "--" + boundary + "\r\n"
-                        + "Content-Disposition: form-data; name=\"file\"; filename=\"" + safeHeaderName + "\"\r\n"
-                        + "Content-Type: application/octet-stream\r\n\r\n";
-                out.write(fileHeader.getBytes(StandardCharsets.UTF_8));
-
+                out.write(prefixBytes);
                 byte[] buf = new byte[COPY_BUFFER];
                 long sent = 0;
-                try (InputStream in = new BufferedInputStream(new FileInputStream(file), COPY_BUFFER)) {
-                    int n;
-                    while ((n = in.read(buf)) != -1) {
-                        out.write(buf, 0, n);
-                        sent += n;
-                        if (progressCallback != null) {
-                            progressCallback.onProgress(sent, totalSize);
-                        }
+                int n;
+                while ((n = sourceStream.read(buf)) != -1) {
+                    out.write(buf, 0, n);
+                    sent += n;
+                    if (progressCallback != null) {
+                        progressCallback.onProgress(sent, contentLength);
                     }
                 }
-                out.write(("\r\n--" + boundary + "--\r\n").getBytes(StandardCharsets.UTF_8));
+                out.write(suffixBytes);
                 out.flush();
             }
 
@@ -324,6 +336,20 @@ public final class JarvisFsClient {
             return new WriteResult(false, null, 0, e.getMessage(), "transport", 0);
         } finally {
             if (conn != null) conn.disconnect();
+        }
+    }
+
+    public WriteResult uploadFile(File file, String relativePath, Map<String, String> extraFormFields,
+                                  boolean overwrite, boolean optimisticForSend, String requestId,
+                                  ProgressCallback progressCallback) {
+        if (file == null || !file.exists() || !file.isFile() || file.length() <= 0) {
+            return new WriteResult(false, null, 0, "Empty or missing file", "empty_or_missing_file", 0);
+        }
+        try (InputStream in = new BufferedInputStream(new FileInputStream(file), COPY_BUFFER)) {
+            return uploadStream(in, file.length(), file.getName(), relativePath,
+                    extraFormFields, overwrite, optimisticForSend, requestId, progressCallback);
+        } catch (Exception e) {
+            return new WriteResult(false, null, 0, e.getMessage(), "transport", 0);
         }
     }
 
