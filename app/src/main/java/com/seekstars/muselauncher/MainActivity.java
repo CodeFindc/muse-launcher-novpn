@@ -1984,8 +1984,35 @@ public class MainActivity extends AppCompatActivity {
         final Context captureAppCtx = getApplicationContext();
         wv.addJavascriptInterface(new Object() {
             @android.webkit.JavascriptInterface
-            public void onCaptured(String url, String authHeader) {
-                JarvisSessionStore.captureFromJsHook(captureAppCtx, captureAccountId, url, authHeader);
+            public void onCaptured(String url, String authHeader, String dirPath) {
+                JarvisSessionStore.captureFromJsHook(captureAppCtx, captureAccountId, url, authHeader, dirPath);
+            }
+
+            @android.webkit.JavascriptInterface
+            public void openSystemFilesUpload(String dirPath) {
+                mainHandler.post(() -> {
+                    if (isFinishing() || isDestroyed()) return;
+                    Intent fmIntent = new Intent(MainActivity.this, FileManagerActivity.class);
+                    fmIntent.putExtra(FileManagerActivity.EXTRA_ACCOUNT_ID, captureAccountId);
+                    fmIntent.putExtra(FileManagerActivity.EXTRA_AUTO_PICK_UPLOAD, true);
+                    if (dirPath != null && !dirPath.trim().isEmpty()) {
+                        fmIntent.putExtra(FileManagerActivity.EXTRA_INITIAL_PATH, dirPath.trim());
+                    }
+                    startActivity(fmIntent);
+                });
+            }
+
+            @android.webkit.JavascriptInterface
+            public void openSystemFilesManager(String dirPath) {
+                mainHandler.post(() -> {
+                    if (isFinishing() || isDestroyed()) return;
+                    Intent fmIntent = new Intent(MainActivity.this, FileManagerActivity.class);
+                    fmIntent.putExtra(FileManagerActivity.EXTRA_ACCOUNT_ID, captureAccountId);
+                    if (dirPath != null && !dirPath.trim().isEmpty()) {
+                        fmIntent.putExtra(FileManagerActivity.EXTRA_INITIAL_PATH, dirPath.trim());
+                    }
+                    startActivity(fmIntent);
+                });
             }
         }, "__museJarvisBridge");
         if (hasDocStartApi) {

@@ -43,6 +43,7 @@ public class FileManagerActivity extends AppCompatActivity {
 
     public static final String EXTRA_ACCOUNT_ID = "account_id";
     public static final String EXTRA_AUTO_PICK_UPLOAD = "auto_pick_upload";
+    public static final String EXTRA_INITIAL_PATH = "initial_path";
 
     private static final long PROGRESS_THROTTLE_MS = 100L;
 
@@ -105,13 +106,23 @@ public class FileManagerActivity extends AppCompatActivity {
         }
 
         autoPickUpload = getIntent().getBooleanExtra(EXTRA_AUTO_PICK_UPLOAD, false);
+        String initialPath = getIntent().getStringExtra(EXTRA_INITIAL_PATH);
+        if (initialPath != null && !initialPath.trim().isEmpty()) {
+            etPath.setText(initialPath.trim());
+        }
 
-        // 启动时异步清理历史遗留的临时上传分片，并加载自动捕获/已保存的凭据
+        // 启动时异步清理历史遗留的临时上传分片，并加载自动捕获/已保存的凭据（支持 Bearer JWT 或账号 Profile Cookie 鉴权）
         executor.execute(() -> {
             cleanupStaleTempUploads();
             JarvisSessionStore.Credentials creds = JarvisSessionStore.loadBlocking(getApplicationContext(), accountId);
+            String effectiveBase = creds.hasBaseUrl() ? creds.baseUrl : "https://muse.ai/";
+            String accountCookie = JarvisSessionStore.getAccountCookie(accountId, effectiveBase);
+            boolean canAutoConnect = creds.isReady() || (creds.hasBaseUrl() && !accountCookie.isEmpty());
             runUiSafe(() -> {
-                if (creds.isReady()) {
+                if ((initialPath == null || initialPath.trim().isEmpty()) && !creds.lastDir.isEmpty()) {
+                    etPath.setText(creds.lastDir);
+                }
+                if (canAutoConnect) {
                     etBaseUrl.setText(creds.baseUrl);
                     etJwt.setText(creds.jwt);
                     layoutConfig.setVisibility(View.GONE);
@@ -122,9 +133,10 @@ public class FileManagerActivity extends AppCompatActivity {
                     }
                 } else {
                     if (!creds.baseUrl.isEmpty()) etBaseUrl.setText(creds.baseUrl);
+                    else etBaseUrl.setText("https://muse.ai/");
                     if (!creds.jwt.isEmpty()) etJwt.setText(creds.jwt);
                     layoutConfig.setVisibility(View.VISIBLE);
-                    tvStatus.setText("尚未捕获到该账号的 Jarvis 凭据：请先在主页面打开对话/文件区自动捕获，或在此手动保存");
+                    tvStatus.setText("尚未捕获到 Jarvis 凭据：请先在网页进入 System files 触发自动捕获，或在此保存 Base URL / VM_JWT");
                 }
             });
         });
@@ -172,7 +184,8 @@ public class FileManagerActivity extends AppCompatActivity {
             String rawBase = etBaseUrl.getText().toString().trim();
             String jwt = etJwt.getText().toString().trim();
             String resolved = JarvisFsClient.jarvisHttpBaseUrl(rawBase);
-            if (resolved == null || jwt.isEmpty()) {
+            String cookie = resolved != null ? JarvisSessionStore.getAccountCookie(accountId, resolved) : "";
+            if (resolved == null || (jwt.isEmpty() && cookie.isEmpty())) {
                 Toast.makeText(this, "请填写有效的 https:// 或 wss:// 网关地址及 VM_JWT", Toast.LENGTH_SHORT).show();
                 return;
             }
@@ -247,9 +260,11 @@ public class FileManagerActivity extends AppCompatActivity {
         String rawBase = etBaseUrl.getText().toString().trim();
         String jwt = etJwt.getText().toString().trim();
         String resolved = JarvisFsClient.jarvisHttpBaseUrl(rawBase);
-        if (resolved == null || jwt.isEmpty()) return null;
+        if (resolved == null) return null;
+        String cookie = JarvisSessionStore.getAccountCookie(accountId, resolved);
+        if (jwt.isEmpty() && cookie.isEmpty()) return null;
         String rawProxy = currentAccount != null ? currentAccount.proxy : null;
-        return new JarvisFsClient(resolved, jwt, rawProxy);
+        return new JarvisFsClient(resolved, jwt, rawProxy, cookie);
     }
 
     private void refreshDirectory() {

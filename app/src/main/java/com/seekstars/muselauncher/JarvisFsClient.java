@@ -54,24 +54,39 @@ public final class JarvisFsClient {
     private final String baseUrl;
     private final String jwt;
     private final String rawProxy;
+    private final String cookieHeader;
     private final int defaultTimeoutMs;
 
     public JarvisFsClient(String baseUrl, String jwt) {
-        this(baseUrl, jwt, null, 600_000);
+        this(baseUrl, jwt, null, null, 600_000);
     }
 
     public JarvisFsClient(String baseUrl, String jwt, String rawProxy) {
-        this(baseUrl, jwt, rawProxy, 600_000);
+        this(baseUrl, jwt, rawProxy, null, 600_000);
     }
 
-    public JarvisFsClient(String baseUrl, String jwt, String rawProxy, int defaultTimeoutMs) {
+    public JarvisFsClient(String baseUrl, String jwt, String rawProxy, String cookieHeader) {
+        this(baseUrl, jwt, rawProxy, cookieHeader, 600_000);
+    }
+
+    public JarvisFsClient(String baseUrl, String jwt, String rawProxy, String cookieHeader, int defaultTimeoutMs) {
         if (baseUrl == null || !baseUrl.startsWith("https://")) {
             throw new IllegalArgumentException("baseUrl must start with https:// (cleartext traffic is disabled)");
         }
         this.baseUrl = baseUrl.endsWith("/") ? baseUrl : baseUrl + "/";
         this.jwt = jwt == null ? "" : jwt.trim();
         this.rawProxy = rawProxy == null ? "" : rawProxy.trim();
+        this.cookieHeader = cookieHeader == null ? "" : cookieHeader.trim();
         this.defaultTimeoutMs = defaultTimeoutMs;
+    }
+
+    private void applyAuthHeaders(HttpURLConnection conn) {
+        if (!jwt.isEmpty()) {
+            conn.setRequestProperty("Authorization", "Bearer " + jwt);
+        }
+        if (!cookieHeader.isEmpty()) {
+            conn.setRequestProperty("Cookie", cookieHeader);
+        }
     }
 
     public static final class WriteResult {
@@ -307,7 +322,7 @@ public final class JarvisFsClient {
             } else {
                 conn.setChunkedStreamingMode(COPY_BUFFER);
             }
-            conn.setRequestProperty("Authorization", "Bearer " + jwt);
+            applyAuthHeaders(conn);
             if (requestId != null && !requestId.isEmpty()) {
                 conn.setRequestProperty("x-request-id", requestId);
             }
@@ -474,7 +489,7 @@ public final class JarvisFsClient {
             conn.setRequestMethod("GET");
             conn.setConnectTimeout(30_000);
             conn.setReadTimeout(defaultTimeoutMs);
-            conn.setRequestProperty("Authorization", "Bearer " + jwt);
+            applyAuthHeaders(conn);
 
             int code = conn.getResponseCode();
             if (code != 200) {
@@ -653,7 +668,7 @@ public final class JarvisFsClient {
             conn.setDoOutput(true);
             conn.setConnectTimeout(30_000);
             conn.setReadTimeout(defaultTimeoutMs);
-            conn.setRequestProperty("Authorization", "Bearer " + jwt);
+            applyAuthHeaders(conn);
             conn.setRequestProperty("Content-Type", "application/json; charset=utf-8");
 
             byte[] bodyBytes = payload.toString().getBytes(StandardCharsets.UTF_8);
