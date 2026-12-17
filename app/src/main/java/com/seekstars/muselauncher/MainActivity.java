@@ -5816,7 +5816,7 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void showAccountToolboxMenu(Account a) {
-        AccountToolboxHelper.showToolboxMenu(this, a, new AccountToolboxHelper.HostBridge() {
+        AccountToolboxHelper.showToolboxMenu(this, themedContext(), a, new AccountToolboxHelper.HostBridge() {
             @Override
             public WebView getWebView(long accountId) {
                 return webViews.get(accountId);
