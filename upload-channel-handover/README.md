@@ -2,6 +2,8 @@
 
 ## 0. 项目目标
 
+交接资料固定位置：`/storage/emulated/0/Download/muse/muse-launcher-novpn/upload-channel-handover/`（即项目根目录下的 `upload-channel-handover/`）。
+
 在 `muse-launcher-novpn` 里同时保留两条上传通道：
 
 1. **网页通道**：文件选择后进入页面已有的 Noise RPC 上传逻辑（`fs.write` 分块、暂存、重命名）。
@@ -184,7 +186,7 @@ MainActivity / FileManagerActivity
 
 ### 4.1 已放入当前项目的固定目录
 
-`docs/upload-channel-handover/reference/`
+`upload-channel-handover/reference/`
 
 | 项目内文件 | 原临时位置 | 内容 |
 |---|---|---|
@@ -194,49 +196,43 @@ MainActivity / FileManagerActivity
 | `noise_handshake_responder.py` | `/tmp/noise_responder2.py` | 独立 Noise responder，本地验证握手 |
 | `NoiseTestMain.java` | `/tmp/NoiseTestMain.java` | 本地握手测试入口 |
 
-### 4.2 仅在本机临时目录的资料（交接前可忽略，固定目录已有核心副本）
+### 4.2 历史来源目录（已复制到项目内，交接时无需访问）
+
+之前整理过程中这些资料放在本机 `/tmp`；核心内容已经复制到 `upload-channel-handover/reference/`，下面只作来源记录：
 
 - `/tmp/muse_init/`、`/tmp/muse_chunks2/`、`/tmp/muse_chunks3/`、`/tmp/muse_all/`：页面脚本 chunks 记录
 - `/tmp/muse_apk/base.apk`：客户端安装包基础文件
 - `/tmp/apklibs/lib/arm64-v8a/`：客户端原生库（用于确认协议名 `Noise_XX_25519_AESGCM_SHA256`）
 - `/tmp/smali*`：客户端代码片段目录
-- `/tmp/jlibs/`：本地编译/测试 jar（OkHttp、Okio、Kotlin、BouncyCastle、json、junit）
-- `/tmp/jbuild4/`：本地编译输出
+- `/tmp/jlibs/`、`/tmp/jbuild4/`：本地编译/测试 jar 与输出
 - `/tmp/test_inject.js`、`/tmp/test_probe.js`、`/tmp/test_noise.js`：JS 逻辑自检
 - `/tmp/auto.js`：页面桥接脚本的拼接文本
 
-> `/tmp` 会随环境重置丢失；交接以项目内 `docs/upload-channel-handover/reference/` 和代码为准。
+> `/tmp` 会随环境重置丢失；交接全部以 `upload-channel-handover/` 和项目代码为准。
 
 ## 5. 本地自检步骤
 
-### 5.1 静态检查
+### 5.1 编译校验
+
+项目通过 GitHub Actions 的 `Build APK` 做完整构建；本地也可以直接用 Android/Gradle 构建。若只需要快速看 Java 语法，可用项目依赖中的 Javaparser 等工具，命令按本机环境调整。
+
+### 5.2 Noise 握手自检（不依赖真实令牌，全部在项目内）
+
+所需 jar 已放在 `upload-channel-handover/lib/bcprov-jdk18on-1.78.1.jar`：
 
 ```bash
-cd /sdcard/Download/muse/muse-launcher-novpn
-java -cp /tmp/jlibs/javaparser.jar:/tmp/jlibs ParseCheck \
-  app/src/main/java/com/seekstars/muselauncher/NoiseXX.java \
-  app/src/main/java/com/seekstars/muselauncher/NativeNoiseClient.java \
-  app/src/main/java/com/seekstars/muselauncher/HatchNativeChannel.java \
-  app/src/main/java/com/seekstars/muselauncher/JarvisSessionStore.java
-```
-
-### 5.2 Noise 握手自检（不依赖真实令牌）
-
-需要 `NoiseTestMain.java` 和 `bcprov-jdk18on-1.78.1.jar`：
-
-```bash
-# 准备 BouncyCastle jar（项目依赖已声明：bcprov-jdk18on:1.78.1）
+cd /storage/emulated/0/Download/muse/muse-launcher-novpn
 mkdir -p build/noise-handshake-test
-export BCPROV_JAR=/path/to/bcprov-jdk18on-1.78.1.jar
 
 # 1) 编译客户端握手类
-javac --release 17 -cp "$BCPROV_JAR" -d build/noise-handshake-test \
+javac --release 17 -cp upload-channel-handover/lib/bcprov-jdk18on-1.78.1.jar \
+  -d build/noise-handshake-test \
   app/src/main/java/com/seekstars/muselauncher/NoiseXX.java \
-  docs/upload-channel-handover/reference/NoiseTestMain.java
+  upload-channel-handover/reference/NoiseTestMain.java
 
 # 2) 运行 responder；脚本会启动 Java 客户端并完成 XX 握手
 NOISE_TEST_BUILD=build/noise-handshake-test \
-python3 docs/upload-channel-handover/reference/noise_handshake_responder.py
+python3 upload-channel-handover/reference/noise_handshake_responder.py
 ```
 
 期望结果：`m1 len 66`、`m3 len 64`、`msg3 payload b''`、`split ok`、`responder OK`。

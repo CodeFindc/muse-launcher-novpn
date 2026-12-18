@@ -21,9 +21,9 @@ class CS:
  def enc(self,ad,pt): return pt if self.k is None else AESGCM(self.k).encrypt(self.nb(),pt,ad)
  def dec(self,ad,ct): return ct if self.k is None else AESGCM(self.k).decrypt(self.nb(),ct,ad)
 def dh(priv,pub): return priv.exchange(X25519PublicKey.from_public_bytes(pub))
-ROOT = Path(__file__).resolve().parents[3]
+ROOT = Path(__file__).resolve().parents[2]
 BUILD = Path(os.environ.get("NOISE_TEST_BUILD", str(ROOT / "build" / "noise-handshake-test")))
-BCJAR = os.environ.get("BCPROV_JAR", str(BUILD / "bcprov-jdk18on-1.78.1.jar"))
+BCJAR = os.environ.get("BCPROV_JAR", str(ROOT / "upload-channel-handover" / "lib" / "bcprov-jdk18on-1.78.1.jar"))
 if not BUILD.exists() or not Path(BCJAR).exists():
     raise SystemExit("先编译 NoiseXX/NoiseTestMain 到 %s，并准备 BouncyCastle jar（BCPROV_JAR）" % BUILD)
 cmd=['java','-cp',f'{BUILD}:{BCJAR}','NoiseTestMain']
