@@ -37,7 +37,7 @@ public class JarvisSessionStoreTest {
                 JarvisSessionStore.extractBaseUrl("wss://vm-1.ecto1usercontent.com/ws?token=eyJhbGciOiJIUzI1NiJ9.x.y"));
         assertNull(JarvisSessionStore.extractBaseUrl("https://muse.ai/thread/123"));
         // muse.ai / meta.ai 是 Web 主机，不能当作 Jarvis 文件网关
-        assertEquals("https://41ad16c5-7041-489f-b852-862d2ccf2e1d.metaaivm.com/",
+        assertEquals("https://hatch.metaaivm.com/",
                 JarvisSessionStore.extractBaseUrl("wss://hatch.metaaivm.com/v1/noise?vm_id=41ad16c5-7041-489f-b852-862d2ccf2e1d&auth_token=eyJabc&notary_token=x"));
         assertNull(JarvisSessionStore.extractBaseUrl("https://muse.ai/fs/list"));
         assertNull(JarvisSessionStore.extractBaseUrl("https://api.muse.ai/fs/upload"));

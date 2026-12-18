@@ -97,6 +97,9 @@ public final class JarvisFsClient {
     private void applyAuthHeaders(HttpURLConnection conn) {
         conn.setRequestProperty("User-Agent", userAgent);
         conn.setRequestProperty("Accept", "application/json, */*");
+        String lang = Locale.getDefault().toLanguageTag();
+        if (lang == null || lang.isEmpty()) lang = "zh-CN";
+        conn.setRequestProperty("Accept-Language", lang);
         conn.setRequestProperty("Origin", "https://muse.ai");
         conn.setRequestProperty("Referer", "https://muse.ai/");
         if (!jwt.isEmpty()) {
@@ -254,21 +257,14 @@ public final class JarvisFsClient {
             if (host == null || host.trim().isEmpty()) return null;
             String h = host.toLowerCase(Locale.ROOT);
             String vmId = queryParam(u.getRawQuery(), "vm_id");
-            if (vmId != null && !vmId.trim().isEmpty()) {
-                int firstDot = h.indexOf('.');
-                if (firstDot > 0) {
-                    String suffix = h.substring(firstDot + 1);
-                    String derivedHost = vmId.trim().toLowerCase(Locale.ROOT) + "." + suffix;
-                    String port = (u.getPort() > 0) ? (":" + u.getPort()) : "";
-                    return new NoiseBase("https://" + derivedHost + port + "/");
-                }
-            }
+            // Noise 入口本身就是可达的共享网关主机（如 hatch.metaaivm.com / vm.muse.ai）；
+            // 其 HTTP/FS API 同主机根路径（或前缀），不要改写成公网不可解析的 <vm_id>.metaaivm.com。
             int idx = path.indexOf("/v1/noise");
             String prefix = idx >= 0 ? path.substring(0, idx) : "";
             if (prefix.isEmpty()) prefix = "/";
             if (!prefix.endsWith("/")) prefix += "/";
             String port = (u.getPort() > 0) ? (":" + u.getPort()) : "";
-            return new NoiseBase("https://" + h + port + (prefix.equals("/") ? "/" : prefix));
+            return new NoiseBase("https://" + h + port + prefix);
         } catch (Exception e) {
             return null;
         }
@@ -306,8 +302,13 @@ public final class JarvisFsClient {
             if (host == null || host.trim().isEmpty()) return false;
             String h = host.toLowerCase(Locale.ROOT);
             if (h.equals("muse.ai") || h.equals("www.muse.ai") || h.equals("api.muse.ai")
-                    || h.equals("meta.ai") || h.equals("www.meta.ai") || h.equals("api.meta.ai")
-                    || h.equals("hatch.metaaivm.com")) {
+                    || h.equals("meta.ai") || h.equals("www.meta.ai") || h.equals("api.meta.ai")) {
+                return false;
+            }
+            // <uuid>.metaaivm.com 是开发/直连 VM 主机（公网 DNS 为 NXDOMAIN，真机直连会 connection closed），
+            // 浏览器与官方客户端实际走共享入口 hatch.metaaivm.com / vm.muse.ai，这里拒绝其作为 base。
+            if (h.matches("^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\\.(?:test-only\\.)?metaaivm\\.com$")
+                    || h.matches("^[0-9a-f]{32}\\.(?:test-only\\.)?metaaivm\\.com$")) {
                 return false;
             }
             return true;

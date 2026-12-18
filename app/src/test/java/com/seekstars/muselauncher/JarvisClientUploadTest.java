@@ -35,12 +35,12 @@ public class JarvisClientUploadTest {
 
     @Test
     public void jarvisHttpBaseUrl_supportsNoiseGatewayAndDedicatedVmHost() {
-        assertEquals("https://41ad16c5-7041-489f-b852-862d2ccf2e1d.metaaivm.com/",
-                JarvisFsClient.jarvisHttpBaseUrl("wss://41ad16c5-7041-489f-b852-862d2ccf2e1d.metaaivm.com/"));
-        assertEquals("https://41ad16c5-7041-489f-b852-862d2ccf2e1d.metaaivm.com/",
+        assertEquals("https://hatch.metaaivm.com/",
                 JarvisFsClient.jarvisHttpBaseUrl("wss://hatch.metaaivm.com/v1/noise?vm_id=41ad16c5-7041-489f-b852-862d2ccf2e1d&auth_token=eyJabc&notary_token=x"));
-        assertEquals("https://41ad16c5-7041-489f-b852-862d2ccf2e1d.metaaivm.com/",
+        assertEquals("https://hatch.metaaivm.com/",
                 JarvisFsClient.jarvisHttpBaseUrl("https://hatch.metaaivm.com/v1/noise?vm_id=41ad16c5-7041-489f-b852-862d2ccf2e1d"));
+        assertEquals("https://vm.muse.ai/",
+                JarvisFsClient.jarvisHttpBaseUrl("wss://vm.muse.ai/v1/noise?vm_id=41ad16c5-7041-489f-b852-862d2ccf2e1d"));
         // 旧格式保持兼容
         assertEquals("https://vm-1.ecto1usercontent.com/abc/",
                 JarvisFsClient.jarvisHttpBaseUrl("wss://vm-1.ecto1usercontent.com/gateway/abc/ws"));
@@ -53,13 +53,13 @@ public class JarvisClientUploadTest {
         assertFalse(JarvisFsClient.isValidFsBaseUrl("https://api.muse.ai/"));
         assertFalse(JarvisFsClient.isValidFsBaseUrl("https://www.muse.ai/"));
         assertFalse(JarvisFsClient.isValidFsBaseUrl("https://meta.ai/"));
-        assertFalse(JarvisFsClient.isValidFsBaseUrl("https://hatch.metaaivm.com/"));
+        assertFalse(JarvisFsClient.isValidFsBaseUrl("https://41ad16c5-7041-489f-b852-862d2ccf2e1d.metaaivm.com/"));
+        assertTrue(JarvisFsClient.isValidFsBaseUrl("https://hatch.metaaivm.com/"));
         assertFalse(JarvisFsClient.isValidFsBaseUrl("http://muse.ai/"));
         assertFalse(JarvisFsClient.isValidFsBaseUrl(null));
         assertTrue(JarvisFsClient.isValidFsBaseUrl("https://vm-1.ecto1usercontent.com/abc/"));
         assertTrue(JarvisFsClient.isValidFsBaseUrl("https://vm-1.metaaiusercontent.com/"));
         assertTrue(JarvisFsClient.isValidFsBaseUrl("https://custom-vm.example.com/u1/"));
-        assertTrue(JarvisFsClient.isValidFsBaseUrl("https://41ad16c5-7041-489f-b852-862d2ccf2e1d.metaaivm.com/"));
     }
 
     @Test
