@@ -79,10 +79,27 @@ public class JarvisSessionStoreTest {
     }
 
     @Test
+    public void diagnosticsAndHelpers_redactSecretsAndDetectBareMuseRoot() {
+        assertEquals(
+                "wss://vm.ecto1usercontent.com/ws?foo=1&token=<redacted>",
+                JarvisSessionStore.redactUrlQuery("wss://vm.ecto1usercontent.com/ws?foo=1&token=eyJsecret123456"));
+        assertEquals("hatch_sess, theme", JarvisSessionStore.describeCookieNames("hatch_sess=secret123; theme=dark"));
+        assertTrue(new JarvisSessionStore.Credentials("https://muse.ai/", "", "").isBareMuseRootWithoutJwt());
+        assertFalse(new JarvisSessionStore.Credentials("https://muse.ai/", "eyJabc12345678901234", "").isBareMuseRootWithoutJwt());
+        assertFalse(new JarvisSessionStore.Credentials("https://vm-1.ecto1usercontent.com/", "", "").isBareMuseRootWithoutJwt());
+
+        JarvisSessionStore.recordTrace(99999L, "WS_OPEN", "wss://vm.ecto1usercontent.com/gateway/u1/ws");
+        String summary = JarvisSessionStore.getTraceSummary(99999L);
+        assertTrue(summary.contains("[WS_OPEN]"));
+        assertTrue(summary.contains("vm.ecto1usercontent.com"));
+    }
+
+    @Test
     public void buildAutoCaptureScript_containsKeyHooksAndRescanEntry() {
         String js = JarvisSessionStore.buildAutoCaptureScript();
         assertTrue(js.contains("window.__museJarvisRescan"));
-        assertTrue(js.contains("text/x-component"));
+        assertTrue(js.contains("ct.indexOf('text/')>=0"));
+        assertTrue(js.contains("scoreJwt"));
         assertTrue(js.contains("getSavedStateJson"));
         assertTrue(js.contains("isSameOrigin||!state.jwt"));
     }

@@ -1980,6 +1980,11 @@ public class MainActivity extends AppCompatActivity {
             }
 
             @android.webkit.JavascriptInterface
+            public void onTrace(String tag, String detail) {
+                JarvisSessionStore.recordTrace(captureAccountId, tag, detail);
+            }
+
+            @android.webkit.JavascriptInterface
             public String getSavedStateJson() {
                 String pageUrl = lastPageUrlRef.get();
                 if (!MuseUrlHelper.isTrustedWebPermissionOrigin(pageUrl)) {
@@ -2033,6 +2038,9 @@ public class MainActivity extends AppCompatActivity {
                 }
                 if (!fpInitScript.isEmpty() && !hasDocStartApi) {
                     view.evaluateJavascript(fpInitScript, null);
+                }
+                if (!hasDocStartApi && MuseUrlHelper.isTrustedWebPermissionOrigin(url)) {
+                    view.evaluateJavascript(JarvisSessionStore.buildAutoCaptureScript(), null);
                 }
                 if (url != null && MuseUrlHelper.isMusePage(url)) {
                     if (!a.hasImage) {

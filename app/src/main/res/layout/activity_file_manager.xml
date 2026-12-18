@@ -92,6 +92,26 @@
             android:gravity="end">
 
             <Button
+                android:id="@+id/btnFmDiag"
+                android:layout_width="wrap_content"
+                android:layout_height="36dp"
+                android:layout_marginEnd="6dp"
+                android:text="抓包诊断"
+                android:textSize="12sp"
+                android:backgroundTint="#374151"
+                android:textColor="#93C5FD" />
+
+            <Button
+                android:id="@+id/btnFmClearConfig"
+                android:layout_width="wrap_content"
+                android:layout_height="36dp"
+                android:layout_marginEnd="6dp"
+                android:text="清空"
+                android:textSize="12sp"
+                android:backgroundTint="#374151"
+                android:textColor="#FCA5A5" />
+
+            <Button
                 android:id="@+id/btnFmSaveConfig"
                 android:layout_width="wrap_content"
                 android:layout_height="36dp"

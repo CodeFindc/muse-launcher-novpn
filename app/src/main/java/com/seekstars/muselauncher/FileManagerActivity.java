@@ -87,6 +87,8 @@ public class FileManagerActivity extends AppCompatActivity {
 
         Button btnBack = findViewById(R.id.btnFmBack);
         Button btnConfigToggle = findViewById(R.id.btnFmConfigToggle);
+        Button btnDiag = findViewById(R.id.btnFmDiag);
+        Button btnClearConfig = findViewById(R.id.btnFmClearConfig);
         Button btnSaveConfig = findViewById(R.id.btnFmSaveConfig);
         Button btnUp = findViewById(R.id.btnFmUp);
         Button btnRefresh = findViewById(R.id.btnFmRefresh);
@@ -157,6 +159,21 @@ public class FileManagerActivity extends AppCompatActivity {
         btnBack.setOnClickListener(v -> finish());
         btnConfigToggle.setOnClickListener(v ->
                 layoutConfig.setVisibility(layoutConfig.getVisibility() == View.VISIBLE ? View.GONE : View.VISIBLE));
+        btnDiag.setOnClickListener(v -> showCaptureDiagnosticsDialog());
+        btnClearConfig.setOnClickListener(v -> {
+            executor.execute(() -> {
+                JarvisSessionStore.clearBlocking(getApplicationContext(), accountId);
+                runUiSafe(() -> {
+                    credentialsConnected = false;
+                    etBaseUrl.setText("");
+                    etJwt.setText("");
+                    entries.clear();
+                    adapter.notifyDataSetChanged();
+                    tvStatus.setText("已清空缓存凭据，请返回网页刷新或重新进入 System files 触发自动捕获");
+                    Toast.makeText(this, "已清空凭据缓存", Toast.LENGTH_SHORT).show();
+                });
+            });
+        });
         btnSaveConfig.setOnClickListener(v -> {
             String rawBase = etBaseUrl.getText().toString().trim();
             String jwt = etJwt.getText().toString().trim();
@@ -230,7 +247,8 @@ public class FileManagerActivity extends AppCompatActivity {
             JarvisSessionStore.Credentials creds = JarvisSessionStore.loadBlocking(getApplicationContext(), accountId);
             String effectiveBase = creds.hasBaseUrl() ? creds.baseUrl : "https://muse.ai/";
             String accountCookie = JarvisSessionStore.getAccountCookie(accountId, effectiveBase);
-            boolean canAutoConnect = creds.isReady() || (creds.hasBaseUrl() && !accountCookie.isEmpty());
+            boolean canAutoConnect = creds.isReady()
+                    || (creds.hasBaseUrl() && !creds.isBareMuseRootWithoutJwt() && !accountCookie.isEmpty());
             JarvisSessionStore.CaptureDiag diag = JarvisSessionStore.getDiagnostics(accountId);
             runUiSafe(() -> {
                 if (initialPathExtra.isEmpty() && !creds.lastDir.isEmpty()) {
@@ -248,13 +266,14 @@ public class FileManagerActivity extends AppCompatActivity {
                     }
                 } else {
                     credentialsConnected = false;
-                    if (!creds.baseUrl.isEmpty()) etBaseUrl.setText(creds.baseUrl);
-                    else if (etBaseUrl.getText().toString().trim().isEmpty()) etBaseUrl.setText("https://muse.ai/");
+                    if (!creds.baseUrl.isEmpty() && !creds.isBareMuseRootWithoutJwt()) {
+                        etBaseUrl.setText(creds.baseUrl);
+                    }
                     if (!creds.jwt.isEmpty()) etJwt.setText(creds.jwt);
                     layoutConfig.setVisibility(View.VISIBLE);
                     StringBuilder status = new StringBuilder();
                     status.append("未捕获完整凭据（Base URL: ")
-                            .append(creds.hasBaseUrl() ? "已捕获" : "未捕获")
+                            .append(creds.hasBaseUrl() && !creds.isBareMuseRootWithoutJwt() ? "已捕获" : "未捕获")
                             .append(" | VM_JWT: ")
                             .append(!creds.jwt.isEmpty() ? "已捕获" : "未捕获")
                             .append(" | Cookie: ")
@@ -263,10 +282,37 @@ public class FileManagerActivity extends AppCompatActivity {
                     if (diag != null && !diag.lastObservedUrl.isEmpty()) {
                         status.append(" · 最近观测: ").append(diag.lastSource);
                     }
-                    status.append("，请先在网页进入 System files 触发自动捕获，或在此保存凭据");
+                    status.append("。可点「抓包诊断」查看网页真实请求，或在此填入 Base URL 与 VM_JWT");
                     tvStatus.setText(status.toString());
                 }
             });
+        });
+    }
+
+    private void showCaptureDiagnosticsDialog() {
+        if (isFinishing() || isDestroyed()) return;
+        executor.execute(() -> {
+            JarvisSessionStore.Credentials creds = JarvisSessionStore.loadBlocking(getApplicationContext(), accountId);
+            String museCookie = JarvisSessionStore.getAccountCookie(accountId, "https://muse.ai/");
+            JarvisSessionStore.CaptureDiag diag = JarvisSessionStore.getDiagnostics(accountId);
+            String traces = JarvisSessionStore.getTraceSummary(accountId);
+            StringBuilder report = new StringBuilder();
+            report.append("AccountId: ").append(accountId).append('\n');
+            report.append("Saved Base URL: ").append(creds.baseUrl.isEmpty() ? "(空)" : creds.baseUrl).append('\n');
+            report.append("Saved VM_JWT: ").append(creds.jwt.isEmpty()
+                    ? "(空)" : ("已捕获(len=" + creds.jwt.length() + ", prefix=" + creds.jwt.substring(0, Math.min(8, creds.jwt.length())) + "…)")).append('\n');
+            report.append("muse.ai Cookie 键名: ").append(JarvisSessionStore.describeCookieNames(museCookie)).append('\n');
+            if (diag != null) {
+                report.append("Last Capture: ").append(diag.lastSource).append(" -> ").append(diag.lastObservedUrl).append('\n');
+            }
+            report.append("\n--- 最近观测轨迹 (最新在上) ---\n").append(traces);
+            final String text = report.toString();
+            runUiSafe(() -> new AlertDialog.Builder(this)
+                    .setTitle("Jarvis 抓包与凭据诊断（已脱敏）")
+                    .setMessage(text)
+                    .setPositiveButton("一键复制", (d, w) -> copyToClipboard(text))
+                    .setNegativeButton("关闭", null)
+                    .show());
         });
     }
 
