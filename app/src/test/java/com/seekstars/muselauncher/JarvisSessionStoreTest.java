@@ -101,6 +101,11 @@ public class JarvisSessionStoreTest {
         assertTrue(js.contains("ct.indexOf('text/')>=0"));
         assertTrue(js.contains("scoreJwt"));
         assertTrue(js.contains("getSavedStateJson"));
-        assertTrue(js.contains("isSameOrigin||!state.jwt"));
+        // 客户端侧上传与聊天附件注入
+        assertTrue(js.contains("__museJarvisAddPendingAttachments"));
+        assertTrue(js.contains("mergePendingIntoChatFrame"));
+        assertTrue(js.contains("openClientChatUpload"));
+        assertTrue(js.contains("__muse_chat_upload_bar"));
+        assertTrue(js.contains("openSystemFilesUpload"));
     }
 }

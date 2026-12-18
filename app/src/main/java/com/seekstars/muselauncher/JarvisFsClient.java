@@ -38,7 +38,10 @@ import java.util.concurrent.atomic.AtomicLong;
  * - 强制走账号代理（Fail-Closed：若配置了代理但桥接不可用则拒绝直连，防真实 IP 泄露）；
  * - 严格仅放行 https://（与 AndroidManifest usesCleartextTraffic="false" 对齐）；
  * - 文件名清洗覆盖主名与扩展名，防路径穿越与 multipart 头注入；
- * - 支持流式下载到任意 OutputStream（适配 Android 10+ MediaStore/SAF）。
+ * - 支持流式下载到任意 OutputStream（适配 Android 10+ MediaStore/SAF）；
+ * - 上传协议对齐官方客户端 APK（HatchFileOperations / HatchAttachmentStaging）：
+ *   multipart path/create_parent/overwrite/file，fresh path 为 workspace/user/files/<name>_<seq>_<4位base36><ext>，
+ *   超时 180s + 每 64KiB 1s；chat.stream 帧信封 id 为当前 thread_id，items 携带 file_ref。
  */
 public final class JarvisFsClient {
 
@@ -172,8 +175,12 @@ public final class JarvisFsClient {
         String base = dot > 0 ? clean.substring(0, dot) : clean;
         String ext = dot > 0 ? clean.substring(dot) : "";
         long seq = SEQ.getAndIncrement();
-        int rand = RAND.nextInt(256);
-        return String.format(Locale.US, "%s%s_%d_%02x%s", p, base, seq, rand, ext);
+        // 与官方客户端 HatchAttachmentStaging.makeUploadPath 对齐：24-bit 随机数转 base36 取末 4 位
+        String rand = Long.toString(RAND.nextInt(1 << 24), 36);
+        String suffix = rand.length() >= 4
+                ? rand.substring(rand.length() - 4)
+                : ("0000" + rand);
+        return String.format(Locale.US, "%s%s_%d_%s%s", p, base, seq, suffix, ext);
     }
 
     /**
@@ -237,7 +244,8 @@ public final class JarvisFsClient {
 
     public static long uploadDeadlineMs(long size) {
         long safeSize = Math.max(0L, size);
-        return Math.max(60_000L, 60_000L + (safeSize * 1000L) / (256L * 1024L));
+        // 官方客户端：180s 超时 + 每 64KiB 增加 1s
+        return 180_000L + (safeSize * 1000L) / (64L * 1024L);
     }
 
     // ---------------- 代理路由连接（Fail-Closed） ---------------- //
@@ -592,6 +600,20 @@ public final class JarvisFsClient {
             this.fileName = fileName;
             this.byteLen = byteLen;
         }
+
+        /** 官方 chat.stream 附件项：{type:"file_ref", mime_type, path, filename}。 */
+        public JSONObject toChatItemJson() {
+            try {
+                JSONObject item = new JSONObject();
+                item.put("type", "file_ref");
+                if (mimeType != null && !mimeType.isEmpty()) item.put("mime_type", mimeType);
+                item.put("path", uploadedPath == null ? "" : uploadedPath);
+                if (fileName != null && !fileName.isEmpty()) item.put("filename", fileName);
+                return item;
+            } catch (Exception e) {
+                return new JSONObject();
+            }
+        }
     }
 
     public AttachmentResult uploadAttachmentWithRetry(File file, String displayName, String mimeType,
@@ -606,7 +628,8 @@ public final class JarvisFsClient {
 
         for (int attempt = 1; attempt <= Math.max(1, attempts); attempt++) {
             String freshPath = makeUploadPath(name, UPLOAD_PATH_PREFIX);
-            WriteResult wr = uploadFile(file, freshPath, null, true, optimistic, null, progressCallback);
+            // 官方语义：optimisticUpload=true 时 overwrite=false，否则 overwrite=true
+            WriteResult wr = uploadFile(file, freshPath, null, !optimistic, optimistic, null, progressCallback);
             if (wr.ok && wr.path != null) {
                 long written = wr.bytesWritten > 0 ? wr.bytesWritten : size;
                 return new AttachmentResult(wr.path, mime, name, written);
@@ -624,42 +647,48 @@ public final class JarvisFsClient {
     }
 
     public static String buildChatStreamFrame(String text, List<AttachmentResult> attachments,
-                                              String requestId, String sessionId) {
-        return buildChatStreamFrame(text, attachments, requestId, sessionId, null);
+                                              String threadId, String sessionId) {
+        return buildChatStreamFrame(text, attachments, threadId, sessionId, null, null);
     }
 
     public static String buildChatStreamFrame(String text, List<AttachmentResult> attachments,
-                                              String requestId, String sessionId, String acceptLanguage) {
+                                              String threadId, String sessionId, String acceptLanguage) {
+        return buildChatStreamFrame(text, attachments, threadId, sessionId, acceptLanguage, null);
+    }
+
+    /**
+     * 组装官方客户端 chat.stream 请求帧（对应 APK 的 JarvisProtocolJsonKt.buildChatStreamBody）：
+     * - 信封 id = 当前对话 thread_id（不是随机请求号；chat.stream 依靠它路由会话）；
+     * - items = 已上传附件(file_ref) + text 项；无附件时省略 items，仅发送 message；
+     * - metadata 固定带 mobile_app_session_id，可选 in_reply_to。
+     */
+    public static String buildChatStreamFrame(String text, List<AttachmentResult> attachments,
+                                              String threadId, String sessionId,
+                                              String acceptLanguage, String inReplyTo) {
         try {
+            String msg = text == null ? "" : text;
             JSONArray items = new JSONArray();
-            if (attachments != null) {
+            boolean hasAttachments = attachments != null && !attachments.isEmpty();
+            if (hasAttachments) {
                 for (AttachmentResult att : attachments) {
-                    JSONObject item = new JSONObject();
-                    item.put("type", "file_ref");
-                    if (att.mimeType != null && !att.mimeType.isEmpty()) {
-                        item.put("mime_type", att.mimeType);
-                    }
-                    item.put("path", att.uploadedPath);
-                    if (att.fileName != null && !att.fileName.isEmpty()) {
-                        item.put("filename", att.fileName);
-                    }
-                    items.put(item);
+                    if (att == null || att.uploadedPath == null || att.uploadedPath.isEmpty()) continue;
+                    items.put(att.toChatItemJson());
                 }
-            }
-            if (text != null && !text.isEmpty()) {
                 JSONObject txt = new JSONObject();
                 txt.put("type", "text");
-                txt.put("text", text);
+                txt.put("text", msg);
                 items.put(txt);
             }
 
             JSONObject params = new JSONObject();
-            params.put("message", text == null ? "" : text);
-            if (sessionId != null && !sessionId.isEmpty()) {
-                JSONObject meta = new JSONObject();
-                meta.put("mobile_app_session_id", sessionId);
-                params.put("metadata", meta);
+            params.put("message", msg);
+            if (inReplyTo != null && !inReplyTo.trim().isEmpty()) {
+                params.put("in_reply_to", inReplyTo.trim());
             }
+            JSONObject meta = new JSONObject();
+            meta.put("mobile_app_session_id",
+                    (sessionId != null && !sessionId.isEmpty()) ? sessionId : UUID.randomUUID().toString());
+            params.put("metadata", meta);
             if (items.length() > 0) {
                 params.put("items", items);
             }
@@ -671,7 +700,8 @@ public final class JarvisFsClient {
 
             JSONObject env = new JSONObject();
             env.put("type", "req");
-            env.put("id", (requestId != null && !requestId.isEmpty()) ? requestId : UUID.randomUUID().toString());
+            env.put("id", (threadId != null && !threadId.trim().isEmpty())
+                    ? threadId.trim() : UUID.randomUUID().toString());
             env.put("method", "chat.stream");
             env.put("accept_language", lang);
             env.put("params", params);

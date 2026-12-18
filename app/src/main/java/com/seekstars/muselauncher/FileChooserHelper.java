@@ -106,6 +106,16 @@ public final class FileChooserHelper {
         return chooser;
     }
 
+    /** 客户端侧聊天上传用：无 WebChromeClient 回调时直接拉起通用多选文件选择器。 */
+    public static Intent buildMultiPickerIntent(CharSequence chooserTitle) {
+        Intent content = new Intent(Intent.ACTION_GET_CONTENT);
+        content.addCategory(Intent.CATEGORY_OPENABLE);
+        content.setType("*/*");
+        content.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+        content.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        return Intent.createChooser(content, chooserTitle);
+    }
+
     /** 兜底 Intent：部分精简系统缺少 GET_CONTENT 聚合器时回退到 SAF ACTION_OPEN_DOCUMENT */
     public static Intent buildFallbackDocumentIntent(WebChromeClient.FileChooserParams params) {
         String mime = resolveChooserMimeType(params != null ? params.getAcceptTypes() : null);

@@ -51,6 +51,7 @@ import android.view.inputmethod.EditorInfo;
 import android.webkit.ConsoleMessage;
 import android.webkit.CookieManager;
 import android.webkit.JavascriptInterface;
+import android.webkit.MimeTypeMap;
 import android.webkit.PermissionRequest;
 import android.webkit.RenderProcessGoneDetail;
 import android.webkit.ValueCallback;
@@ -146,6 +147,7 @@ public class MainActivity extends AppCompatActivity {
     private static final int REQ_SHARED_ADD_FILES = 10004;
     private static final int REQ_SHARED_EXPORT_ZIP = 10005;
     private static final int REQ_SHARED_IMPORT_ZIP = 10006;
+    private static final int REQ_CLIENT_CHAT_UPLOAD = 10007;
     private static final long SHARED_FEED_ARM_MS = 45_000L;
     private static final long MIN_SPLASH_MS = 500;
     private static final long SPLASH_TIMEOUT_MS = 8000;
@@ -333,6 +335,8 @@ public class MainActivity extends AppCompatActivity {
     private ActivityResultLauncher<String> backupExportLauncher;
     private ActivityResultLauncher<String[]> backupImportLauncher;
     private boolean pendingExportIncludeCreds = false;
+    private long pendingClientChatAccountId = -1L;
+    private volatile boolean clientChatUploadInFlight = false;
 
     private static final String UPDATE_DOWNLOAD_TOKEN = "__app_update__";
     /** 闲置 30 秒自动回收下载工作线程，不下载时零后台线程常驻 */
@@ -2008,6 +2012,27 @@ public class MainActivity extends AppCompatActivity {
             }
 
             @android.webkit.JavascriptInterface
+            public void openClientChatUpload() {
+                mainHandler.post(() -> {
+                    if (isFinishing() || isDestroyed()) return;
+                    if (!MuseUrlHelper.isTrustedWebPermissionOrigin(lastPageUrlRef.get())) return;
+                    if (clientChatUploadInFlight) {
+                        toast("附件正在上传，请稍候");
+                        return;
+                    }
+                    pendingClientChatAccountId = captureAccountId;
+                    try {
+                        startActivityForResult(
+                                FileChooserHelper.buildMultiPickerIntent(getString(R.string.chooser_pick_file)),
+                                REQ_CLIENT_CHAT_UPLOAD);
+                    } catch (Exception e) {
+                        pendingClientChatAccountId = -1L;
+                        toast("无法打开文件选择器");
+                    }
+                });
+            }
+
+            @android.webkit.JavascriptInterface
             public void openSystemFilesManager(String dirPath) {
                 mainHandler.post(() -> {
                     if (isFinishing() || isDestroyed()) return;
@@ -2745,6 +2770,148 @@ public class MainActivity extends AppCompatActivity {
     }
 
     /**
+     * 客户端侧上传：按官方客户端协议把文件流式上传到 /fs/upload（fresh path + VM_JWT），
+     * 成功后把 file_ref 项注入当前 muse.ai 页面，页面下一次发送 chat.stream 时自动附带。
+     */
+    private void uploadClientChatFiles(long accountId, Uri[] rawUris) {
+        if (rawUris == null || rawUris.length == 0) return;
+        if (accountId <= 0 && store != null) accountId = store.getCurrentId();
+        final long aid = accountId;
+        if (aid <= 0) {
+            toast("未找到当前账号");
+            return;
+        }
+        clientChatUploadInFlight = true;
+        final Context appCtx = getApplicationContext();
+        toast("客户端上传中：0/" + rawUris.length);
+        uploadStageExecutor.execute(() -> {
+            int okCount = 0;
+            int failCount = 0;
+            try {
+                JarvisSessionStore.Credentials creds = JarvisSessionStore.loadBlocking(appCtx, aid);
+                if (!creds.isReady()) {
+                    runOnUiThread(() -> toast("未捕获到客户端上传凭据（VM_JWT），请先打开一次 System files 或对话页后重试"));
+                    return;
+                }
+                Account account = store != null ? store.findById(aid) : null;
+                String cookie = JarvisSessionStore.getAccountCookie(aid, creds.baseUrl);
+                JarvisFsClient client = new JarvisFsClient(
+                        creds.baseUrl, creds.jwt,
+                        account != null ? account.proxy : null,
+                        cookie,
+                        JarvisFsClient.DEFAULT_USER_AGENT,
+                        600_000);
+                JSONArray uploadedItems = new JSONArray();
+                File uploadDir = new File(appCtx.getCacheDir(), AttachmentStagingHelper.UPLOAD_DIR);
+                for (int i = 0; i < rawUris.length; i++) {
+                    if (isFinishing() || isDestroyed()) break;
+                    final int done = okCount;
+                    runOnUiThread(() -> toast("客户端上传中：" + done + "/" + rawUris.length));
+                    Uri uri = rawUris[i];
+                    if (uri == null) {
+                        failCount++;
+                        continue;
+                    }
+                    File staged = null;
+                    try {
+                        String displayName = queryClientUploadName(appCtx, uri);
+                        String mime = appCtx.getContentResolver().getType(uri);
+                        if (mime == null || mime.trim().isEmpty()) mime = guessClientUploadMime(displayName);
+                        try (InputStream in = AttachmentStagingHelper.openUriInputStream(appCtx.getContentResolver(), uri)) {
+                            if (in == null) throw new IOException("无法读取所选文件");
+                            staged = AttachmentStagingHelper.stageStream(
+                                    in, uploadDir, displayName,
+                                    AttachmentStagingHelper.DEFAULT_MAX_FILE_BYTES,
+                                    new java.util.concurrent.atomic.AtomicBoolean(false));
+                        }
+                        JarvisFsClient.AttachmentResult result = client.uploadAttachmentWithRetry(
+                                staged, displayName, mime,
+                                JarvisFsClient.DEFAULT_UPLOAD_ATTEMPTS,
+                                JarvisFsClient.DEFAULT_MAX_ATTACHMENT_BYTES,
+                                false, null);
+                        if (result != null && result.uploadedPath != null && !result.uploadedPath.isEmpty()) {
+                            uploadedItems.put(result.toChatItemJson());
+                            okCount++;
+                        } else {
+                            failCount++;
+                        }
+                    } catch (AttachmentStagingHelper.AttachmentTooLargeException e) {
+                        failCount++;
+                        runOnUiThread(() -> toast("有文件超过 250MB 上限，已跳过"));
+                    } catch (AttachmentStagingHelper.EmptyAttachmentException e) {
+                        failCount++;
+                        runOnUiThread(() -> toast("所选文件为空，已跳过"));
+                    } catch (Exception e) {
+                        failCount++;
+                        Log.w("MuseUpload", "client chat upload failed: " + e.getMessage());
+                    } finally {
+                        if (staged != null && staged.exists()) {
+                            //noinspection ResultOfMethodCallIgnored
+                            staged.delete();
+                        }
+                    }
+                }
+                final int finalOk = okCount;
+                final int finalTotal = rawUris.length;
+                final int finalFail = failCount;
+                if (uploadedItems.length() == 0) {
+                    runOnUiThread(() -> toast("客户端上传失败：" + finalFail + "/" + finalTotal + " 个文件未成功"));
+                    return;
+                }
+                WebView target = webViews != null ? webViews.snapshot().get(aid) : null;
+                if (target == null) {
+                    runOnUiThread(() -> toast("已上传 " + finalOk + " 个附件，但当前页面已关闭"));
+                    return;
+                }
+                final String js = "(function(){try{var n=window.__museJarvisAddPendingAttachments("
+                        + uploadedItems + ");return n;}catch(e){return -1;}})();";
+                target.post(() -> target.evaluateJavascript(js, raw -> {
+                    int attached = 0;
+                    try {
+                        if (raw != null) {
+                            String v = raw.trim();
+                            if (v.startsWith("\"") && v.endsWith("\"") && v.length() >= 2) {
+                                v = v.substring(1, v.length() - 1);
+                            }
+                            attached = Integer.parseInt(v);
+                        }
+                    } catch (Exception ignored) {
+                    }
+                    if (attached > 0) {
+                        toast("已附带 " + attached + " 个客户端上传附件，输入文字后发送即可");
+                    } else {
+                        toast("上传成功 " + finalOk + " 个，但未注入当前页面，请刷新对话页后重试");
+                    }
+                }));
+            } finally {
+                clientChatUploadInFlight = false;
+            }
+        });
+    }
+
+    private static String queryClientUploadName(Context ctx, Uri uri) {
+        try (Cursor c = ctx.getContentResolver().query(
+                uri, new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null)) {
+            if (c != null && c.moveToFirst()) {
+                String n = c.getString(0);
+                if (n != null && !n.trim().isEmpty()) return n.trim();
+            }
+        } catch (Exception ignored) {
+        }
+        String last = uri.getLastPathSegment();
+        return (last == null || last.trim().isEmpty()) ? "upload" : last;
+    }
+
+    private static String guessClientUploadMime(String name) {
+        if (name == null) return "application/octet-stream";
+        int dot = name.lastIndexOf('.');
+        if (dot < 0 || dot == name.length() - 1) return "application/octet-stream";
+        String ext = name.substring(dot + 1).toLowerCase(Locale.ROOT);
+        String mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext);
+        return (mime == null || mime.isEmpty()) ? "application/octet-stream" : mime;
+    }
+
+    /**
      * 后台 64 KiB 流式暂存系统选择器返回的附件到 cacheDir/uploads 并转为本应用 FileProvider Uri，
      * 防止国产 ROM 临时 content:// 权限失效、中文特殊文件名异常及超大文件 OOM；无论成败必回调 ValueCallback。
      */
@@ -2987,6 +3154,17 @@ public class MainActivity extends AppCompatActivity {
 
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        if (requestCode == REQ_CLIENT_CHAT_UPLOAD) {
+            long uploadAccountId = pendingClientChatAccountId;
+            pendingClientChatAccountId = -1L;
+            if (resultCode == RESULT_OK) {
+                Uri[] uris = FileChooserHelper.extractUris(resultCode, data, null, false);
+                if (uris != null && uris.length > 0) {
+                    uploadClientChatFiles(uploadAccountId, uris);
+                }
+            }
+            return;
+        }
         if (requestCode == REQ_FILE && fileCallback != null) {
             boolean cameraReady = pendingCameraFile != null
                     && pendingCameraFile.exists()
