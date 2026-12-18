@@ -2790,7 +2790,25 @@ public class MainActivity extends AppCompatActivity {
             try {
                 JarvisSessionStore.Credentials creds = JarvisSessionStore.loadBlocking(appCtx, aid);
                 if (!creds.isReady()) {
-                    runOnUiThread(() -> toast("未捕获到客户端上传凭据（VM_JWT），请先打开一次 System files 或对话页后重试"));
+                    // 旧版本可能把 https://muse.ai/ 误存为 baseUrl；先让页面重新探测 /hatch/fetch_vms 的 VM 网关与 vm_auth_token
+                    WebView probeWv = webViews != null ? webViews.snapshot().get(aid) : null;
+                    if (probeWv != null) {
+                        probeWv.post(() -> probeWv.evaluateJavascript(
+                                "(function(){try{if(window.__museJarvisProbeVm)window.__museJarvisProbeVm();return 1;}catch(e){return 0;}})();",
+                                null));
+                        for (int wait = 0; wait < 4 && !creds.isReady(); wait++) {
+                            try {
+                                Thread.sleep(1000L);
+                            } catch (InterruptedException ie) {
+                                Thread.currentThread().interrupt();
+                                break;
+                            }
+                            creds = JarvisSessionStore.loadBlocking(appCtx, aid);
+                        }
+                    }
+                }
+                if (!creds.isReady()) {
+                    runOnUiThread(() -> toast("未捕获到 VM 网关地址或 VM_JWT，请刷新对话页 / System files 后重试"));
                     return;
                 }
                 Account account = store != null ? store.findById(aid) : null;

@@ -36,6 +36,10 @@ public class JarvisSessionStoreTest {
                 "https://vm-1.ecto1usercontent.com/",
                 JarvisSessionStore.extractBaseUrl("wss://vm-1.ecto1usercontent.com/ws?token=eyJhbGciOiJIUzI1NiJ9.x.y"));
         assertNull(JarvisSessionStore.extractBaseUrl("https://muse.ai/thread/123"));
+        // muse.ai / meta.ai 是 Web 主机，不能当作 Jarvis 文件网关
+        assertNull(JarvisSessionStore.extractBaseUrl("https://muse.ai/fs/list"));
+        assertNull(JarvisSessionStore.extractBaseUrl("https://api.muse.ai/fs/upload"));
+        assertNull(JarvisSessionStore.extractBaseUrl("wss://muse.ai/gateway/abc/ws"));
     }
 
     @Test
@@ -87,6 +91,10 @@ public class JarvisSessionStoreTest {
         assertTrue(new JarvisSessionStore.Credentials("https://muse.ai/", "", "").isBareMuseRootWithoutJwt());
         assertFalse(new JarvisSessionStore.Credentials("https://muse.ai/", "eyJabc12345678901234", "").isBareMuseRootWithoutJwt());
         assertFalse(new JarvisSessionStore.Credentials("https://vm-1.ecto1usercontent.com/", "", "").isBareMuseRootWithoutJwt());
+        // 旧版本误存的 muse.ai + JWT 不能算就绪，必须重新捕获 VM 网关
+        assertFalse(new JarvisSessionStore.Credentials("https://muse.ai/", "eyJabc12345678901234", "").isReady());
+        assertFalse(new JarvisSessionStore.Credentials("https://muse.ai/", "eyJabc12345678901234", "").hasValidBaseUrl());
+        assertTrue(new JarvisSessionStore.Credentials("https://vm-1.ecto1usercontent.com/abc/", "eyJabc12345678901234", "").isReady());
 
         JarvisSessionStore.recordTrace(99999L, "WS_OPEN", "wss://vm.ecto1usercontent.com/gateway/u1/ws");
         String summary = JarvisSessionStore.getTraceSummary(99999L);
@@ -107,5 +115,11 @@ public class JarvisSessionStoreTest {
         assertTrue(js.contains("openClientChatUpload"));
         assertTrue(js.contains("__muse_chat_upload_bar"));
         assertTrue(js.contains("openSystemFilesUpload"));
+        // VM 网关过滤与 /hatch/fetch_vms 探测
+        assertTrue(js.contains("isDisallowedBaseHost"));
+        assertTrue(js.contains("vm_auth_token"));
+        assertTrue(js.contains("probeVmList"));
+        assertTrue(js.contains("__museJarvisProbeVm"));
+        assertTrue(js.contains("/hatch/fetch_vms?notary_token=true"));
     }
 }

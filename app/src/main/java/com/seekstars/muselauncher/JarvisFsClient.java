@@ -226,6 +226,30 @@ public final class JarvisFsClient {
         }
     }
 
+    /**
+     * 判断 baseUrl 是否是可用于原生 /fs/* 调用的 VM 网关地址。
+     * muse.ai / meta.ai 的 Web 前端与 API 主机不是 Jarvis 文件网关，向它们 POST /fs/list 只会得到 403，
+     * 且历史版本曾把 https://muse.ai/gateway/... 误解析并持久化为 baseUrl，因此这里统一拒绝。
+     */
+    public static boolean isValidFsBaseUrl(String baseUrl) {
+        if (baseUrl == null) return false;
+        String s = baseUrl.trim();
+        if (!s.startsWith("https://")) return false;
+        try {
+            URI u = URI.create(s);
+            String host = u.getHost();
+            if (host == null || host.trim().isEmpty()) return false;
+            String h = host.toLowerCase(Locale.ROOT);
+            if (h.equals("muse.ai") || h.equals("www.muse.ai") || h.equals("api.muse.ai")
+                    || h.equals("meta.ai") || h.equals("www.meta.ai") || h.equals("api.meta.ai")) {
+                return false;
+            }
+            return true;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
     public static String quotePath(String path) {
         if (path == null) return "";
         String trimmed = path.startsWith("/") ? path.substring(1) : path;

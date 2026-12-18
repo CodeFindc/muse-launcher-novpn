@@ -34,6 +34,20 @@ public class JarvisClientUploadTest {
     }
 
     @Test
+    public void fsBaseUrl_rejectsWebHostsAndAcceptsVmGateway() {
+        assertFalse(JarvisFsClient.isValidFsBaseUrl("https://muse.ai/"));
+        assertFalse(JarvisFsClient.isValidFsBaseUrl("https://muse.ai/fs/list"));
+        assertFalse(JarvisFsClient.isValidFsBaseUrl("https://api.muse.ai/"));
+        assertFalse(JarvisFsClient.isValidFsBaseUrl("https://www.muse.ai/"));
+        assertFalse(JarvisFsClient.isValidFsBaseUrl("https://meta.ai/"));
+        assertFalse(JarvisFsClient.isValidFsBaseUrl("http://muse.ai/"));
+        assertFalse(JarvisFsClient.isValidFsBaseUrl(null));
+        assertTrue(JarvisFsClient.isValidFsBaseUrl("https://vm-1.ecto1usercontent.com/abc/"));
+        assertTrue(JarvisFsClient.isValidFsBaseUrl("https://vm-1.metaaiusercontent.com/"));
+        assertTrue(JarvisFsClient.isValidFsBaseUrl("https://custom-vm.example.com/u1/"));
+    }
+
+    @Test
     public void uploadDeadline_matchesClientSizeFormula() {
         assertEquals(180_000L, JarvisFsClient.uploadDeadlineMs(0L));
         assertEquals(181_000L, JarvisFsClient.uploadDeadlineMs(64L * 1024L));

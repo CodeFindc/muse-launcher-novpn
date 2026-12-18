@@ -61,6 +61,8 @@ public class FileManagerActivity extends AppCompatActivity {
     private Account currentAccount;
     private long accountId = -1L;
     private boolean autoPickUpload = false;
+    private boolean gatewayRetryScheduled = false;
+    private int gatewayRetryCount = 0;
     private boolean credentialsConnected = false;
     private String initialPathExtra = "";
 
@@ -178,8 +180,12 @@ public class FileManagerActivity extends AppCompatActivity {
             String rawBase = etBaseUrl.getText().toString().trim();
             String jwt = etJwt.getText().toString().trim();
             String resolved = JarvisFsClient.jarvisHttpBaseUrl(rawBase);
-            String cookie = resolved != null ? JarvisSessionStore.getAccountCookie(accountId, resolved) : "";
-            if (resolved == null || (jwt.isEmpty() && cookie.isEmpty())) {
+            if (resolved == null || !JarvisFsClient.isValidFsBaseUrl(resolved)) {
+                Toast.makeText(this, "Base URL 必须是 VM 网关地址（不能是 muse.ai / meta.ai），可填 wss://vm-.../gateway/.../ws", Toast.LENGTH_LONG).show();
+                return;
+            }
+            String cookie = JarvisSessionStore.getAccountCookie(accountId, resolved);
+            if (jwt.isEmpty() && cookie.isEmpty()) {
                 Toast.makeText(this, "请填写有效的 https:// 或 wss:// 网关地址及 VM_JWT", Toast.LENGTH_SHORT).show();
                 return;
             }
@@ -245,10 +251,11 @@ public class FileManagerActivity extends AppCompatActivity {
                 cleanupStaleTempUploads();
             }
             JarvisSessionStore.Credentials creds = JarvisSessionStore.loadBlocking(getApplicationContext(), accountId);
-            String effectiveBase = creds.hasBaseUrl() ? creds.baseUrl : "https://muse.ai/";
+            String effectiveBase = creds.hasValidBaseUrl() ? creds.baseUrl : "https://muse.ai/";
             String accountCookie = JarvisSessionStore.getAccountCookie(accountId, effectiveBase);
             boolean canAutoConnect = creds.isReady()
-                    || (creds.hasBaseUrl() && !creds.isBareMuseRootWithoutJwt() && !accountCookie.isEmpty());
+                    || (creds.hasValidBaseUrl() && !accountCookie.isEmpty());
+            if (canAutoConnect) gatewayRetryCount = 0;
             JarvisSessionStore.CaptureDiag diag = JarvisSessionStore.getDiagnostics(accountId);
             runUiSafe(() -> {
                 if (initialPathExtra.isEmpty() && !creds.lastDir.isEmpty()) {
@@ -266,14 +273,14 @@ public class FileManagerActivity extends AppCompatActivity {
                     }
                 } else {
                     credentialsConnected = false;
-                    if (!creds.baseUrl.isEmpty() && !creds.isBareMuseRootWithoutJwt()) {
-                        etBaseUrl.setText(creds.baseUrl);
-                    }
+                    etBaseUrl.setText(creds.hasValidBaseUrl() ? creds.baseUrl : "");
                     if (!creds.jwt.isEmpty()) etJwt.setText(creds.jwt);
                     layoutConfig.setVisibility(View.VISIBLE);
                     StringBuilder status = new StringBuilder();
+                    boolean baseInvalid = creds.hasBaseUrl() && !creds.hasValidBaseUrl();
                     status.append("未捕获完整凭据（Base URL: ")
-                            .append(creds.hasBaseUrl() && !creds.isBareMuseRootWithoutJwt() ? "已捕获" : "未捕获")
+                            .append(creds.hasValidBaseUrl() ? "已就绪"
+                                    : (baseInvalid ? "无效(" + creds.baseUrl + ")" : "未捕获"))
                             .append(" | VM_JWT: ")
                             .append(!creds.jwt.isEmpty() ? "已捕获" : "未捕获")
                             .append(" | Cookie: ")
@@ -282,8 +289,21 @@ public class FileManagerActivity extends AppCompatActivity {
                     if (diag != null && !diag.lastObservedUrl.isEmpty()) {
                         status.append(" · 最近观测: ").append(diag.lastSource);
                     }
-                    status.append("。可点「抓包诊断」查看网页真实请求，或在此填入 Base URL 与 VM_JWT");
+                    if (baseInvalid) {
+                        status.append("。muse.ai / meta.ai 是网页主机，没有 Jarvis /fs 接口，不能作为网关；");
+                    }
+                    status.append("请刷新对话页或 System files 重新捕获 VM 网关，也可在此填入 wss://vm-.../gateway/.../ws 与 VM_JWT");
                     tvStatus.setText(status.toString());
+                    if (!canAutoConnect && !gatewayRetryScheduled && gatewayRetryCount < 3) {
+                        gatewayRetryScheduled = true;
+                        gatewayRetryCount++;
+                        tvStatus.postDelayed(() -> {
+                            gatewayRetryScheduled = false;
+                            if (!credentialsConnected && !isFinishing() && !isDestroyed()) {
+                                loadCredentialsAndConnectAsync(false);
+                            }
+                        }, 2000L);
+                    }
                 }
             });
         });
@@ -298,7 +318,8 @@ public class FileManagerActivity extends AppCompatActivity {
             String traces = JarvisSessionStore.getTraceSummary(accountId);
             StringBuilder report = new StringBuilder();
             report.append("AccountId: ").append(accountId).append('\n');
-            report.append("Saved Base URL: ").append(creds.baseUrl.isEmpty() ? "(空)" : creds.baseUrl).append('\n');
+            report.append("Saved Base URL: ").append(creds.baseUrl.isEmpty() ? "(空)" : creds.baseUrl)
+                    .append(creds.hasBaseUrl() && !creds.hasValidBaseUrl() ? "  [无效：muse.ai/meta.ai 不是 VM 文件网关]" : "").append('\n');
             report.append("Saved VM_JWT: ").append(creds.jwt.isEmpty()
                     ? "(空)" : ("已捕获(len=" + creds.jwt.length() + ", prefix=" + creds.jwt.substring(0, Math.min(8, creds.jwt.length())) + "…)")).append('\n');
             report.append("muse.ai Cookie 键名: ").append(JarvisSessionStore.describeCookieNames(museCookie)).append('\n');
@@ -340,7 +361,7 @@ public class FileManagerActivity extends AppCompatActivity {
         String rawBase = etBaseUrl.getText().toString().trim();
         String jwt = etJwt.getText().toString().trim();
         String resolved = JarvisFsClient.jarvisHttpBaseUrl(rawBase);
-        if (resolved == null) return null;
+        if (resolved == null || !JarvisFsClient.isValidFsBaseUrl(resolved)) return null;
         String cookie = JarvisSessionStore.getAccountCookie(accountId, resolved);
         if (jwt.isEmpty() && cookie.isEmpty()) return null;
         String rawProxy = currentAccount != null ? currentAccount.proxy : null;
