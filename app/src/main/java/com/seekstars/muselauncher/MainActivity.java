@@ -341,8 +341,8 @@ public class MainActivity extends AppCompatActivity {
     private long pendingWebFilesAccountId = -1L;
     private volatile boolean clientChatUploadInFlight = false;
     private volatile boolean webInjectFilesInFlight = false;
-    private static final long WEB_INJECT_MAX_FILE_BYTES = 64L * 1024L * 1024L;
-    private static final int WEB_INJECT_CHUNK_BYTES = 131072;
+    private static final long WEB_INJECT_MAX_FILE_BYTES = AttachmentStagingHelper.DEFAULT_MAX_FILE_BYTES;
+    private static final int WEB_INJECT_CHUNK_BYTES = 262144;
     private static final ConcurrentHashMap<Long, List<WebInjectFile>> WEB_INJECT_FILES = new ConcurrentHashMap<>();
 
     public static final class WebInjectFile {
@@ -2909,7 +2909,7 @@ public class MainActivity extends AppCompatActivity {
                 });
             } catch (AttachmentStagingHelper.AttachmentTooLargeException e) {
                 clearPendingWebUpload(aid);
-                runOnUiThread(() -> toast("文件超过 64MB 注入上限，请改用网页内直接选择文件"));
+                runOnUiThread(() -> toast("文件超过 250MB 上限，已跳过"));
                 webInjectFilesInFlight = false;
             } catch (Exception e) {
                 clearPendingWebUpload(aid);
