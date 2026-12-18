@@ -2725,7 +2725,44 @@ public class MainActivity extends AppCompatActivity {
     // ---------- 附件上传（修复 + 号上传失败） ----------
 
     /** 拉起 Jarvis 文件管理/快捷上传前，先在当前 WebView 触发一次主动扫描，尽量补齐页面中已存在的凭据。 */
+    /** 原生快捷上传入口：先用网页当前 file input 准备注入目标，再走原生选择器，最终由网页 Noise fs.write 上传。 */
+    private void startWebNoiseUploadPicker() {
+        if (isFinishing() || isDestroyed()) return;
+        if (webInjectFilesInFlight || clientChatUploadInFlight) {
+            toast("附件正在上传，请稍候");
+            return;
+        }
+        final long id = store != null ? store.getCurrentId() : -1L;
+        final WebView wv = currentWebView;
+        if (id <= 0 || wv == null) {
+            toast("请先打开账号网页");
+            return;
+        }
+        wv.evaluateJavascript(
+                "(function(){try{if(window.__museJarvisRememberWebFileInput)return window.__museJarvisRememberWebFileInput()?'ok':'no_input';return 'no_hook';}catch(e){return 'err';}})();",
+                raw -> {
+                    String r = raw == null ? "" : raw;
+                    if (!r.contains("ok") || r.contains("no_input") || r.contains("no_hook")) {
+                        toast("当前页面没有可用的上传输入框，请打开 System files 或对话页");
+                        return;
+                    }
+                    pendingClientChatAccountId = id;
+                    try {
+                        startActivityForResult(
+                                FileChooserHelper.buildMultiPickerIntent(getString(R.string.chooser_pick_file)),
+                                REQ_CLIENT_CHAT_UPLOAD);
+                    } catch (Exception e) {
+                        pendingClientChatAccountId = -1L;
+                        toast("无法打开文件选择器");
+                    }
+                });
+    }
+
     private void launchJarvisFileManager(boolean autoPickUpload) {
+        if (autoPickUpload) {
+            startWebNoiseUploadPicker();
+            return;
+        }
         final long currentId = store != null ? store.getCurrentId() : -1L;
         Runnable openActivity = () -> {
             if (isFinishing() || isDestroyed()) return;

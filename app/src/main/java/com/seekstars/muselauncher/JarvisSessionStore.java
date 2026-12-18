@@ -886,6 +886,7 @@ public final class JarvisSessionStore {
                 + "    return 'ok:'+info.length;"
                 + "  }catch(e){trace('WEB_INJECT','error '+String(e));return 'error:'+String(e);}"
                 + "};"
+                + "window.__museJarvisRememberWebFileInput=rememberWebFileInput;"
                 + "function isChatUploadPage(){"
                 + "  try{"
                 + "    var p=(location.pathname||'').toLowerCase();"
