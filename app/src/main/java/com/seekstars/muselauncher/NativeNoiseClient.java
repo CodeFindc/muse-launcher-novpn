@@ -59,6 +59,7 @@ public final class NativeNoiseClient {
     private final CountDownLatch handshakeDone = new CountDownLatch(1);
     private final Object stateLock = new Object();
     private volatile Throwable failure;
+    private volatile String stage = "init";
     private NoiseXX noise;
     private NoiseXX.CipherState sendCs;
     private NoiseXX.CipherState recvCs;
@@ -104,10 +105,7 @@ public final class NativeNoiseClient {
         if (host == null || host.isEmpty()) throw new IOException("edge host missing");
         int port = u.getPort();
         String authority = host + (port > 0 ? ":" + port : "");
-        String pref = u.getPath() == null ? "" : u.getPath();
-        while (pref.startsWith("/")) pref = pref.substring(0, 0) + pref.substring(1);
-        if (!pref.isEmpty() && !pref.endsWith("/")) pref += "/";
-        StringBuilder sb = new StringBuilder("wss://").append(authority).append("/").append(pref).append("v1/noise");
+        StringBuilder sb = new StringBuilder("wss://").append(authority).append("/v1/noise");
         sb.append("?vm_id=").append(enc(vmId));
         sb.append("&auth_token=").append(enc(jwt));
         if (!notaryToken.isEmpty()) sb.append("&notary_token=").append(enc(notaryToken));
@@ -132,7 +130,8 @@ public final class NativeNoiseClient {
         for (Pending p : pending.values()) {
             if (p.result == null) {
                 HttpResult r = new HttpResult();
-                r.error = "Noise 通道失败: " + (t == null ? "unknown" : (t.getMessage() == null ? t.toString() : t.getMessage()));
+                r.error = "Noise 通道失败 [" + stage + "] "
+                        + (t == null ? "unknown" : (t.getClass().getName() + ": " + (t.getMessage() == null ? "(no message)" : t.getMessage())));
                 p.result = r;
             }
             p.done.countDown();
@@ -163,7 +162,8 @@ public final class NativeNoiseClient {
                 try {
                     handleIncoming(bytes.toByteArray());
                 } catch (Throwable t) {
-                    fail(t);
+                    fail(new IOException("Noise 收包处理失败 [" + stage + "] "
+                            + t.getClass().getName() + ": " + (t.getMessage() == null ? "(no message)" : t.getMessage()), t));
                     try { webSocket.close(1000, "noise error"); } catch (Exception ignored) {}
                 }
             }
@@ -173,7 +173,8 @@ public final class NativeNoiseClient {
             }
 
             @Override public void onFailure(WebSocket webSocket, Throwable t, Response response) {
-                fail(new IOException("Noise WebSocket 失败: " + t.getMessage()
+                fail(new IOException("Noise WebSocket 失败 [" + stage + "] "
+                        + (t == null ? "unknown" : (t.getClass().getName() + ": " + (t.getMessage() == null ? "(no message)" : t.getMessage())))
                         + (response == null ? "" : " http=" + response.code())));
             }
 
@@ -181,14 +182,22 @@ public final class NativeNoiseClient {
                 fail(new IOException("Noise WebSocket 已关闭 code=" + code + " reason=" + reason));
             }
         });
-        if (!opened.await(20, TimeUnit.SECONDS)) throw new IOException("Noise WebSocket 连接超时");
+        stage = "wait-open";
+        if (!opened.await(20, TimeUnit.SECONDS)) throw new IOException("Noise WebSocket 连接超时 [wait-open]");
         if (failure != null) throw asException(failure);
+        stage = "send-msg1";
         noise = new NoiseXX();
         noise.initialize();
-        byte[] message1 = noise.writeMessage1(NoiseXX.randomBytes(34));
+        byte[] nonce = NoiseXX.randomBytes(32);
+        byte[] payload = new byte[34];
+        payload[0] = 0x0a;
+        payload[1] = 0x20;
+        System.arraycopy(nonce, 0, payload, 2, 32);
+        byte[] message1 = noise.writeMessage1(payload);
         boolean sent = ws.send(ByteString.of(message1));
-        if (!sent) throw new IOException("Noise message1 发送失败");
-        if (!handshakeDone.await(20, TimeUnit.SECONDS)) throw new IOException("Noise 握手超时");
+        if (!sent) throw new IOException("Noise message1 发送失败 [send-msg1]");
+        stage = "wait-msg2";
+        if (!handshakeDone.await(20, TimeUnit.SECONDS)) throw new IOException("Noise 握手超时 [wait-msg2]");
         if (failure != null) throw asException(failure);
         synchronized (stateLock) {
             if (!handshakeEstablished) throw new IOException("Noise 握手未完成");
@@ -202,13 +211,16 @@ public final class NativeNoiseClient {
     private void handleIncoming(byte[] raw) throws Exception {
         synchronized (stateLock) {
             if (!handshakeEstablished) {
+                stage = "read-msg2(len=" + raw.length + ")";
                 noise.readMessage2(raw);
+                stage = "write-msg3";
                 byte[] message3 = noise.writeMessage3(new byte[0]);
                 ws.send(ByteString.of(message3));
                 NoiseXX.CipherState[] cs = noise.split();
                 sendCs = cs[0];
                 recvCs = cs[1];
                 handshakeEstablished = true;
+                stage = "handshake-ok";
                 handshakeDone.countDown();
                 return;
             }
@@ -343,6 +355,7 @@ public final class NativeNoiseClient {
     /** 发送普通 JSON 请求（GET/POST）。 */
     public HttpResult request(String verb, String path, String contentType, byte[] body) throws Exception {
         connect();
+        stage = "request";
         try {
             List<String[]> headers = new ArrayList<>();
             headers.add(new String[]{"x-app-id", APP_ID});
@@ -365,6 +378,7 @@ public final class NativeNoiseClient {
             return r;
         }
         connect();
+        stage = "upload";
         try {
             String boundary = "----MuseNoise" + UUID.randomUUID().toString().replace("-", "");
             StringBuilder sb = new StringBuilder();

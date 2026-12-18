@@ -137,6 +137,8 @@ public final class HatchNativeChannel {
             if (!resp.ok()) {
                 return new JarvisFsClient.ListResult(false, normalizedPath, new ArrayList<>(),
                         "原生 Noise /fs/list " + (resp.error != null ? resp.error : ("HTTP " + resp.status))
+                                + " vm_id=" + vmId + " notary=" + (notaryToken.isEmpty() ? "no" : "yes")
+                                + " auth=" + (jwt.isEmpty() ? "no" : "yes")
                                 + " " + snippet(resp.text()));
             }
             return parseListBody(resp.text(), normalizedPath);
@@ -197,7 +199,9 @@ public final class HatchNativeChannel {
                     overwrite, optimisticForSend);
             if (resp.error != null) {
                 return new JarvisFsClient.WriteResult(false, null, 0,
-                        "原生 Noise /fs/upload 失败: " + resp.error, "transport", 0);
+                        "原生 Noise /fs/upload 失败: " + resp.error
+                                + " vm_id=" + vmId + " notary=" + (notaryToken.isEmpty() ? "no" : "yes")
+                                + " auth=" + (jwt.isEmpty() ? "no" : "yes"), "transport", 0);
             }
             JarvisFsClient.WriteResult wr = JarvisFsClient.parseUploadResponse(resp.status, resp.text(), targetPath);
             if (!wr.ok) {
@@ -212,17 +216,13 @@ public final class HatchNativeChannel {
     }
 
     private String edgeBaseHost() {
-        if (edgeHost.startsWith("http")) return edgeHost;
-        String p = pathPrefix == null ? "" : pathPrefix;
-        if (!p.isEmpty() && !p.endsWith("/")) p += "/";
-        return "https://" + edgeHost + "/" + p;
+        // Noise 网关始终是 host 根路径 /v1/noise；base 里的密钥路径只给直连 HTTP 用。
+        return edgeHost.startsWith("http") ? edgeHost : ("https://" + edgeHost + "/");
     }
 
     private String apiPath(String api) {
-        String p = pathPrefix == null ? "" : pathPrefix;
-        while (p.startsWith("/")) p = p.substring(1);
-        if (p.endsWith("/")) p = p.substring(0, p.length() - 1);
-        return p.isEmpty() ? ("/" + api) : ("/" + p + "/" + api);
+        // 网页 Noise RPC 的 ApplicationRequest.path 就是 /fs/list、/fs/upload。
+        return "/" + api;
     }
 
     private static String snippet(String text) {
