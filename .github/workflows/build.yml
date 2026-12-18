@@ -5,6 +5,11 @@ on:
     branches: [main, master]
   pull_request:
   workflow_dispatch:
+    inputs:
+      rebuild_libbox:
+        description: "Force rebuild sing-box libbox.aar (ignore cache)"
+        type: boolean
+        default: false
 
 jobs:
   build:
@@ -18,12 +23,26 @@ jobs:
           distribution: temurin
           java-version: "17"
 
+      - name: Setup Gradle (with cache)
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Cache sing-box libbox.aar
+        id: cache-libbox
+        if: ${{ !inputs.rebuild_libbox }}
+        uses: actions/cache@v4
+        with:
+          path: app/libs/libbox.aar
+          key: libbox-aar-${{ runner.os }}-${{ hashFiles('scripts/build-libbox.sh') }}
+
       - name: Set up Go
+        if: steps.cache-libbox.outputs.cache-hit != 'true'
         uses: actions/setup-go@v5
         with:
           go-version: "1.26"
+          cache: false
 
-      - name: Ensure Android SDK 34 & NDK
+      - name: Ensure Android SDK 34 & NDK (for libbox build)
+        if: steps.cache-libbox.outputs.cache-hit != 'true'
         run: |
           echo "ANDROID_HOME=$ANDROID_HOME"
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
@@ -31,13 +50,19 @@ jobs:
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/26.3.11579264" >> "$GITHUB_ENV"
 
       - name: Build full-featured sing-box libbox.aar
+        if: steps.cache-libbox.outputs.cache-hit != 'true'
         run: bash scripts/build-libbox.sh
 
-      - name: Run unit tests
-        run: ./gradlew testDebugUnitTest --stacktrace
+      - name: Ensure Android SDK 34 (fast check on cache hit)
+        if: steps.cache-libbox.outputs.cache-hit == 'true'
+        run: |
+          if [ ! -d "$ANDROID_HOME/platforms/android-34" ] || [ ! -d "$ANDROID_HOME/build-tools/34.0.0" ]; then
+            yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-34" "build-tools;34.0.0"
+          fi
 
-      - name: Build release APK
-        run: ./gradlew assembleRelease --stacktrace
+      - name: Run unit tests and build release APK
+        run: ./gradlew testDebugUnitTest assembleRelease --stacktrace
 
       - name: Generate SHA256 checksum
         run: |
