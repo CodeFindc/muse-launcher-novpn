@@ -380,7 +380,8 @@ public class FileManagerActivity extends AppCompatActivity {
             if (noiseAuth == null || noiseAuth.isEmpty()) noiseAuth = creds.jwt;
             HatchNativeChannel nc = new HatchNativeChannel(
                     base, creds.vmHost, noiseAuth, cookie, resolveAccountUserAgent(),
-                    "", JarvisSessionStore.getNotaryToken(getApplicationContext(), accountId));
+                    JarvisSessionStore.getVmId(getApplicationContext(), accountId),
+                    JarvisSessionStore.getNotaryToken(getApplicationContext(), accountId));
             return nc.isConfigured() ? nc : null;
         } catch (Throwable ignored) {
             return null;

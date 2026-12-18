@@ -2934,7 +2934,7 @@ public class MainActivity extends AppCompatActivity {
             if (noiseAuth == null || noiseAuth.isEmpty()) noiseAuth = creds.jwt;
             HatchNativeChannel channel = new HatchNativeChannel(
                     edgeBase, vmHost, noiseAuth, cookie, JarvisFsClient.DEFAULT_USER_AGENT,
-                    "", JarvisSessionStore.getNotaryToken(appCtx, aid));
+                    JarvisSessionStore.getVmId(appCtx, aid), JarvisSessionStore.getNotaryToken(appCtx, aid));
             JarvisSessionStore.recordTrace(aid, "NATIVE_UP_START",
                     "mode=" + uploadMode + " vmHost=" + vmHost + " edge=" + channel.edgeHost());
             List<WebInjectFile> staged = new ArrayList<>();
