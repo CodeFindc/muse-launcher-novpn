@@ -369,6 +369,21 @@ public class FileManagerActivity extends AppCompatActivity {
         return new JarvisFsClient(resolved, jwt, rawProxy, cookie, ua, 600_000);
     }
 
+    /** 原生第二通道（APK /fs/upload + VM_JWT，经 hatch 边缘 + VM Host）；未捕获 VM 主机时返回 null。 */
+    private HatchNativeChannel buildNativeClient() {
+        try {
+            JarvisSessionStore.Credentials creds = JarvisSessionStore.loadBlocking(getApplicationContext(), accountId);
+            if (creds.jwt.isEmpty() || creds.vmHost.isEmpty()) return null;
+            String base = creds.hasValidBaseUrl() ? creds.baseUrl : "https://hatch.metaaivm.com/";
+            String cookie = JarvisSessionStore.getAccountCookie(accountId, base);
+            HatchNativeChannel nc = new HatchNativeChannel(
+                    base, creds.vmHost, creds.jwt, cookie, resolveAccountUserAgent());
+            return nc.isConfigured() ? nc : null;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
     private String resolveAccountUserAgent() {
         try {
             if (currentAccount != null) {
@@ -392,7 +407,8 @@ public class FileManagerActivity extends AppCompatActivity {
 
     private void refreshDirectory() {
         JarvisFsClient client = buildClient();
-        if (client == null) {
+        HatchNativeChannel nativeClient = buildNativeClient();
+        if (client == null && nativeClient == null) {
             tvStatus.setText("未配置有效凭据");
             return;
         }
@@ -403,22 +419,43 @@ public class FileManagerActivity extends AppCompatActivity {
         tvStatus.setText("正在加载: " + targetPath);
 
         executor.execute(() -> {
-            JarvisFsClient.ListResult res = client.listDirectory(targetPath, null);
-            JarvisSessionStore.recordTrace(accountId, res.ok ? "FS_LIST_OK" : "FS_LIST_ERR",
-                    (res.ok ? "ok " : "fail ") + (res.message == null ? "" : res.message)
-                            + " path=" + targetPath);
+            JarvisFsClient.ListResult res = null;
+            if (nativeClient != null) {
+                res = nativeClient.listDirectory(targetPath, null);
+                JarvisSessionStore.recordTrace(accountId, res.ok ? "NATIVE_FS_LIST_OK" : "NATIVE_FS_LIST_ERR",
+                        (res.ok ? "ok " : "fail ") + (res.message == null ? "" : res.message)
+                                + " vmHost=" + nativeClient.vmHost() + " path=" + targetPath);
+            }
+            if ((res == null || !res.ok) && client != null) {
+                JarvisFsClient.ListResult webRes = client.listDirectory(targetPath, null);
+                JarvisSessionStore.recordTrace(accountId, webRes.ok ? "FS_LIST_OK" : "FS_LIST_ERR",
+                        (webRes.ok ? "ok " : "fail ") + (webRes.message == null ? "" : webRes.message)
+                                + " path=" + targetPath);
+                if (webRes.ok) {
+                    res = webRes;
+                } else if (res != null) {
+                    res = new JarvisFsClient.ListResult(false, targetPath, new ArrayList<>(),
+                            res.message + "；网页HTTP: " + webRes.message);
+                } else {
+                    res = webRes;
+                }
+            }
+            if (res == null) {
+                res = new JarvisFsClient.ListResult(false, targetPath, new ArrayList<>(), "无可用通道");
+            }
+            final JarvisFsClient.ListResult finalRes = res;
             runUiSafe(() -> {
                 if (reqId != listRequestSeq.get()) return;
-                if (res.ok) {
+                if (finalRes.ok) {
                     entries.clear();
-                    entries.addAll(res.entries);
+                    entries.addAll(finalRes.entries);
                     adapter.notifyDataSetChanged();
                     tvStatus.setText("目录 " + targetPath + "（共 " + entries.size() + " 项）");
                 } else {
                     String authTag = (!etJwt.getText().toString().trim().isEmpty() ? "JWT" : "仅Cookie");
                     String curBase = etBaseUrl.getText().toString().trim();
-                    tvStatus.setText("加载失败 (" + authTag + " | " + curBase + "): " + res.message);
-                    if (res.message != null && (res.message.contains("HTTP 401") || res.message.contains("HTTP 403"))) {
+                    tvStatus.setText("加载失败 (" + authTag + " | " + curBase + "): " + finalRes.message);
+                    if (finalRes.message != null && (finalRes.message.contains("HTTP 401") || finalRes.message.contains("HTTP 403"))) {
                         layoutConfig.setVisibility(View.VISIBLE);
                     }
                 }
@@ -428,7 +465,8 @@ public class FileManagerActivity extends AppCompatActivity {
 
     private void uploadUris(List<Uri> uris) {
         JarvisFsClient client = buildClient();
-        if (client == null) return;
+        HatchNativeChannel nativeClient = buildNativeClient();
+        if (client == null && nativeClient == null) return;
         String currentDir = etPath.getText().toString().trim();
         if (currentDir.isEmpty()) currentDir = JarvisFsClient.UPLOAD_PATH_PREFIX;
         if (!currentDir.endsWith("/")) currentDir += "/";
@@ -471,7 +509,30 @@ public class FileManagerActivity extends AppCompatActivity {
                         }
                     };
                     JarvisFsClient.WriteResult wr = null;
-                    // 优先零拷贝流式直传（仅在已知准确长度时）；未知长度或传输异常自动降级为 64 KiB 暂存后精确长度上传
+                    // 原生第二通道：按 APK 的 /fs/upload 直传；失败再走下面的网页/HTTP 通道
+                    if (nativeClient != null) {
+                        File stagedNative = null;
+                        try {
+                            File uploadDir = new File(getCacheDir(), AttachmentStagingHelper.UPLOAD_DIR);
+                            try (InputStream nin = AttachmentStagingHelper.openUriInputStream(getContentResolver(), uri)) {
+                                if (nin == null) throw new IOException("无法读取文件");
+                                stagedNative = AttachmentStagingHelper.stageStream(nin, uploadDir, meta.name, maxBytes, null);
+                            }
+                            wr = nativeClient.uploadFile(stagedNative, remotePath, true, false, null, progressCb);
+                            JarvisSessionStore.recordTrace(accountId, wr.ok ? "NATIVE_UP_OK" : "NATIVE_UP_ERR",
+                                    (wr.ok ? "ok " : "fail ") + remotePath + " "
+                                            + (wr.message == null ? "" : wr.message));
+                        } catch (Exception ne) {
+                            JarvisSessionStore.recordTrace(accountId, "NATIVE_UP_ERR",
+                                    "exception " + (ne.getMessage() == null ? ne.toString() : ne.getMessage()));
+                        } finally {
+                            if (stagedNative != null && stagedNative.exists()) {
+                                //noinspection ResultOfMethodCallIgnored
+                                stagedNative.delete();
+                            }
+                        }
+                    }
+                    // 网页/HTTP 通道（保留）：零拷贝流式直传，未知长度或传输异常降级 64 KiB 暂存后上传
                     if (meta.size > 0) {
                         try (InputStream in = AttachmentStagingHelper.openUriInputStream(getContentResolver(), uri)) {
                             if (in == null) throw new IOException("无法读取文件");

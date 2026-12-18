@@ -150,6 +150,8 @@ public class MainActivity extends AppCompatActivity {
     private static final int REQ_SHARED_IMPORT_ZIP = 10006;
     private static final int REQ_CLIENT_CHAT_UPLOAD = 10007;
     private static final int REQ_WEB_FILES_UPLOAD = 10008;
+    private static final int REQ_NATIVE_CHAT_UPLOAD = 10009;
+    private static final int REQ_NATIVE_FILES_UPLOAD = 10010;
     private static final long SHARED_FEED_ARM_MS = 45_000L;
     private static final long MIN_SPLASH_MS = 500;
     private static final long SPLASH_TIMEOUT_MS = 8000;
@@ -339,8 +341,12 @@ public class MainActivity extends AppCompatActivity {
     private boolean pendingExportIncludeCreds = false;
     private long pendingClientChatAccountId = -1L;
     private long pendingWebFilesAccountId = -1L;
+    private long pendingNativeChatAccountId = -1L;
+    private long pendingNativeFilesAccountId = -1L;
+    private String pendingNativeFilesDir = "";
     private volatile boolean clientChatUploadInFlight = false;
     private volatile boolean webInjectFilesInFlight = false;
+    private volatile boolean nativeUploadInFlight = false;
     private static final long WEB_INJECT_MAX_FILE_BYTES = AttachmentStagingHelper.DEFAULT_MAX_FILE_BYTES;
     private static final int WEB_INJECT_CHUNK_BYTES = 262144;
     private static final ConcurrentHashMap<Long, List<WebInjectFile>> WEB_INJECT_FILES = new ConcurrentHashMap<>();
@@ -2061,6 +2067,50 @@ public class MainActivity extends AppCompatActivity {
             }
 
             @android.webkit.JavascriptInterface
+            public void openNativeChatUpload() {
+                mainHandler.post(() -> {
+                    if (isFinishing() || isDestroyed()) return;
+                    if (!MuseUrlHelper.isTrustedWebPermissionOrigin(lastPageUrlRef.get())) return;
+                    if (nativeUploadInFlight || webInjectFilesInFlight) {
+                        toast("附件正在上传，请稍候");
+                        return;
+                    }
+                    pendingNativeChatAccountId = captureAccountId;
+                    try {
+                        startActivityForResult(
+                                FileChooserHelper.buildMultiPickerIntent(getString(R.string.chooser_pick_file)),
+                                REQ_NATIVE_CHAT_UPLOAD);
+                    } catch (Exception e) {
+                        pendingNativeChatAccountId = -1L;
+                        toast("无法打开文件选择器");
+                    }
+                });
+            }
+
+            @android.webkit.JavascriptInterface
+            public void openNativeFilesUpload(String dirPath) {
+                mainHandler.post(() -> {
+                    if (isFinishing() || isDestroyed()) return;
+                    if (!MuseUrlHelper.isTrustedWebPermissionOrigin(lastPageUrlRef.get())) return;
+                    if (nativeUploadInFlight || webInjectFilesInFlight) {
+                        toast("附件正在上传，请稍候");
+                        return;
+                    }
+                    pendingNativeFilesAccountId = captureAccountId;
+                    pendingNativeFilesDir = dirPath == null ? "" : dirPath.trim();
+                    try {
+                        startActivityForResult(
+                                FileChooserHelper.buildMultiPickerIntent(getString(R.string.chooser_pick_file)),
+                                REQ_NATIVE_FILES_UPLOAD);
+                    } catch (Exception e) {
+                        pendingNativeFilesAccountId = -1L;
+                        pendingNativeFilesDir = "";
+                        toast("无法打开文件选择器");
+                    }
+                });
+            }
+
+            @android.webkit.JavascriptInterface
             public String getPendingWebUploadInfo() {
                 return pendingWebUploadInfoJson(captureAccountId);
             }
@@ -2849,6 +2899,147 @@ public class MainActivity extends AppCompatActivity {
         }
     }
 
+    /** 原生第二通道：按 APK 的 /fs/upload 直传；失败自动回退网页 Noise RPC 通道。 */
+    private void uploadViaNativeChannel(long accountId, Uri[] rawUris, String mode, String dirPath) {
+        if (rawUris == null || rawUris.length == 0) return;
+        final long aid = accountId > 0 ? accountId : (store != null ? store.getCurrentId() : -1L);
+        if (aid <= 0) {
+            toast("未找到当前账号");
+            return;
+        }
+        final String uploadMode = mode == null ? "chat" : mode;
+        final String baseDir = dirPath == null ? "" : dirPath.trim();
+        if (nativeUploadInFlight || webInjectFilesInFlight) {
+            toast("附件正在上传，请稍候");
+            return;
+        }
+        nativeUploadInFlight = true;
+        final Context appCtx = getApplicationContext();
+        runOnUiThread(() -> toast("原生通道准备上传：" + rawUris.length + " 个文件"));
+        uploadStageExecutor.execute(() -> {
+            JarvisSessionStore.Credentials creds = JarvisSessionStore.loadBlocking(appCtx, aid);
+            String vmHost = creds.vmHost;
+            if (vmHost == null || vmHost.isEmpty()) {
+                JarvisSessionStore.recordTrace(aid, "NATIVE_UP_ERR", "vmHost missing, fallback web");
+                runOnUiThread(() -> {
+                    nativeUploadInFlight = false;
+                    toast("未捕获 VM 主机，改走网页通道");
+                    injectFilesToWebPage(aid, rawUris, uploadMode);
+                });
+                return;
+            }
+            String edgeBase = creds.hasValidBaseUrl() ? creds.baseUrl : "https://hatch.metaaivm.com/";
+            String cookie = JarvisSessionStore.getAccountCookie(aid, edgeBase);
+            HatchNativeChannel channel = new HatchNativeChannel(
+                    edgeBase, vmHost, creds.jwt, cookie, JarvisFsClient.DEFAULT_USER_AGENT);
+            JarvisSessionStore.recordTrace(aid, "NATIVE_UP_START",
+                    "mode=" + uploadMode + " vmHost=" + vmHost + " edge=" + channel.edgeHost());
+            List<WebInjectFile> staged = new ArrayList<>();
+            File uploadDir = new File(appCtx.getCacheDir(), AttachmentStagingHelper.UPLOAD_DIR);
+            List<String> uploadedPaths = new ArrayList<>();
+            List<String> uploadedMimes = new ArrayList<>();
+            List<String> uploadedNames = new ArrayList<>();
+            int okCount = 0;
+            String lastError = "";
+            try {
+                for (Uri uri : rawUris) {
+                    if (uri == null) continue;
+                    String displayName = queryClientUploadName(appCtx, uri);
+                    String mime = appCtx.getContentResolver().getType(uri);
+                    if (mime == null || mime.trim().isEmpty()) mime = guessClientUploadMime(displayName);
+                    try (InputStream in = AttachmentStagingHelper.openUriInputStream(appCtx.getContentResolver(), uri)) {
+                        if (in == null) throw new IOException("无法读取所选文件");
+                        File f = AttachmentStagingHelper.stageStream(
+                                in, uploadDir, displayName, AttachmentStagingHelper.DEFAULT_MAX_FILE_BYTES,
+                                new java.util.concurrent.atomic.AtomicBoolean(false));
+                        staged.add(new WebInjectFile(f, displayName, mime, f.length()));
+                    }
+                }
+                for (WebInjectFile sf : staged) {
+                    String targetPath;
+                    boolean overwrite = true;
+                    if ("files".equals(uploadMode)) {
+                        String dir = baseDir.isEmpty() ? "workspace/user/files" : baseDir;
+                        while (dir.endsWith("/")) dir = dir.substring(0, dir.length() - 1);
+                        targetPath = dir + "/" + JarvisFsClient.sanitizeFilename(sf.name);
+                    } else {
+                        targetPath = JarvisFsClient.makeUploadPath(sf.name, JarvisFsClient.UPLOAD_PATH_PREFIX);
+                    }
+                    JarvisFsClient.WriteResult wr = channel.uploadFile(
+                            sf.file, targetPath, overwrite, false, null, null);
+                    JarvisSessionStore.recordTrace(aid, wr.ok ? "NATIVE_UP_OK" : "NATIVE_UP_ERR",
+                            (wr.ok ? "ok " : "fail ") + targetPath + " "
+                                    + (wr.message == null ? "" : wr.message));
+                    if (wr.ok && wr.path != null) {
+                        okCount++;
+                        uploadedPaths.add(wr.path);
+                        uploadedMimes.add(sf.mime);
+                        uploadedNames.add(sf.name);
+                    } else {
+                        lastError = wr.message == null ? ("HTTP " + wr.httpStatus) : wr.message;
+                    }
+                }
+            } catch (AttachmentStagingHelper.AttachmentTooLargeException e) {
+                lastError = "文件超过 250MB 上限";
+            } catch (Exception e) {
+                lastError = e.getMessage() == null ? e.toString() : e.getMessage();
+            } finally {
+                for (WebInjectFile sf : staged) {
+                    try {
+                        if (sf.file != null && sf.file.exists()) {
+                            //noinspection ResultOfMethodCallIgnored
+                            sf.file.delete();
+                        }
+                    } catch (Exception ignored) {
+                    }
+                }
+            }
+            final int finalOk = okCount;
+            final String finalErr = lastError == null ? "" : lastError;
+            if (finalOk > 0) {
+                String json = buildNativeFileRefItemsJson(uploadedPaths, uploadedMimes, uploadedNames);
+                runOnUiThread(() -> {
+                    nativeUploadInFlight = false;
+                    toast("原生通道上传成功 " + finalOk + " 个文件");
+                    WebView target = webViews != null ? webViews.snapshot().get(aid) : null;
+                    if (target != null) {
+                        if ("files".equals(uploadMode)) {
+                            target.evaluateJavascript("window.location.reload()", null);
+                        } else {
+                            String js = "try{if(window.__museJarvisAddPendingAttachments)window.__museJarvisAddPendingAttachments("
+                                    + JSONObject.quote(json) + ");}catch(e){}";
+                            target.evaluateJavascript(js, null);
+                        }
+                    }
+                });
+            } else {
+                JarvisSessionStore.recordTrace(aid, "NATIVE_UP_FALLBACK", finalErr);
+                runOnUiThread(() -> {
+                    nativeUploadInFlight = false;
+                    toast("原生通道失败，改走网页通道：" + finalErr);
+                    injectFilesToWebPage(aid, rawUris, uploadMode);
+                });
+            }
+        });
+    }
+
+    private static String buildNativeFileRefItemsJson(List<String> paths, List<String> mimes, List<String> names) {
+        try {
+            JSONArray arr = new JSONArray();
+            for (int i = 0; i < paths.size(); i++) {
+                JSONObject o = new JSONObject();
+                o.put("type", "file_ref");
+                o.put("mime_type", i < mimes.size() ? mimes.get(i) : "application/octet-stream");
+                o.put("path", paths.get(i));
+                o.put("filename", i < names.size() ? names.get(i) : "");
+                arr.put(o);
+            }
+            return arr.toString();
+        } catch (Exception e) {
+            return "[]";
+        }
+    }
+
     /** 把原生选择器选中的文件暂存后注入网页 file input，交给网页自己的 Noise fs.write 上传通道。 */
     private void injectFilesToWebPage(long accountId, Uri[] rawUris, String mode) {
         if (rawUris == null || rawUris.length == 0) return;
@@ -3394,6 +3585,30 @@ public class MainActivity extends AppCompatActivity {
                 Uri[] uris = FileChooserHelper.extractUris(resultCode, data, null, false);
                 if (uris != null && uris.length > 0) {
                     injectFilesToWebPage(uploadAccountId, uris, "files");
+                }
+            }
+            return;
+        }
+        if (requestCode == REQ_NATIVE_CHAT_UPLOAD) {
+            long uploadAccountId = pendingNativeChatAccountId;
+            pendingNativeChatAccountId = -1L;
+            if (resultCode == RESULT_OK) {
+                Uri[] uris = FileChooserHelper.extractUris(resultCode, data, null, false);
+                if (uris != null && uris.length > 0) {
+                    uploadViaNativeChannel(uploadAccountId, uris, "chat", "");
+                }
+            }
+            return;
+        }
+        if (requestCode == REQ_NATIVE_FILES_UPLOAD) {
+            long uploadAccountId = pendingNativeFilesAccountId;
+            String dir = pendingNativeFilesDir;
+            pendingNativeFilesAccountId = -1L;
+            pendingNativeFilesDir = "";
+            if (resultCode == RESULT_OK) {
+                Uri[] uris = FileChooserHelper.extractUris(resultCode, data, null, false);
+                if (uris != null && uris.length > 0) {
+                    uploadViaNativeChannel(uploadAccountId, uris, "files", dir);
                 }
             }
             return;

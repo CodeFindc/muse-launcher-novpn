@@ -1,0 +1,216 @@
+package com.seekstars.muselauncher;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.BufferedInputStream;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.net.InetAddress;
+import java.net.URI;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
+
+import okhttp3.Dns;
+import okhttp3.MediaType;
+import okhttp3.MultipartBody;
+import okhttp3.OkHttpClient;
+import okhttp3.Request;
+import okhttp3.RequestBody;
+import okhttp3.Response;
+import okio.BufferedSink;
+
+/**
+ * 原生第二通道：按官方 APK 的 HatchFileOperations 走 /fs/upload（VM_JWT + multipart），
+ * 但把 <vm_id>.metaaivm.com 通过自定义 Dns 指到 hatch 边缘 IP，让 OkHttp 用 VM 主机做 SNI/Host。
+ * 与网页 Noise RPC fs.write 通道并存；失败时调用方回退网页通道。
+ */
+public final class HatchNativeChannel {
+
+    private static final MediaType JSON = MediaType.get("application/json; charset=utf-8");
+    private static final MediaType OCTET = MediaType.get("application/octet-stream");
+
+    private final String vmHost;
+    private final String jwt;
+    private final String cookie;
+    private final String userAgent;
+    private final String edgeHost;
+    private final String pathPrefix;
+    private final OkHttpClient http;
+
+    public HatchNativeChannel(String edgeBaseUrl, String vmHost, String jwt, String cookie, String userAgent) {
+        String base = (edgeBaseUrl == null || edgeBaseUrl.trim().isEmpty())
+                ? "https://hatch.metaaivm.com/" : edgeBaseUrl.trim();
+        this.vmHost = vmHost == null ? "" : vmHost.trim().toLowerCase(Locale.ROOT);
+        this.jwt = jwt == null ? "" : jwt.trim();
+        this.cookie = cookie == null ? "" : cookie.trim();
+        this.userAgent = (userAgent == null || userAgent.trim().isEmpty())
+                ? JarvisFsClient.DEFAULT_USER_AGENT : userAgent.trim();
+        String eh = "hatch.metaaivm.com";
+        String prefix = "";
+        try {
+            URI u = URI.create(base.startsWith("wss://") ? "https://" + base.substring(6) : base);
+            if (u.getHost() != null && !u.getHost().isEmpty()) eh = u.getHost().toLowerCase(Locale.ROOT);
+            String p = u.getPath() == null ? "" : u.getPath();
+            while (p.startsWith("/")) p = p.substring(1);
+            if (!p.isEmpty() && !p.endsWith("/")) p += "/";
+            prefix = p;
+        } catch (Exception ignored) {
+        }
+        this.edgeHost = eh;
+        this.pathPrefix = prefix;
+        final String connectHost = this.edgeHost;
+        final String targetHost = this.vmHost;
+        Dns dns = hostname -> {
+            if (hostname != null && (hostname.equalsIgnoreCase(targetHost) || hostname.equalsIgnoreCase(connectHost))) {
+                return java.util.Arrays.asList(InetAddress.getAllByName(connectHost));
+            }
+            return java.util.Arrays.asList(InetAddress.getAllByName(hostname));
+        };
+        this.http = new OkHttpClient.Builder()
+                .dns(dns)
+                .connectTimeout(30, java.util.concurrent.TimeUnit.SECONDS)
+                .readTimeout(600, java.util.concurrent.TimeUnit.SECONDS)
+                .writeTimeout(600, java.util.concurrent.TimeUnit.SECONDS)
+                .build();
+    }
+
+    public boolean isConfigured() {
+        return !vmHost.isEmpty() && !jwt.isEmpty();
+    }
+
+    public String vmHost() {
+        return vmHost;
+    }
+
+    public String edgeHost() {
+        return edgeHost;
+    }
+
+    private String apiUrl(String apiPath) {
+        return "https://" + vmHost + "/" + pathPrefix + apiPath;
+    }
+
+    private Request.Builder baseRequest(String apiPath) {
+        Request.Builder b = new Request.Builder()
+                .url(apiUrl(apiPath))
+                .header("User-Agent", userAgent)
+                .header("Accept", "application/json, */*")
+                .header("Accept-Language", Locale.getDefault().toLanguageTag())
+                .header("Origin", "https://muse.ai")
+                .header("Referer", "https://muse.ai/")
+                .header("Authorization", "Bearer " + jwt);
+        if (!cookie.isEmpty()) b.header("Cookie", cookie);
+        return b;
+    }
+
+    /** 按官方协议 POST /fs/list。 */
+    public JarvisFsClient.ListResult listDirectory(String path, List<String> extensions) {
+        String normalizedPath = (path == null || path.trim().isEmpty())
+                ? JarvisFsClient.UPLOAD_PATH_PREFIX : path.trim();
+        try {
+            JSONObject payload = new JSONObject();
+            payload.put("path", normalizedPath);
+            JSONArray exts = new JSONArray();
+            if (extensions != null) for (String ext : extensions) exts.put(ext);
+            payload.put("extensions", exts);
+            Request req = baseRequest("fs/list")
+                    .post(RequestBody.create(payload.toString(), JSON))
+                    .build();
+            try (Response resp = http.newCall(req).execute()) {
+                int code = resp.code();
+                String text = resp.body() == null ? "" : resp.body().string();
+                if (code == 200) {
+                    JSONObject body = new JSONObject(text);
+                    if (body.isNull("error")) {
+                        JSONArray arr = body.optJSONArray("entries");
+                        List<JarvisFsClient.FsEntry> list = new ArrayList<>();
+                        if (arr != null) {
+                            String basePrefix = normalizedPath.endsWith("/") ? normalizedPath : normalizedPath + "/";
+                            for (int i = 0; i < arr.length(); i++) {
+                                JSONObject o = arr.optJSONObject(i);
+                                if (o == null) continue;
+                                String name = o.optString("name", "");
+                                String entryPath = o.optString("path", "");
+                                if (entryPath.isEmpty() && !name.isEmpty()) entryPath = basePrefix + name;
+                                if (name.isEmpty() && !entryPath.isEmpty()) {
+                                    int slash = entryPath.lastIndexOf('/');
+                                    name = slash >= 0 ? entryPath.substring(slash + 1) : entryPath;
+                                }
+                                boolean isDir = o.optBoolean("is_dir", false)
+                                        || "dir".equalsIgnoreCase(o.optString("type"))
+                                        || "directory".equalsIgnoreCase(o.optString("type"));
+                                long size = o.optLong("size", o.optLong("bytes", 0L));
+                                list.add(new JarvisFsClient.FsEntry(name, entryPath, isDir, size, o.toString()));
+                            }
+                        }
+                        return new JarvisFsClient.ListResult(true, normalizedPath, list, null);
+                    }
+                }
+                String snippet = text.length() > 120 ? text.substring(0, 120).replaceAll("\\s+", " ") : text.replaceAll("\\s+", " ");
+                return new JarvisFsClient.ListResult(false, normalizedPath, new ArrayList<>(),
+                        "原生 /fs/list HTTP " + code + (snippet.isEmpty() ? "" : " " + snippet));
+            }
+        } catch (Exception e) {
+            return new JarvisFsClient.ListResult(false, normalizedPath, new ArrayList<>(),
+                    "原生 /fs/list 传输失败: " + e.getMessage());
+        }
+    }
+
+    /** 按官方协议 POST /fs/upload（multipart）。 */
+    public JarvisFsClient.WriteResult uploadFile(File file, String targetPath, boolean overwrite,
+                                                boolean optimisticForSend, String requestId,
+                                                JarvisFsClient.ProgressCallback progressCallback) {
+        if (file == null || !file.exists() || !file.isFile() || file.length() <= 0) {
+            return new JarvisFsClient.WriteResult(false, null, 0, "Empty or missing file",
+                    "empty_or_missing_file", 0);
+        }
+        String rawFilename = targetPath != null && targetPath.contains("/")
+                ? targetPath.substring(targetPath.lastIndexOf('/') + 1) : file.getName();
+        String safeName = JarvisFsClient.sanitizeFilename(rawFilename.isEmpty() ? file.getName() : rawFilename);
+        try {
+            RequestBody fileBody = new RequestBody() {
+                @Override public MediaType contentType() { return OCTET; }
+                @Override public long contentLength() { return file.length(); }
+                @Override public void writeTo(BufferedSink sink) throws IOException {
+                    byte[] buf = new byte[JarvisFsClient.COPY_BUFFER];
+                    long sent = 0;
+                    try (InputStream in = new BufferedInputStream(new FileInputStream(file), JarvisFsClient.COPY_BUFFER)) {
+                        int n;
+                        while ((n = in.read(buf)) != -1) {
+                            sink.write(buf, 0, n);
+                            sent += n;
+                            if (progressCallback != null) progressCallback.onProgress(sent, file.length());
+                        }
+                    }
+                }
+            };
+            MultipartBody.Builder mb = new MultipartBody.Builder()
+                    .setType(MultipartBody.FORM)
+                    .addFormDataPart("path", targetPath)
+                    .addFormDataPart("create_parent", "true")
+                    .addFormDataPart("overwrite", overwrite ? "true" : "false");
+            if (optimisticForSend) mb.addFormDataPart("optimistic_upload_for_send", "true");
+            mb.addFormDataPart("file", safeName, fileBody);
+            Request.Builder rb = baseRequest("fs/upload").post(mb.build());
+            if (requestId != null && !requestId.isEmpty()) rb.header("x-request-id", requestId);
+            try (Response resp = http.newCall(rb.build()).execute()) {
+                int code = resp.code();
+                String text = resp.body() == null ? "" : resp.body().string();
+                JarvisFsClient.WriteResult wr = JarvisFsClient.parseUploadResponse(code, text, targetPath);
+                if (!wr.ok && code >= 400) {
+                    String snippet = text.length() > 120 ? text.substring(0, 120).replaceAll("\\s+", " ") : text;
+                    return new JarvisFsClient.WriteResult(false, null, 0,
+                            wr.message + (snippet.isEmpty() ? "" : " body=" + snippet), wr.code, code);
+                }
+                return wr;
+            }
+        } catch (Exception e) {
+            return new JarvisFsClient.WriteResult(false, null, 0,
+                    "原生 /fs/upload 传输失败: " + e.getMessage(), "transport", 0);
+        }
+    }
+}

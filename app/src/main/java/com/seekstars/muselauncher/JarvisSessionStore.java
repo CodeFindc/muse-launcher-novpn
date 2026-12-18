@@ -11,6 +11,7 @@ import androidx.webkit.WebViewFeature;
 import org.json.JSONObject;
 
 import java.net.URI;
+import java.net.URLDecoder;
 import java.text.SimpleDateFormat;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -38,6 +39,8 @@ public final class JarvisSessionStore {
 
     public static final String PREF_NAME = "jarvis_fs_prefs";
     public static final String KEY_BASE_URL_PREFIX = "base_url_";
+    public static final String KEY_VM_HOST_PREFIX = "vm_host_";
+    public static final String KEY_VM_ID_PREFIX = "vm_id_";
     public static final String KEY_JWT_ENC_PREFIX = "vm_jwt_enc_";
     private static final int MAX_TRACE_ENTRIES = 80;
 
@@ -45,12 +48,18 @@ public final class JarvisSessionStore {
         public final String baseUrl;
         public final String jwt;
         public final String lastDir;
+        public final String vmHost;
 
         public Credentials(String baseUrl, String jwt, String lastDir) {
+            this(baseUrl, jwt, lastDir, "");
+        }
+
+        public Credentials(String baseUrl, String jwt, String lastDir, String vmHost) {
             this.baseUrl = baseUrl == null ? "" : baseUrl;
             this.jwt = jwt == null ? "" : jwt;
             this.lastDir = (lastDir == null || lastDir.trim().isEmpty())
                     ? "workspace/user/files" : lastDir.trim();
+            this.vmHost = vmHost == null ? "" : vmHost.trim();
         }
 
         public boolean hasBaseUrl() {
@@ -88,6 +97,8 @@ public final class JarvisSessionStore {
     private static final ConcurrentHashMap<Long, String> BASE_CACHE = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<Long, String> JWT_CACHE = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<Long, String> DIR_CACHE = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<Long, String> VM_HOST_CACHE = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<Long, String> VM_ID_CACHE = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<Long, CaptureDiag> DIAG_CACHE = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<Long, ArrayDeque<String>> TRACE_CACHE = new ConcurrentHashMap<>();
     private static final ExecutorService IO_EXEC = Executors.newSingleThreadExecutor();
@@ -115,7 +126,98 @@ public final class JarvisSessionStore {
                 }
             }
         }
-        return new Credentials(base == null ? "" : base, jwt == null ? "" : jwt, DIR_CACHE.get(accountId));
+        return new Credentials(base == null ? "" : base, jwt == null ? "" : jwt, DIR_CACHE.get(accountId),
+                getVmHost(ctx, accountId));
+    }
+
+    /** 原生 /fs/* 通道使用的 VM 主机（<vm_id>.metaaivm.com）；从捕获的 vm_ws_url / /v1/noise?vm_id= 识别。 */
+    public static String getVmHost(Context ctx, long accountId) {
+        if (accountId <= 0) return "";
+        String host = VM_HOST_CACHE.get(accountId);
+        if ((host == null || host.isEmpty()) && ctx != null) {
+            SharedPreferences sp = ctx.getApplicationContext().getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE);
+            host = sp.getString(KEY_VM_HOST_PREFIX + accountId, "");
+            if (host != null && !host.isEmpty()) VM_HOST_CACHE.put(accountId, host);
+        }
+        if (host == null || host.isEmpty()) {
+            String vmId = getVmId(ctx, accountId);
+            if (vmId != null && !vmId.isEmpty()) {
+                host = vmId.toLowerCase(Locale.ROOT) + ".metaaivm.com";
+                VM_HOST_CACHE.put(accountId, host);
+            }
+        }
+        return host == null ? "" : host;
+    }
+
+    public static String getVmId(Context ctx, long accountId) {
+        if (accountId <= 0) return "";
+        String id = VM_ID_CACHE.get(accountId);
+        if ((id == null || id.isEmpty()) && ctx != null) {
+            SharedPreferences sp = ctx.getApplicationContext().getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE);
+            id = sp.getString(KEY_VM_ID_PREFIX + accountId, "");
+            if (id != null && !id.isEmpty()) VM_ID_CACHE.put(accountId, id);
+        }
+        return id == null ? "" : id;
+    }
+
+    private static final java.util.regex.Pattern DEV_VM_HOST = java.util.regex.Pattern.compile(
+            "^(?:[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}|[0-9a-fA-F]{32})\\.(?:test-only\\.)?metaaivm\\.com$");
+
+    private static void captureVmIdentity(Context ctx, long accountId, String url) {
+        if (ctx == null || accountId <= 0 || url == null || url.isEmpty()) return;
+        String vmHost = null;
+        String vmId = null;
+        try {
+            String clean = url.trim();
+            int q = clean.indexOf('?');
+            String query = q >= 0 ? clean.substring(q + 1) : "";
+            String base = q >= 0 ? clean.substring(0, q) : clean;
+            if (base.startsWith("wss://")) base = "https://" + base.substring(6);
+            else if (base.startsWith("ws://")) base = "http://" + base.substring(5);
+            URI u = URI.create(base);
+            String host = u.getHost();
+            if (host != null) {
+                host = host.toLowerCase(Locale.ROOT);
+                if (DEV_VM_HOST.matcher(host).matches()) {
+                    vmHost = host;
+                    int dot = host.indexOf('.');
+                    if (dot > 0) vmId = host.substring(0, dot);
+                }
+            }
+            if (query != null && !query.isEmpty()) {
+                for (String part : query.split("&")) {
+                    int eq = part.indexOf('=');
+                    if (eq <= 0) continue;
+                    String k = part.substring(0, eq);
+                    if ("vm_id".equals(k)) {
+                        String v = URLDecoder.decode(part.substring(eq + 1), "UTF-8");
+                        if (v != null && !v.trim().isEmpty()) vmId = v.trim();
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        boolean dirty = false;
+        if (vmHost != null && !vmHost.isEmpty() && !vmHost.equals(VM_HOST_CACHE.get(accountId))) {
+            VM_HOST_CACHE.put(accountId, vmHost);
+            dirty = true;
+            ctx.getApplicationContext().getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+                    .edit().putString(KEY_VM_HOST_PREFIX + accountId, vmHost).apply();
+        }
+        if (vmId != null && !vmId.isEmpty() && !vmId.equals(VM_ID_CACHE.get(accountId))) {
+            VM_ID_CACHE.put(accountId, vmId);
+            dirty = true;
+            ctx.getApplicationContext().getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+                    .edit().putString(KEY_VM_ID_PREFIX + accountId, vmId).apply();
+            if (vmHost == null || vmHost.isEmpty()) {
+                String derived = vmId.toLowerCase(Locale.ROOT) + ".metaaivm.com";
+                VM_HOST_CACHE.put(accountId, derived);
+                ctx.getApplicationContext().getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+                        .edit().putString(KEY_VM_HOST_PREFIX + accountId, derived).apply();
+            }
+        }
+        if (dirty) recordTrace(accountId, "VM_ID", "vmHost=" + (vmHost != null ? vmHost : getVmHost(ctx, accountId))
+                + " vmId=" + (vmId != null ? vmId : getVmId(ctx, accountId)));
     }
 
     /** 清除指定账号的缓存与持久化凭据（用于重置旧的错误配置）。 */
@@ -124,10 +226,14 @@ public final class JarvisSessionStore {
         BASE_CACHE.remove(accountId);
         JWT_CACHE.remove(accountId);
         DIAG_CACHE.remove(accountId);
+        VM_HOST_CACHE.remove(accountId);
+        VM_ID_CACHE.remove(accountId);
         if (ctx != null) {
             SharedPreferences sp = ctx.getApplicationContext().getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE);
             sp.edit()
                     .remove(KEY_BASE_URL_PREFIX + accountId)
+                    .remove(KEY_VM_HOST_PREFIX + accountId)
+                    .remove(KEY_VM_ID_PREFIX + accountId)
                     .remove(KEY_JWT_ENC_PREFIX + accountId)
                     .apply();
         }
@@ -247,6 +353,7 @@ public final class JarvisSessionStore {
     /** 自动捕获通道 A：从原生 WebResourceRequest 中提取 baseUrl / Bearer JWT / 自定义头 / Query Token。 */
     public static void captureFromNativeRequest(Context ctx, long accountId, String url, Map<String, String> headers) {
         if (ctx == null || accountId <= 0) return;
+        captureVmIdentity(ctx, accountId, url);
         String detectedBase = extractBaseUrl(url);
         String detectedJwt = null;
         StringBuilder hdrNames = null;
@@ -297,6 +404,7 @@ public final class JarvisSessionStore {
     /** 自动捕获通道 B：从 JS Hook 回传的 URL / Auth / 当前目录中提取。 */
     public static void captureFromJsHook(Context ctx, long accountId, String url, String authHeader, String dirPath) {
         if (ctx == null || accountId <= 0) return;
+        captureVmIdentity(ctx, accountId, url);
         String detectedBase = extractBaseUrl(url);
         String detectedJwt = extractBearerJwt(authHeader);
         if (detectedJwt == null && authHeader != null) {
@@ -1109,6 +1217,15 @@ public final class JarvisSessionStore {
                 + "      var btnMgr=document.createElement('span');"
                 + "      btnMgr.textContent='刷新';"
                 + "      btnMgr.style.cssText='cursor:pointer;padding:2px 8px;border-radius:999px;background:rgba(255,255,255,0.22);font-size:11.5px;';"
+                + "      var btnNative=document.createElement('span');"
+                + "      btnNative.id='__muse_sysfiles_native_btn';"
+                + "      btnNative.textContent='⚡ 原生';"
+                + "      btnNative.style.cssText='cursor:pointer;padding:2px 8px;border-radius:999px;background:rgba(255,255,255,0.22);font-size:11.5px;';"
+                + "      btnNative.onclick=function(){"
+                + "        rescanNow();rememberWebFileInput();"
+                + "        if(window.__museJarvisBridge&&window.__museJarvisBridge.openNativeFilesUpload){window.__museJarvisBridge.openNativeFilesUpload(state.dir);return;}"
+                + "        trace('NATIVE','no openNativeFilesUpload bridge');"
+                + "      };"
                 + "      var btnHide=document.createElement('span');"
                 + "      btnHide.textContent='✕';"
                 + "      btnHide.style.cssText='cursor:pointer;padding:2px 4px;opacity:0.8;font-size:12px;';"
@@ -1121,7 +1238,7 @@ public final class JarvisSessionStore {
                 + "      btnMgr.onclick=function(){"
                 + "        rescanNow();"
                 + "      };"
-                + "      bar.appendChild(btnUp);bar.appendChild(btnMgr);bar.appendChild(btnHide);"
+                + "      bar.appendChild(btnUp);bar.appendChild(btnNative);bar.appendChild(btnMgr);bar.appendChild(btnHide);"
                 + "      document.body.appendChild(bar);"
                 + "    }else{bar.style.display='flex';}"
                 + "  }catch(e){}"
@@ -1145,6 +1262,15 @@ public final class JarvisSessionStore {
                 + "      sendBtn.textContent='仅发附件';"
                 + "      sendBtn.style.cssText='cursor:pointer;padding:2px 4px;display:none;border-left:1px solid rgba(255,255,255,0.45);';"
                 + "      sendBtn.onclick=function(){if(!sendPendingChatNow())trace('CHAT_ATTACH','send attachment-only skipped');};"
+                + "      var btnNative=document.createElement('span');"
+                + "      btnNative.id='__muse_chat_native_btn';"
+                + "      btnNative.textContent='⚡ 原生';"
+                + "      btnNative.style.cssText='cursor:pointer;padding:2px 8px;border-radius:999px;background:rgba(255,255,255,0.22);font-size:11.5px;';"
+                + "      btnNative.onclick=function(){"
+                + "        rescanNow();rememberWebFileInput();"
+                + "        if(window.__museJarvisBridge&&window.__museJarvisBridge.openNativeChatUpload){window.__museJarvisBridge.openNativeChatUpload();return;}"
+                + "        trace('NATIVE','no openNativeChatUpload bridge');"
+                + "      };"
                 + "      var hide=document.createElement('span');"
                 + "      hide.textContent='✕';"
                 + "      hide.style.cssText='cursor:pointer;padding:2px 4px;opacity:0.8;font-size:12px;';"
@@ -1154,7 +1280,7 @@ public final class JarvisSessionStore {
                 + "        if(window.__museJarvisBridge&&window.__museJarvisBridge.openClientChatUpload){window.__museJarvisBridge.openClientChatUpload();return;}"
                 + "        if(clickWebFileInput())return;"
                 + "      };"
-                + "      bar.appendChild(btn);bar.appendChild(sendBtn);bar.appendChild(hide);"
+                + "      bar.appendChild(btn);bar.appendChild(btnNative);bar.appendChild(sendBtn);bar.appendChild(hide);"
                 + "      document.body.appendChild(bar);"
                 + "    }else{bar.style.display='flex';}"
                 + "    updateChatUploadButton();"

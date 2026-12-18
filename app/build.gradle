@@ -68,6 +68,8 @@ dependencies {
     // 头像 SVG 解码渲染（纯 Java，选图时转 PNG 存储）
     implementation 'com.caverock:androidsvg:1.4'
     implementation 'androidx.webkit:webkit:1.12.1'
+    // 原生第二通道：使用 APK 的 /fs/upload + VM_JWT，自定义 Dns 将 <vm_id>.metaaivm.com 解析到 hatch 边缘
+    implementation 'com.squareup.okhttp3:okhttp:4.12.0'
     testImplementation 'junit:junit:4.13.2'
     testImplementation 'org.json:json:20231013'
     androidTestImplementation 'androidx.test:runner:1.6.2'
