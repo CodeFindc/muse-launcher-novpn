@@ -2,6 +2,7 @@ package com.seekstars.muselauncher;
 
 import android.content.ContentResolver;
 import android.content.Context;
+import android.content.res.AssetFileDescriptor;
 import android.database.Cursor;
 import android.net.Uri;
 import android.provider.OpenableColumns;
@@ -10,6 +11,7 @@ import android.webkit.MimeTypeMap;
 import androidx.core.content.FileProvider;
 
 import java.io.File;
+import java.io.FileNotFoundException;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -166,13 +168,29 @@ public final class AttachmentStagingHelper {
         ContentResolver cr = ctx.getContentResolver();
         String displayName = resolveDisplayName(cr, sourceUri);
         File uploadDir = new File(ctx.getCacheDir(), UPLOAD_DIR);
-        try (InputStream in = cr.openInputStream(sourceUri)) {
+        try (InputStream in = openUriInputStream(cr, sourceUri)) {
             if (in == null) {
                 throw new IOException("Failed to open input stream for " + sourceUri);
             }
             File staged = stageStream(in, uploadDir, displayName, maxSizeBytes, cancelled);
             return FileProvider.getUriForFile(ctx, ownAuthority, staged);
         }
+    }
+
+    /** 打开 content:// 输入流，若遇到云盘虚拟文件导致 openInputStream 失败，自动回退 openTypedAssetFileDescriptor。 */
+    public static InputStream openUriInputStream(ContentResolver cr, Uri sourceUri) throws IOException {
+        if (cr == null || sourceUri == null) return null;
+        try {
+            InputStream in = cr.openInputStream(sourceUri);
+            if (in != null) return in;
+        } catch (FileNotFoundException ignored) {
+            // 虚拟文档（如 Google Docs 等）需走 openTypedAssetFileDescriptor
+        }
+        AssetFileDescriptor afd = cr.openTypedAssetFileDescriptor(sourceUri, "*/*", null);
+        if (afd != null) {
+            return afd.createInputStream();
+        }
+        return null;
     }
 
     /** 清理超过 maxAgeMs 的过期暂存残片（传 0 表示清空全部）。 */

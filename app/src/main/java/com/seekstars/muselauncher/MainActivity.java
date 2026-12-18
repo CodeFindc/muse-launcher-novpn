@@ -613,20 +613,9 @@ public class MainActivity extends AppCompatActivity {
         btnRailExpand.setOnClickListener(v -> drawerLayout.openDrawer(drawerContent));
         btnCollapse.setOnClickListener(v -> drawerLayout.closeDrawer(drawerContent));
         if (btnRailQuickUpload != null) {
-            btnRailQuickUpload.setOnClickListener(v -> {
-                Intent fmIntent = new Intent(this, FileManagerActivity.class);
-                if (store != null) {
-                    fmIntent.putExtra(FileManagerActivity.EXTRA_ACCOUNT_ID, store.getCurrentId());
-                }
-                fmIntent.putExtra(FileManagerActivity.EXTRA_AUTO_PICK_UPLOAD, true);
-                startActivity(fmIntent);
-            });
+            btnRailQuickUpload.setOnClickListener(v -> launchJarvisFileManager(true));
             btnRailQuickUpload.setOnLongClickListener(v -> {
-                Intent fmIntent = new Intent(this, FileManagerActivity.class);
-                if (store != null) {
-                    fmIntent.putExtra(FileManagerActivity.EXTRA_ACCOUNT_ID, store.getCurrentId());
-                }
-                startActivity(fmIntent);
+                launchJarvisFileManager(false);
                 return true;
             });
         }
@@ -1979,13 +1968,24 @@ public class MainActivity extends AppCompatActivity {
             } catch (Throwable ignored) {
             }
         }
-        // 自动捕获当前账号的 Jarvis Base URL 与 VM_JWT（fetch / XHR / WebSocket），免手动填凭据
+        // 自动捕获当前账号的 Jarvis Base URL 与 VM_JWT（fetch / XHR / WebSocket / Next.js RSC），免手动填凭据
         final long captureAccountId = a.id;
         final Context captureAppCtx = getApplicationContext();
+        final java.util.concurrent.atomic.AtomicReference<String> lastPageUrlRef =
+                new java.util.concurrent.atomic.AtomicReference<>("");
         wv.addJavascriptInterface(new Object() {
             @android.webkit.JavascriptInterface
             public void onCaptured(String url, String authHeader, String dirPath) {
                 JarvisSessionStore.captureFromJsHook(captureAppCtx, captureAccountId, url, authHeader, dirPath);
+            }
+
+            @android.webkit.JavascriptInterface
+            public String getSavedStateJson() {
+                String pageUrl = lastPageUrlRef.get();
+                if (!MuseUrlHelper.isTrustedWebPermissionOrigin(pageUrl)) {
+                    return "{}";
+                }
+                return JarvisSessionStore.buildSavedStateJson(captureAppCtx, captureAccountId);
             }
 
             @android.webkit.JavascriptInterface
@@ -2026,6 +2026,7 @@ public class MainActivity extends AppCompatActivity {
         wv.setWebViewClient(new WebViewClient() {
             @Override
             public void onPageStarted(WebView view, String url, Bitmap favicon) {
+                if (url != null) lastPageUrlRef.set(url);
                 if (webErrored.get((int) a.id, false)) {
                     // 新一次加载开始：清错误标记，失败会由 onReceivedError 重新置位
                     webErrored.put((int) a.id, false);
@@ -2050,6 +2051,7 @@ public class MainActivity extends AppCompatActivity {
             @Override
             public void doUpdateVisitedHistory(WebView view, String url, boolean isReload) {
                 super.doUpdateVisitedHistory(view, url, isReload);
+                if (url != null) lastPageUrlRef.set(url);
                 onWebViewPoolUrlChanged(a.id, url);
                 if (a.id == store.getCurrentId()) {
                     updateBackToMuseButton();
@@ -2059,6 +2061,7 @@ public class MainActivity extends AppCompatActivity {
 
             @Override
             public void onPageFinished(WebView view, String url) {
+                if (url != null) lastPageUrlRef.set(url);
                 webLoaded.put((int) a.id, true);
                 Long st = loadStartAt.get((int) a.id);
                 if (st != null) {
@@ -2067,9 +2070,11 @@ public class MainActivity extends AppCompatActivity {
                             + webErrored.get((int) a.id, false));
                     loadStartAt.remove((int) a.id);
                 }
+                if (MuseUrlHelper.isTrustedWebPermissionOrigin(url)) {
+                    view.evaluateJavascript(JarvisSessionStore.buildAutoCaptureScript(), null);
+                }
                 if (MuseUrlHelper.isMusePage(url)) {
                     view.evaluateJavascript(ThemeCookieHelper.buildDomThemeSyncScript(darkTheme), null);
-                    view.evaluateJavascript(JarvisSessionStore.buildAutoCaptureScript(), null);
                     if (autoApproveLevel > AutoApproveHelper.LEVEL_OFF) {
                         view.evaluateJavascript(AutoApproveHelper.buildSyncScript(autoApproveLevel), null);
                     }
@@ -2643,6 +2648,34 @@ public class MainActivity extends AppCompatActivity {
 
     // ---------- 附件上传（修复 + 号上传失败） ----------
 
+    /** 拉起 Jarvis 文件管理/快捷上传前，先在当前 WebView 触发一次主动扫描，尽量补齐页面中已存在的凭据。 */
+    private void launchJarvisFileManager(boolean autoPickUpload) {
+        final long currentId = store != null ? store.getCurrentId() : -1L;
+        Runnable openActivity = () -> {
+            if (isFinishing() || isDestroyed()) return;
+            Intent fmIntent = new Intent(MainActivity.this, FileManagerActivity.class);
+            if (currentId > 0) {
+                fmIntent.putExtra(FileManagerActivity.EXTRA_ACCOUNT_ID, currentId);
+            }
+            if (autoPickUpload) {
+                fmIntent.putExtra(FileManagerActivity.EXTRA_AUTO_PICK_UPLOAD, true);
+            }
+            startActivity(fmIntent);
+        };
+        WebView wv = currentWebView;
+        if (wv != null) {
+            try {
+                wv.evaluateJavascript(
+                        "(function(){try{if(window.__museJarvisRescan)window.__museJarvisRescan();}catch(e){}})();",
+                        null);
+                mainHandler.postDelayed(openActivity, 150L);
+                return;
+            } catch (Throwable ignored) {
+            }
+        }
+        openActivity.run();
+    }
+
     private boolean handleShowFileChooser(ValueCallback<Uri[]> callback,
                                           WebChromeClient.FileChooserParams params) {
         if (fileCallback != null) {
@@ -2664,23 +2697,32 @@ public class MainActivity extends AppCompatActivity {
         // 优先级 2：共享区启用、当前账号属于活跃项目绑定账号、且项目非空时，弹出原生来源菜单（零 DOM 依赖）
         int sharedCount = countBoundActiveSharedItemsSafe();
         if (sharedSpaceEnabled && sharedCount > 0) {
+            if (isFinishing() || isDestroyed()) {
+                cancelPendingFileCallback();
+                return false;
+            }
             String[] choices = new String[]{
                     getString(R.string.shared_chooser_from_space, sharedCount),
                     getString(R.string.shared_chooser_from_system)
             };
-            new AlertDialog.Builder(this)
-                    .setTitle(R.string.shared_chooser_title)
-                    .setItems(choices, (d, which) -> {
-                        if (which == 0) {
-                            showSharedSpacePickerForUpload(params);
-                        } else {
-                            launchSystemFilePicker(params);
-                        }
-                    })
-                    .setNegativeButton(R.string.btn_cancel, (d, w) -> cancelPendingFileCallback())
-                    .setOnCancelListener(d -> cancelPendingFileCallback())
-                    .show();
-            return true;
+            try {
+                new AlertDialog.Builder(this)
+                        .setTitle(R.string.shared_chooser_title)
+                        .setItems(choices, (d, which) -> {
+                            if (which == 0) {
+                                showSharedSpacePickerForUpload(params);
+                            } else {
+                                launchSystemFilePicker(params);
+                            }
+                        })
+                        .setNegativeButton(R.string.btn_cancel, (d, w) -> cancelPendingFileCallback())
+                        .setOnCancelListener(d -> cancelPendingFileCallback())
+                        .show();
+                return true;
+            } catch (Throwable t) {
+                cancelPendingFileCallback();
+                return false;
+            }
         }
 
         return launchSystemFilePicker(params);

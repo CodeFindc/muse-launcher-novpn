@@ -1,0 +1,91 @@
+package com.seekstars.muselauncher;
+
+import org.junit.Test;
+
+import static org.junit.Assert.*;
+
+/** JarvisSessionStore 与 JarvisFsClient 纯 JVM 单元测试（URL 解析、Token 提取、上传响应解析）。 */
+public class JarvisSessionStoreTest {
+
+    @Test
+    public void jarvisHttpBaseUrl_supportsGatewayAndWsAndRejectsCleartext() {
+        assertEquals(
+                "https://vm-1.ecto1usercontent.com/abc/",
+                JarvisFsClient.jarvisHttpBaseUrl("wss://vm-1.ecto1usercontent.com/gateway/abc/ws"));
+        assertEquals(
+                "https://vm-1.ecto1usercontent.com/",
+                JarvisFsClient.jarvisHttpBaseUrl("wss://vm-1.ecto1usercontent.com/ws"));
+        assertEquals(
+                "https://vm-1.ecto1usercontent.com/v1/",
+                JarvisFsClient.jarvisHttpBaseUrl("wss://vm-1.ecto1usercontent.com/v1/ws?token=eyJabc"));
+        assertEquals(
+                "https://muse.ai/",
+                JarvisFsClient.jarvisHttpBaseUrl("https://muse.ai"));
+        assertNull(JarvisFsClient.jarvisHttpBaseUrl("http://muse.ai/"));
+        assertNull(JarvisFsClient.jarvisHttpBaseUrl("ws://vm-1.ecto1usercontent.com/gateway/ws"));
+        assertNull(JarvisFsClient.jarvisHttpBaseUrl("wss://vm-1.ecto1usercontent.com/other"));
+    }
+
+    @Test
+    public void extractBaseUrl_handlesFsGatewayAndWsUrls() {
+        assertEquals(
+                "https://vm-1.ecto1usercontent.com/u1/",
+                JarvisSessionStore.extractBaseUrl("https://vm-1.ecto1usercontent.com/u1/fs/list"));
+        assertEquals(
+                "https://vm-1.ecto1usercontent.com/",
+                JarvisSessionStore.extractBaseUrl("https://vm-1.ecto1usercontent.com/gateway/connect"));
+        assertEquals(
+                "https://vm-1.ecto1usercontent.com/",
+                JarvisSessionStore.extractBaseUrl("wss://vm-1.ecto1usercontent.com/ws?token=eyJhbGciOiJIUzI1NiJ9.x.y"));
+        assertNull(JarvisSessionStore.extractBaseUrl("https://muse.ai/thread/123"));
+    }
+
+    @Test
+    public void extractTokens_handlesBearerAndQueryParams() {
+        String fakeJwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjMifQ.sig";
+        assertEquals(fakeJwt, JarvisSessionStore.extractBearerJwt("Bearer " + fakeJwt));
+        assertEquals(fakeJwt, JarvisSessionStore.extractBearerJwt("bearer   " + fakeJwt));
+        assertNull(JarvisSessionStore.extractBearerJwt("Basic abc123456789012345"));
+
+        assertEquals(fakeJwt, JarvisSessionStore.extractQueryToken("wss://vm.ecto1usercontent.com/ws?foo=1&token=" + fakeJwt + "#frag"));
+        assertEquals(fakeJwt, JarvisSessionStore.extractQueryToken("https://vm.ecto1usercontent.com/fs/list?vm_jwt=" + fakeJwt));
+        assertNull(JarvisSessionStore.extractQueryToken("https://vm.ecto1usercontent.com/fs/list?token=short"));
+    }
+
+    @Test
+    public void parseUploadResponse_accepts2xxWithOkOrPathAndRejectsError() {
+        JarvisFsClient.WriteResult r1 = JarvisFsClient.parseUploadResponse(
+                200, "{\"ok\":true,\"path\":\"workspace/user/files/a.txt\",\"bytes_written\":42}", null);
+        assertTrue(r1.ok);
+        assertEquals("workspace/user/files/a.txt", r1.path);
+        assertEquals(42L, r1.bytesWritten);
+
+        JarvisFsClient.WriteResult r2 = JarvisFsClient.parseUploadResponse(
+                201, "{\"path\":\"workspace/user/files/b.txt\",\"bytes_written\":10}", null);
+        assertTrue(r2.ok);
+        assertEquals("workspace/user/files/b.txt", r2.path);
+
+        JarvisFsClient.WriteResult r3 = JarvisFsClient.parseUploadResponse(
+                200, "{\"ok\":true}", "workspace/user/files/fallback.txt");
+        assertTrue(r3.ok);
+        assertEquals("workspace/user/files/fallback.txt", r3.path);
+
+        JarvisFsClient.WriteResult rErr = JarvisFsClient.parseUploadResponse(
+                200, "{\"ok\":false,\"error\":{\"message\":\"denied\"}}", "workspace/user/files/c.txt");
+        assertFalse(rErr.ok);
+        assertTrue(rErr.message.contains("denied"));
+
+        JarvisFsClient.WriteResult r401 = JarvisFsClient.parseUploadResponse(401, "{}", null);
+        assertFalse(r401.ok);
+        assertEquals("http_status", r401.code);
+    }
+
+    @Test
+    public void buildAutoCaptureScript_containsKeyHooksAndRescanEntry() {
+        String js = JarvisSessionStore.buildAutoCaptureScript();
+        assertTrue(js.contains("window.__museJarvisRescan"));
+        assertTrue(js.contains("text/x-component"));
+        assertTrue(js.contains("getSavedStateJson"));
+        assertTrue(js.contains("isSameOrigin||!state.jwt"));
+    }
+}

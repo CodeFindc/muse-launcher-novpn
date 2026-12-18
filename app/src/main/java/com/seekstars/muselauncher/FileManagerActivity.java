@@ -6,6 +6,7 @@ import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.res.AssetFileDescriptor;
 import android.database.Cursor;
 import android.net.Uri;
 import android.os.Bundle;
@@ -60,6 +61,8 @@ public class FileManagerActivity extends AppCompatActivity {
     private Account currentAccount;
     private long accountId = -1L;
     private boolean autoPickUpload = false;
+    private boolean credentialsConnected = false;
+    private String initialPathExtra = "";
 
     private final List<JarvisFsClient.FsEntry> entries = new ArrayList<>();
     private ArrayAdapter<JarvisFsClient.FsEntry> adapter;
@@ -108,38 +111,12 @@ public class FileManagerActivity extends AppCompatActivity {
         autoPickUpload = getIntent().getBooleanExtra(EXTRA_AUTO_PICK_UPLOAD, false);
         String initialPath = getIntent().getStringExtra(EXTRA_INITIAL_PATH);
         if (initialPath != null && !initialPath.trim().isEmpty()) {
-            etPath.setText(initialPath.trim());
+            initialPathExtra = initialPath.trim();
+            etPath.setText(initialPathExtra);
         }
 
         // 启动时异步清理历史遗留的临时上传分片，并加载自动捕获/已保存的凭据（支持 Bearer JWT 或账号 Profile Cookie 鉴权）
-        executor.execute(() -> {
-            cleanupStaleTempUploads();
-            JarvisSessionStore.Credentials creds = JarvisSessionStore.loadBlocking(getApplicationContext(), accountId);
-            String effectiveBase = creds.hasBaseUrl() ? creds.baseUrl : "https://muse.ai/";
-            String accountCookie = JarvisSessionStore.getAccountCookie(accountId, effectiveBase);
-            boolean canAutoConnect = creds.isReady() || (creds.hasBaseUrl() && !accountCookie.isEmpty());
-            runUiSafe(() -> {
-                if ((initialPath == null || initialPath.trim().isEmpty()) && !creds.lastDir.isEmpty()) {
-                    etPath.setText(creds.lastDir);
-                }
-                if (canAutoConnect) {
-                    etBaseUrl.setText(creds.baseUrl);
-                    etJwt.setText(creds.jwt);
-                    layoutConfig.setVisibility(View.GONE);
-                    refreshDirectory();
-                    if (autoPickUpload) {
-                        autoPickUpload = false;
-                        launchFilePicker();
-                    }
-                } else {
-                    if (!creds.baseUrl.isEmpty()) etBaseUrl.setText(creds.baseUrl);
-                    else etBaseUrl.setText("https://muse.ai/");
-                    if (!creds.jwt.isEmpty()) etJwt.setText(creds.jwt);
-                    layoutConfig.setVisibility(View.VISIBLE);
-                    tvStatus.setText("尚未捕获到 Jarvis 凭据：请先在网页进入 System files 触发自动捕获，或在此保存 Base URL / VM_JWT");
-                }
-            });
-        });
+        loadCredentialsAndConnectAsync(true);
 
         adapter = new ArrayAdapter<JarvisFsClient.FsEntry>(this, android.R.layout.simple_list_item_2, android.R.id.text1, entries) {
             @Override
@@ -197,6 +174,7 @@ public class FileManagerActivity extends AppCompatActivity {
                 }
                 runUiSafe(() -> {
                     etBaseUrl.setText(resolved);
+                    credentialsConnected = true;
                     layoutConfig.setVisibility(View.GONE);
                     refreshDirectory();
                 });
@@ -233,6 +211,62 @@ public class FileManagerActivity extends AppCompatActivity {
             } else {
                 showFileActions(item);
             }
+        });
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        if (!credentialsConnected) {
+            loadCredentialsAndConnectAsync(false);
+        }
+    }
+
+    private void loadCredentialsAndConnectAsync(boolean cleanupTemp) {
+        executor.execute(() -> {
+            if (cleanupTemp) {
+                cleanupStaleTempUploads();
+            }
+            JarvisSessionStore.Credentials creds = JarvisSessionStore.loadBlocking(getApplicationContext(), accountId);
+            String effectiveBase = creds.hasBaseUrl() ? creds.baseUrl : "https://muse.ai/";
+            String accountCookie = JarvisSessionStore.getAccountCookie(accountId, effectiveBase);
+            boolean canAutoConnect = creds.isReady() || (creds.hasBaseUrl() && !accountCookie.isEmpty());
+            JarvisSessionStore.CaptureDiag diag = JarvisSessionStore.getDiagnostics(accountId);
+            runUiSafe(() -> {
+                if (initialPathExtra.isEmpty() && !creds.lastDir.isEmpty()) {
+                    etPath.setText(creds.lastDir);
+                }
+                if (canAutoConnect) {
+                    credentialsConnected = true;
+                    etBaseUrl.setText(creds.baseUrl);
+                    etJwt.setText(creds.jwt);
+                    layoutConfig.setVisibility(View.GONE);
+                    refreshDirectory();
+                    if (autoPickUpload) {
+                        autoPickUpload = false;
+                        launchFilePicker();
+                    }
+                } else {
+                    credentialsConnected = false;
+                    if (!creds.baseUrl.isEmpty()) etBaseUrl.setText(creds.baseUrl);
+                    else if (etBaseUrl.getText().toString().trim().isEmpty()) etBaseUrl.setText("https://muse.ai/");
+                    if (!creds.jwt.isEmpty()) etJwt.setText(creds.jwt);
+                    layoutConfig.setVisibility(View.VISIBLE);
+                    StringBuilder status = new StringBuilder();
+                    status.append("未捕获完整凭据（Base URL: ")
+                            .append(creds.hasBaseUrl() ? "已捕获" : "未捕获")
+                            .append(" | VM_JWT: ")
+                            .append(!creds.jwt.isEmpty() ? "已捕获" : "未捕获")
+                            .append(" | Cookie: ")
+                            .append(!accountCookie.isEmpty() ? "已就绪" : "无")
+                            .append("）");
+                    if (diag != null && !diag.lastObservedUrl.isEmpty()) {
+                        status.append(" · 最近观测: ").append(diag.lastSource);
+                    }
+                    status.append("，请先在网页进入 System files 触发自动捕获，或在此保存凭据");
+                    tvStatus.setText(status.toString());
+                }
+            });
         });
     }
 
@@ -327,23 +361,42 @@ public class FileManagerActivity extends AppCompatActivity {
                     String remotePath = dirPrefix + safeName;
                     final long[] lastUpdateMs = {0L};
                     final int[] lastPct = {-1};
-                    JarvisFsClient.WriteResult wr;
-                    // 零拷贝流式直传：直接把 ContentResolver 输入流以 FixedLength 推向网关，省去本地缓存全量拷贝
-                    try (InputStream in = getContentResolver().openInputStream(uri)) {
-                        if (in == null) throw new IOException("无法读取文件");
-                        wr = client.uploadStream(in, meta.size, safeName, remotePath, null, true, false, null,
-                                (sent, all) -> {
-                                    int pct = all > 0 ? (int) ((sent * 100L) / all) : 0;
-                                    long now = SystemClock.uptimeMillis();
-                                    if (pct != lastPct[0] && (now - lastUpdateMs[0] >= PROGRESS_THROTTLE_MS || pct == 100)) {
-                                        lastUpdateMs[0] = now;
-                                        lastPct[0] = pct;
-                                        runUiSafe(() -> {
-                                            pbProgress.setProgress(pct);
-                                            tvStatus.setText(String.format(Locale.US, "直传中 (%d/%d): %s (%d%%)", idx, total, safeName, pct));
-                                        });
-                                    }
-                                });
+                    JarvisFsClient.ProgressCallback progressCb = (sent, all) -> {
+                        int pct = all > 0 ? (int) ((sent * 100L) / all) : 0;
+                        long now = SystemClock.uptimeMillis();
+                        if (pct != lastPct[0] && (now - lastUpdateMs[0] >= PROGRESS_THROTTLE_MS || pct == 100)) {
+                            lastUpdateMs[0] = now;
+                            lastPct[0] = pct;
+                            runUiSafe(() -> {
+                                pbProgress.setProgress(pct);
+                                tvStatus.setText(String.format(Locale.US, "上传中 (%d/%d): %s (%d%%)", idx, total, safeName, pct));
+                            });
+                        }
+                    };
+                    JarvisFsClient.WriteResult wr = null;
+                    // 优先零拷贝流式直传（仅在已知准确长度时）；未知长度或传输异常自动降级为 64 KiB 暂存后精确长度上传
+                    if (meta.size > 0) {
+                        try (InputStream in = AttachmentStagingHelper.openUriInputStream(getContentResolver(), uri)) {
+                            if (in == null) throw new IOException("无法读取文件");
+                            wr = client.uploadStream(in, meta.size, safeName, remotePath, null, true, false, null, progressCb);
+                        }
+                    }
+                    if (wr == null || (!wr.ok && "transport".equals(wr.code))) {
+                        File stagedFile = null;
+                        try {
+                            File uploadDir = new File(getCacheDir(), AttachmentStagingHelper.UPLOAD_DIR);
+                            try (InputStream in = AttachmentStagingHelper.openUriInputStream(getContentResolver(), uri)) {
+                                if (in == null) throw new IOException("无法读取文件");
+                                stagedFile = AttachmentStagingHelper.stageStream(in, uploadDir, meta.name, maxBytes, null);
+                            }
+                            lastPct[0] = -1;
+                            wr = client.uploadFile(stagedFile, remotePath, null, true, false, null, progressCb);
+                        } finally {
+                            if (stagedFile != null && stagedFile.exists()) {
+                                //noinspection ResultOfMethodCallIgnored
+                                stagedFile.delete();
+                            }
+                        }
                     }
                     if (wr.ok) {
                         okCount++;
@@ -557,6 +610,14 @@ public class FileManagerActivity extends AppCompatActivity {
                 }
             }
         } catch (Exception ignored) {
+        }
+        if (size <= 0) {
+            try (AssetFileDescriptor afd = getContentResolver().openAssetFileDescriptor(uri, "r")) {
+                if (afd != null && afd.getLength() > 0) {
+                    size = afd.getLength();
+                }
+            } catch (Exception ignored) {
+            }
         }
         return new FileMeta(name, size);
     }

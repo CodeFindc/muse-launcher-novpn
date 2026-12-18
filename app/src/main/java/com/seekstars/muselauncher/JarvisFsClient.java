@@ -163,7 +163,7 @@ public final class JarvisFsClient {
     }
 
     /**
-     * 解析 https:// 或 wss://.../gateway/.../ws 为规范的 https://.../ 基址。
+     * 解析 https:// 或 wss://.../gateway/.../ws（及 wss://.../ws）为规范的 https://.../ 基址。
      * 因应用启用了 usesCleartextTraffic="false"，拒绝 http:// 与 ws:// 并校验 host 非空。
      */
     public static String jarvisHttpBaseUrl(String gatewayUrl) {
@@ -187,10 +187,15 @@ public final class JarvisFsClient {
             String host = u.getHost();
             if (host == null || host.trim().isEmpty()) return null;
             String path = u.getPath() == null ? "" : u.getPath();
-            if (!path.contains("/gateway")) return null;
-            path = path.replaceFirst("/gateway", "");
-            if (path.endsWith("/ws")) {
+            if (path.contains("/gateway")) {
+                path = path.replaceFirst("/gateway", "");
+                if (path.endsWith("/ws")) {
+                    path = path.substring(0, path.length() - 3);
+                }
+            } else if (path.endsWith("/ws")) {
                 path = path.substring(0, path.length() - 3);
+            } else {
+                return null;
             }
             String port = (u.getPort() > 0) ? (":" + u.getPort()) : "";
             String base = u.getScheme() + "://" + host + port + path;
@@ -346,7 +351,7 @@ public final class JarvisFsClient {
 
             int code = conn.getResponseCode();
             String respText = readResponseText(conn, code);
-            return parseUploadResponse(code, respText);
+            return parseUploadResponse(code, respText, targetPath);
         } catch (Exception e) {
             return new WriteResult(false, null, 0, e.getMessage(), "transport", 0);
         } finally {
@@ -376,7 +381,11 @@ public final class JarvisFsClient {
         out.write(part.getBytes(StandardCharsets.UTF_8));
     }
 
-    private static WriteResult parseUploadResponse(int http, String respText) {
+    static WriteResult parseUploadResponse(int http, String respText) {
+        return parseUploadResponse(http, respText, null);
+    }
+
+    static WriteResult parseUploadResponse(int http, String respText, String fallbackPath) {
         JSONObject body = null;
         try {
             if (respText != null && !respText.isEmpty()) {
@@ -384,13 +393,21 @@ public final class JarvisFsClient {
             }
         } catch (Exception ignored) {
         }
-        if (http == 200 && body != null && body.optBoolean("ok", false) && !body.optString("path", "").isEmpty()) {
-            return new WriteResult(true, body.optString("path"), body.optLong("bytes_written", 0L), null, null, http);
+        boolean is2xx = http >= 200 && http < 300;
+        if (is2xx && body != null && body.isNull("error")) {
+            String respPath = body.optString("path", "");
+            boolean okFlag = body.optBoolean("ok", false);
+            if (!respPath.isEmpty() && (okFlag || !body.has("ok"))) {
+                return new WriteResult(true, respPath, body.optLong("bytes_written", 0L), null, null, http);
+            }
+            if (okFlag && fallbackPath != null && !fallbackPath.isEmpty()) {
+                return new WriteResult(true, fallbackPath, body.optLong("bytes_written", 0L), null, null, http);
+            }
         }
         String code;
-        if (http != 200) code = "http_status";
+        if (!is2xx) code = "http_status";
         else if (body == null) code = "undecodable_response";
-        else if (!body.optBoolean("ok", false)) code = "ok_false";
+        else if (!body.isNull("error") || (body.has("ok") && !body.optBoolean("ok", false))) code = "ok_false";
         else code = "missing_path";
 
         String msg = "Jarvis /fs/upload failed: HTTP " + http;
@@ -398,6 +415,8 @@ public final class JarvisFsClient {
             JSONObject err = body.optJSONObject("error");
             if (err != null && !err.optString("message", "").isEmpty()) {
                 msg += " - " + err.optString("message");
+            } else if (!body.optString("message", "").isEmpty()) {
+                msg += " - " + body.optString("message");
             }
         }
         return new WriteResult(false, null, 0, msg, code, http);
