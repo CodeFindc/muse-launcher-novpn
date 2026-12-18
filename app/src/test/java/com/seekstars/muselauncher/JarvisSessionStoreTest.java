@@ -37,6 +37,8 @@ public class JarvisSessionStoreTest {
                 JarvisSessionStore.extractBaseUrl("wss://vm-1.ecto1usercontent.com/ws?token=eyJhbGciOiJIUzI1NiJ9.x.y"));
         assertNull(JarvisSessionStore.extractBaseUrl("https://muse.ai/thread/123"));
         // muse.ai / meta.ai 是 Web 主机，不能当作 Jarvis 文件网关
+        assertEquals("https://41ad16c5-7041-489f-b852-862d2ccf2e1d.metaaivm.com/",
+                JarvisSessionStore.extractBaseUrl("wss://hatch.metaaivm.com/v1/noise?vm_id=41ad16c5-7041-489f-b852-862d2ccf2e1d&auth_token=eyJabc&notary_token=x"));
         assertNull(JarvisSessionStore.extractBaseUrl("https://muse.ai/fs/list"));
         assertNull(JarvisSessionStore.extractBaseUrl("https://api.muse.ai/fs/upload"));
         assertNull(JarvisSessionStore.extractBaseUrl("wss://muse.ai/gateway/abc/ws"));
@@ -52,6 +54,8 @@ public class JarvisSessionStoreTest {
         assertEquals(fakeJwt, JarvisSessionStore.extractQueryToken("wss://vm.ecto1usercontent.com/ws?foo=1&token=" + fakeJwt + "#frag"));
         assertEquals(fakeJwt, JarvisSessionStore.extractQueryToken("https://vm.ecto1usercontent.com/fs/list?vm_jwt=" + fakeJwt));
         assertNull(JarvisSessionStore.extractQueryToken("https://vm.ecto1usercontent.com/fs/list?token=short"));
+        assertEquals(fakeJwt, JarvisSessionStore.extractQueryToken(
+                "wss://hatch.metaaivm.com/v1/noise?vm_id=41ad&auth_token=" + fakeJwt + "&notary_token=x"));
     }
 
     @Test

@@ -21,6 +21,7 @@ import java.net.PasswordAuthentication;
 import java.net.Proxy;
 import java.net.URI;
 import java.net.URL;
+import java.net.URLDecoder;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
@@ -184,7 +185,10 @@ public final class JarvisFsClient {
     }
 
     /**
-     * 解析 https:// 或 wss://.../gateway/.../ws（及 wss://.../ws）为规范的 https://.../ 基址。
+     * 解析 https:// 或 wss:// 的网关 URL 为规范的 https://.../ 基址。
+     * 兼容旧版 /gateway/.../ws 与新版 Noise 网关：
+     * - wss://<vm>.meta aivm.com/              -> https://<vm>.meta aivm.com/
+     * - wss://hatch.metaaivm.com/v1/noise?...&vm_id=<vm> -> https://<vm>.meta aivm.com/
      * 因应用启用了 usesCleartextTraffic="false"，拒绝 http:// 与 ws:// 并校验 host 非空。
      */
     public static String jarvisHttpBaseUrl(String gatewayUrl) {
@@ -194,6 +198,11 @@ public final class JarvisFsClient {
             try {
                 URI u = URI.create(s);
                 if (u.getHost() == null || u.getHost().trim().isEmpty()) return null;
+                String path = u.getPath() == null ? "" : u.getPath();
+                if (path.contains("/v1/noise")) {
+                    NoiseBase nb = deriveNoiseBase(u, path);
+                    if (nb != null) return nb.url;
+                }
                 return s.endsWith("/") ? s : s + "/";
             } catch (Exception e) {
                 return null;
@@ -208,6 +217,11 @@ public final class JarvisFsClient {
             String host = u.getHost();
             if (host == null || host.trim().isEmpty()) return null;
             String path = u.getPath() == null ? "" : u.getPath();
+            if (path.contains("/v1/noise")) {
+                NoiseBase nb = deriveNoiseBase(u, path);
+                if (nb == null) return null;
+                return nb.url;
+            }
             if (path.contains("/gateway")) {
                 path = path.replaceFirst("/gateway", "");
                 if (path.endsWith("/ws")) {
@@ -215,8 +229,10 @@ public final class JarvisFsClient {
                 }
             } else if (path.endsWith("/ws")) {
                 path = path.substring(0, path.length() - 3);
-            } else {
+            } else if (!path.isEmpty() && !"/".equals(path)) {
                 return null;
+            } else {
+                path = "/";
             }
             String port = (u.getPort() > 0) ? (":" + u.getPort()) : "";
             String base = u.getScheme() + "://" + host + port + path;
@@ -224,6 +240,55 @@ public final class JarvisFsClient {
         } catch (Exception e) {
             return null;
         }
+    }
+
+    /** Noise 网关入口（hatch.metaaivm.com/v1/noise?vm_id=...）推导出该 VM 的独立 HTTP/FS 主机。 */
+    private static final class NoiseBase {
+        final String url;
+        NoiseBase(String url) { this.url = url; }
+    }
+
+    private static NoiseBase deriveNoiseBase(URI u, String path) {
+        try {
+            String host = u.getHost();
+            if (host == null || host.trim().isEmpty()) return null;
+            String h = host.toLowerCase(Locale.ROOT);
+            String vmId = queryParam(u.getRawQuery(), "vm_id");
+            if (vmId != null && !vmId.trim().isEmpty()) {
+                int firstDot = h.indexOf('.');
+                if (firstDot > 0) {
+                    String suffix = h.substring(firstDot + 1);
+                    String derivedHost = vmId.trim().toLowerCase(Locale.ROOT) + "." + suffix;
+                    String port = (u.getPort() > 0) ? (":" + u.getPort()) : "";
+                    return new NoiseBase("https://" + derivedHost + port + "/");
+                }
+            }
+            int idx = path.indexOf("/v1/noise");
+            String prefix = idx >= 0 ? path.substring(0, idx) : "";
+            if (prefix.isEmpty()) prefix = "/";
+            if (!prefix.endsWith("/")) prefix += "/";
+            String port = (u.getPort() > 0) ? (":" + u.getPort()) : "";
+            return new NoiseBase("https://" + h + port + (prefix.equals("/") ? "/" : prefix));
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private static String queryParam(String rawQuery, String key) {
+        if (rawQuery == null || rawQuery.isEmpty()) return null;
+        for (String pair : rawQuery.split("&")) {
+            int eq = pair.indexOf('=');
+            if (eq <= 0) continue;
+            String k = pair.substring(0, eq);
+            String v = pair.substring(eq + 1);
+            try {
+                k = URLDecoder.decode(k, "UTF-8");
+                v = URLDecoder.decode(v, "UTF-8");
+            } catch (Exception ignored) {
+            }
+            if (key.equals(k)) return v;
+        }
+        return null;
     }
 
     /**
@@ -241,7 +306,8 @@ public final class JarvisFsClient {
             if (host == null || host.trim().isEmpty()) return false;
             String h = host.toLowerCase(Locale.ROOT);
             if (h.equals("muse.ai") || h.equals("www.muse.ai") || h.equals("api.muse.ai")
-                    || h.equals("meta.ai") || h.equals("www.meta.ai") || h.equals("api.meta.ai")) {
+                    || h.equals("meta.ai") || h.equals("www.meta.ai") || h.equals("api.meta.ai")
+                    || h.equals("hatch.metaaivm.com")) {
                 return false;
             }
             return true;
