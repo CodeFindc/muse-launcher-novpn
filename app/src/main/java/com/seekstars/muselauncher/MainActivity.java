@@ -2932,11 +2932,14 @@ public class MainActivity extends AppCompatActivity {
             String cookie = JarvisSessionStore.getAccountCookie(aid, edgeBase);
             String noiseAuth = JarvisSessionStore.getNoiseAuthToken(appCtx, aid);
             if (noiseAuth == null || noiseAuth.isEmpty()) noiseAuth = creds.jwt;
+            Account acct = store != null ? store.findById(aid) : null;
+            String rawProxy = (acct != null && acct.proxy != null) ? acct.proxy.trim() : "";
             HatchNativeChannel channel = new HatchNativeChannel(
                     edgeBase, vmHost, noiseAuth, cookie, JarvisFsClient.DEFAULT_USER_AGENT,
-                    JarvisSessionStore.getVmId(appCtx, aid), JarvisSessionStore.getNotaryToken(appCtx, aid));
+                    JarvisSessionStore.getVmId(appCtx, aid), JarvisSessionStore.getNotaryToken(appCtx, aid), rawProxy);
             JarvisSessionStore.recordTrace(aid, "NATIVE_UP_START",
-                    "mode=" + uploadMode + " vmHost=" + vmHost + " edge=" + channel.edgeHost());
+                    "mode=" + uploadMode + " vmHost=" + vmHost + " edge=" + channel.edgeHost()
+                            + " proxy=" + (rawProxy.isEmpty() ? "direct" : "configured"));
             List<WebInjectFile> staged = new ArrayList<>();
             File uploadDir = new File(appCtx.getCacheDir(), AttachmentStagingHelper.UPLOAD_DIR);
             List<String> uploadedPaths = new ArrayList<>();

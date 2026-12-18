@@ -7,22 +7,31 @@ import java.io.File;
 import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.net.Authenticator;
+import java.net.InetSocketAddress;
+import java.net.PasswordAuthentication;
+import java.net.Proxy;
 import java.net.URI;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Base64;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
+import okhttp3.Credentials;
 import okhttp3.OkHttpClient;
 import okhttp3.Request;
 import okhttp3.Response;
+import okhttp3.ResponseBody;
 import okhttp3.WebSocket;
 import okhttp3.WebSocketListener;
 import okio.ByteString;
@@ -30,19 +39,27 @@ import okio.ByteString;
 /**
  * 原生 Noise 第二通道（网页同款）：wss /v1/noise + Noise_XX_25519_AESGCM_SHA256，
  * 握手后发送 protobuf(NoiseTransportFrame(ServiceRequest(ServiceFrame(ApplicationRequest)))) 的 HTTP-over-Noise 帧。
- * 不依赖 WebView；与网页 Noise 通道并存。
+ * 严格遵循账号代理配置（Fail-Closed，防直连失败与真实 IP 泄露），支持 /fs/upload 流式 multipart 与 /fs/write 分块 JSON。
  */
 public final class NativeNoiseClient {
 
     private static final int CHUNK_BYTES = 65489;
     private static final int BODY_CHUNK_BYTES = 48 * 1024;
+    private static final int FS_WRITE_CHUNK_BYTES = 512 * 1024; // 524288，与网页 web-uploader.js 一致
+    private static final long MAX_WS_QUEUE_BYTES = 4L * 1024L * 1024L; // 低于 OkHttp 16MiB 队列硬上限
     private static final int SERVICE_DAEMON = 0;
     private static final String APP_ID = "hatch-web";
+
+    private static final ConcurrentHashMap<String, PasswordAuthentication> SOCKS_AUTH_TABLE = new ConcurrentHashMap<>();
+    private static final AtomicBoolean SOCKS_AUTH_INSTALLED = new AtomicBoolean(false);
 
     public static final class HttpResult {
         public int status;
         public byte[] body = new byte[0];
         public String error;
+        public boolean streamReset;
+        public int resetCode;
+
         public boolean ok() { return error == null && status >= 200 && status < 300; }
         public String text() { return new String(body, StandardCharsets.UTF_8); }
     }
@@ -52,14 +69,17 @@ public final class NativeNoiseClient {
     private final String jwt;
     private final String notaryToken;
     private final String userAgent;
+    private final String rawProxy;
     private final int timeoutMs;
     private OkHttpClient http;
     private WebSocket ws;
-    private final CountDownLatch opened = new CountDownLatch(1);
-    private final CountDownLatch handshakeDone = new CountDownLatch(1);
+    private CountDownLatch opened;
+    private CountDownLatch handshakeDone;
     private final Object stateLock = new Object();
+    private final Object sendLock = new Object();
     private volatile Throwable failure;
     private volatile String stage = "init";
+    private volatile String proxyMode = "direct";
     private NoiseXX noise;
     private NoiseXX.CipherState sendCs;
     private NoiseXX.CipherState recvCs;
@@ -74,7 +94,6 @@ public final class NativeNoiseClient {
         final ByteArrayOutputStream body = new ByteArrayOutputStream();
         volatile boolean gotResponse;
         volatile int status;
-        volatile boolean responseEnded;
     }
 
     private static final class Assembly {
@@ -84,6 +103,10 @@ public final class NativeNoiseClient {
     }
 
     public NativeNoiseClient(String edgeBaseUrl, String vmId, String jwt, String notaryToken, String userAgent) {
+        this(edgeBaseUrl, vmId, jwt, notaryToken, userAgent, "");
+    }
+
+    public NativeNoiseClient(String edgeBaseUrl, String vmId, String jwt, String notaryToken, String userAgent, String rawProxy) {
         this.edgeBaseUrl = (edgeBaseUrl == null || edgeBaseUrl.trim().isEmpty())
                 ? "https://hatch.metaaivm.com/" : edgeBaseUrl.trim();
         this.vmId = vmId == null ? "" : vmId.trim();
@@ -91,21 +114,27 @@ public final class NativeNoiseClient {
         this.notaryToken = notaryToken == null ? "" : notaryToken.trim();
         this.userAgent = (userAgent == null || userAgent.trim().isEmpty())
                 ? JarvisFsClient.DEFAULT_USER_AGENT : userAgent.trim();
-        this.timeoutMs = 60_000;
+        this.rawProxy = rawProxy == null ? "" : rawProxy.trim();
+        this.timeoutMs = 120_000;
+    }
+
+    public String proxyMode() {
+        return proxyMode;
     }
 
     private String buildWsUrl() throws Exception {
         String base = edgeBaseUrl;
         if (base.startsWith("https://")) base = "wss://" + base.substring(8);
         else if (base.startsWith("http://")) base = "ws://" + base.substring(7);
-        else if (base.startsWith("wss://")) { /* ok */ }
+        else if (base.startsWith("wss://") || base.startsWith("ws://")) { /* ok */ }
         else base = "wss://" + base;
         URI u = URI.create(base);
+        String scheme = "ws".equalsIgnoreCase(u.getScheme()) ? "ws" : "wss";
         String host = u.getHost();
         if (host == null || host.isEmpty()) throw new IOException("edge host missing");
         int port = u.getPort();
         String authority = host + (port > 0 ? ":" + port : "");
-        StringBuilder sb = new StringBuilder("wss://").append(authority).append("/v1/noise");
+        StringBuilder sb = new StringBuilder(scheme).append("://").append(authority).append("/v1/noise");
         sb.append("?vm_id=").append(enc(vmId));
         sb.append("&auth_token=").append(enc(jwt));
         if (!notaryToken.isEmpty()) sb.append("&notary_token=").append(enc(notaryToken));
@@ -123,14 +152,73 @@ public final class NativeNoiseClient {
         }
     }
 
+    private OkHttpClient buildOkHttpClient() throws IOException {
+        OkHttpClient.Builder builder = new OkHttpClient.Builder()
+                .connectTimeout(25, TimeUnit.SECONDS)
+                .readTimeout(0, TimeUnit.SECONDS)
+                .writeTimeout(0, TimeUnit.SECONDS)
+                .pingInterval(25, TimeUnit.SECONDS);
+
+        if (rawProxy.isEmpty()) {
+            proxyMode = "direct";
+            return builder.build();
+        }
+
+        String effective = ProxyHelper.resolveEffectiveProxy(rawProxy);
+        if (effective == null || effective.isEmpty()) {
+            proxyMode = "unavailable";
+            throw new IOException("账号代理不可用，已阻止直连以防泄露真实 IP");
+        }
+        MediaDownloadHelper.ProxySpec spec = MediaDownloadHelper.parseProxy(effective);
+        if (spec == null) {
+            proxyMode = "invalid";
+            throw new IOException("账号代理地址无效，已阻止直连");
+        }
+
+        proxyMode = spec.type == Proxy.Type.SOCKS ? "socks" : "http";
+        Proxy proxy = new Proxy(spec.type, new InetSocketAddress(spec.host, spec.port));
+        builder.proxy(proxy);
+
+        if (spec.user != null) {
+            if (spec.type == Proxy.Type.HTTP) {
+                final String basicCred = Credentials.basic(spec.user, spec.pass == null ? "" : spec.pass);
+                builder.proxyAuthenticator((route, response) -> {
+                    if (response.request().header("Proxy-Authorization") != null) return null;
+                    return response.request().newBuilder()
+                            .header("Proxy-Authorization", basicCred)
+                            .build();
+                });
+            } else if (spec.type == Proxy.Type.SOCKS) {
+                String authKey = spec.host.toLowerCase(Locale.ROOT) + ":" + spec.port;
+                SOCKS_AUTH_TABLE.put(authKey, new PasswordAuthentication(
+                        spec.user, (spec.pass == null ? "" : spec.pass).toCharArray()));
+                if (SOCKS_AUTH_INSTALLED.compareAndSet(false, true)) {
+                    Authenticator.setDefault(new Authenticator() {
+                        @Override
+                        protected PasswordAuthentication getPasswordAuthentication() {
+                            if (getRequestorType() == RequestorType.PROXY && getRequestingHost() != null) {
+                                String k = getRequestingHost().toLowerCase(Locale.ROOT) + ":" + getRequestingPort();
+                                return SOCKS_AUTH_TABLE.get(k);
+                            }
+                            return null;
+                        }
+                    });
+                }
+            }
+        }
+        return builder.build();
+    }
+
     private void fail(Throwable t) {
         if (failure == null) failure = t;
-        opened.countDown();
-        handshakeDone.countDown();
+        CountDownLatch o = opened;
+        if (o != null) o.countDown();
+        CountDownLatch h = handshakeDone;
+        if (h != null) h.countDown();
         for (Pending p : pending.values()) {
             if (p.result == null) {
                 HttpResult r = new HttpResult();
-                r.error = "Noise 通道失败 [" + stage + "] "
+                r.error = "Noise 通道失败 [" + stage + " proxy=" + proxyMode + "] "
                         + (t == null ? "unknown" : (t.getClass().getName() + ": " + (t.getMessage() == null ? "(no message)" : t.getMessage())));
                 p.result = r;
             }
@@ -138,24 +226,43 @@ public final class NativeNoiseClient {
         }
     }
 
+    public boolean isConnected() {
+        synchronized (stateLock) {
+            return handshakeEstablished && failure == null && ws != null;
+        }
+    }
+
     public void connect() throws Exception {
+        synchronized (stateLock) {
+            if (handshakeEstablished && failure == null && ws != null) return;
+        }
+        close();
+        synchronized (stateLock) {
+            failure = null;
+            stage = "init";
+            handshakeEstablished = false;
+            sendCs = null;
+            recvCs = null;
+            noise = null;
+            assemblies.clear();
+            pending.clear();
+            opened = new CountDownLatch(1);
+            handshakeDone = new CountDownLatch(1);
+        }
+
         String url = buildWsUrl();
-        http = new OkHttpClient.Builder()
-                .connectTimeout(20, TimeUnit.SECONDS)
-                .readTimeout(0, TimeUnit.SECONDS)
-                .writeTimeout(0, TimeUnit.SECONDS)
-                .pingInterval(25, TimeUnit.SECONDS)
-                .build();
+        stage = "proxy-init";
+        http = buildOkHttpClient();
         Request request = new Request.Builder()
                 .url(url)
                 .header("User-Agent", userAgent)
                 .header("Origin", "https://muse.ai")
-                .header("Referer", "https://muse.ai/")
-                .header("x-app-id", APP_ID)
                 .build();
+        stage = "wait-open";
         ws = http.newWebSocket(request, new WebSocketListener() {
             @Override public void onOpen(WebSocket webSocket, Response response) {
-                opened.countDown();
+                CountDownLatch o = opened;
+                if (o != null) o.countDown();
             }
 
             @Override public void onMessage(WebSocket webSocket, ByteString bytes) {
@@ -173,18 +280,33 @@ public final class NativeNoiseClient {
             }
 
             @Override public void onFailure(WebSocket webSocket, Throwable t, Response response) {
-                fail(new IOException("Noise WebSocket 失败 [" + stage + "] "
+                String httpDetail = "";
+                if (response != null) {
+                    String bodyHint = "";
+                    try (ResponseBody rb = response.body()) {
+                        if (rb != null) {
+                            String raw = rb.string();
+                            if (raw != null && !raw.trim().isEmpty()) {
+                                String clean = raw.replaceAll("\\s+", " ").trim();
+                                bodyHint = " body=" + (clean.length() > 160 ? clean.substring(0, 160) : clean);
+                            }
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                    httpDetail = " http=" + response.code() + " " + response.message() + bodyHint;
+                }
+                fail(new IOException("Noise WebSocket 失败 [" + stage + " proxy=" + proxyMode + "] "
                         + (t == null ? "unknown" : (t.getClass().getName() + ": " + (t.getMessage() == null ? "(no message)" : t.getMessage())))
-                        + (response == null ? "" : " http=" + response.code())));
+                        + httpDetail));
             }
 
             @Override public void onClosed(WebSocket webSocket, int code, String reason) {
-                fail(new IOException("Noise WebSocket 已关闭 code=" + code + " reason=" + reason));
+                fail(new IOException("Noise WebSocket 已关闭 [" + stage + "] code=" + code + " reason=" + reason));
             }
         });
-        stage = "wait-open";
-        if (!opened.await(20, TimeUnit.SECONDS)) throw new IOException("Noise WebSocket 连接超时 [wait-open]");
+        if (!opened.await(25, TimeUnit.SECONDS)) throw new IOException("Noise WebSocket 连接超时 [wait-open proxy=" + proxyMode + "]");
         if (failure != null) throw asException(failure);
+
         stage = "send-msg1";
         noise = new NoiseXX();
         noise.initialize();
@@ -196,6 +318,7 @@ public final class NativeNoiseClient {
         byte[] message1 = noise.writeMessage1(payload);
         boolean sent = ws.send(ByteString.of(message1));
         if (!sent) throw new IOException("Noise message1 发送失败 [send-msg1]");
+
         stage = "wait-msg2";
         if (!handshakeDone.await(20, TimeUnit.SECONDS)) throw new IOException("Noise 握手超时 [wait-msg2]");
         if (failure != null) throw asException(failure);
@@ -221,7 +344,8 @@ public final class NativeNoiseClient {
                 recvCs = cs[1];
                 handshakeEstablished = true;
                 stage = "handshake-ok";
-                handshakeDone.countDown();
+                CountDownLatch h = handshakeDone;
+                if (h != null) h.countDown();
                 return;
             }
         }
@@ -289,39 +413,57 @@ public final class NativeNoiseClient {
                 p.done.countDown();
             }
         } else if (sf.reset != null) {
+            Proto.ResetData rd = Proto.readReset(sf.reset);
             HttpResult r = new HttpResult();
-            r.error = "Noise stream reset";
+            r.streamReset = true;
+            r.resetCode = rd.code;
+            r.error = "Noise stream reset code=" + rd.code
+                    + (rd.reason.isEmpty() ? "" : (" reason=" + rd.reason));
             p.result = r;
             p.done.countDown();
+        }
+    }
+
+    private void awaitSendQueueDrain() throws IOException {
+        WebSocket socket = this.ws;
+        if (socket == null) throw new IOException("Noise WebSocket 未连接");
+        long deadline = System.currentTimeMillis() + timeoutMs;
+        while (socket.queueSize() > MAX_WS_QUEUE_BYTES) {
+            if (failure != null) throw new IOException("Noise 连接已断开: " + failure.getMessage(), failure);
+            if (System.currentTimeMillis() > deadline) {
+                throw new IOException("Noise 发送队列背压超时");
+            }
+            try {
+                Thread.sleep(15);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new IOException("Noise 发送被中断");
+            }
         }
     }
 
     private void sendServiceFrame(long streamId, byte[] serviceFrameBytes) throws Exception {
         byte[] serviceReq = Proto.writeServiceRequest(SERVICE_DAEMON, serviceFrameBytes);
         int total = Math.max(1, (serviceReq.length + CHUNK_BYTES - 1) / CHUNK_BYTES);
-        long chunkId = NoiseXX.randomBytes(8).hashCode() & 0x7fffffffL;
-        // use a proper random 63-bit id
+        if (total > 256) {
+            throw new IOException("Noise payload too large for single frame: " + serviceReq.length + " bytes (" + total + " chunks)");
+        }
         byte[] rnd = NoiseXX.randomBytes(8);
-        chunkId = 0;
+        long chunkId = 0;
         for (int i = 0; i < 8; i++) chunkId = (chunkId << 8) | (rnd[i] & 0xffL);
         chunkId &= 0x7fffffffffffffffL;
         for (int i = 0; i < total; i++) {
+            awaitSendQueueDrain();
             int from = i * CHUNK_BYTES;
             int to = Math.min(serviceReq.length, from + CHUNK_BYTES);
             byte[] payload = Arrays.copyOfRange(serviceReq, from, to);
             byte[] frame = Proto.writeNoiseFrame(chunkId, i, total, payload);
-            byte[] ct;
-            synchronized (stateLock) {
-                ct = sendCs.encryptWithAd(new byte[0], frame);
+            synchronized (sendLock) {
+                if (failure != null) throw asException(failure);
+                byte[] ct = sendCs.encryptWithAd(new byte[0], frame);
+                if (!ws.send(ByteString.of(ct))) throw new IOException("Noise 帧发送失败");
             }
-            if (!ws.send(ByteString.of(ct))) throw new IOException("Noise 帧发送失败");
         }
-    }
-
-    private Pending registerPending(long streamId) {
-        Pending p = new Pending();
-        pending.put(streamId, p);
-        return p;
     }
 
     private long startRequest(String verb, String path, List<String[]> headers, byte[] body, boolean endBody, Pending p) throws Exception {
@@ -338,7 +480,7 @@ public final class NativeNoiseClient {
         try {
             if (!p.done.await(timeoutMs, TimeUnit.MILLISECONDS)) {
                 HttpResult r = new HttpResult();
-                r.error = "Noise 请求超时";
+                r.error = "Noise 请求超时 [" + stage + "]";
                 return r;
             }
             return p.result == null ? new HttpResult() : p.result;
@@ -352,92 +494,260 @@ public final class NativeNoiseClient {
         }
     }
 
-    /** 发送普通 JSON 请求（GET/POST）。 */
+    private List<String[]> buildBaseHeaders(String contentType) {
+        List<String[]> headers = new ArrayList<>();
+        if (contentType != null && !contentType.isEmpty()) {
+            headers.add(new String[]{"Content-Type", contentType});
+        }
+        headers.add(new String[]{"x-request-id", UUID.randomUUID().toString()});
+        headers.add(new String[]{"x-app-id", APP_ID});
+        String lang = Locale.getDefault().toLanguageTag();
+        headers.add(new String[]{"Accept-Language", (lang == null || lang.isEmpty()) ? "en-US" : lang});
+        headers.add(new String[]{"Accept", "application/json, */*"});
+        return headers;
+    }
+
+    /** 在已建立的 Noise 连接上发送普通请求（不关闭连接，供复用）。 */
+    public HttpResult requestOnOpen(String verb, String path, String contentType, byte[] body) throws Exception {
+        if (!isConnected()) connect();
+        stage = "request:" + path;
+        Pending p = new Pending();
+        long streamId = startRequest(verb, path, buildBaseHeaders(contentType), body, true, p);
+        return await(p, streamId);
+    }
+
+    /** 发送普通 JSON 请求（GET/POST），完成后关闭连接。 */
     public HttpResult request(String verb, String path, String contentType, byte[] body) throws Exception {
         connect();
-        stage = "request";
         try {
-            List<String[]> headers = new ArrayList<>();
-            headers.add(new String[]{"x-app-id", APP_ID});
-            headers.add(new String[]{"x-request-id", UUID.randomUUID().toString()});
-            if (contentType != null && !contentType.isEmpty()) headers.add(new String[]{"Content-Type", contentType});
-            headers.add(new String[]{"Accept", "application/json, */*"});
-            Pending p = new Pending();
-            long streamId = startRequest(verb, path, headers, body, true, p);
-            return await(p, streamId);
+            return requestOnOpen(verb, path, contentType, body);
         } finally {
             close();
         }
     }
 
-    /** 流式 multipart 上传，避免把整个文件放进内存。 */
+    /** 流式 multipart 上传（单次连接），完成后关闭连接。 */
     public HttpResult uploadMultipart(String path, String targetPath, File file, boolean overwrite, boolean optimisticForSend) throws Exception {
+        return uploadMultipart(path, targetPath, file, overwrite, optimisticForSend, null);
+    }
+
+    public HttpResult uploadMultipart(String path, String targetPath, File file, boolean overwrite,
+                                      boolean optimisticForSend, JarvisFsClient.ProgressCallback progressCallback) throws Exception {
+        connect();
+        try {
+            return uploadMultipartOnOpen(path, targetPath, file, overwrite, optimisticForSend, progressCallback);
+        } finally {
+            close();
+        }
+    }
+
+    /** 在已建立的 Noise 连接上执行流式 multipart /fs/upload（含 Content-Length、发送队列背压与早停检测）。 */
+    public HttpResult uploadMultipartOnOpen(String path, String targetPath, File file, boolean overwrite,
+                                            boolean optimisticForSend, JarvisFsClient.ProgressCallback progressCallback) throws Exception {
         if (file == null || !file.exists() || !file.isFile()) {
             HttpResult r = new HttpResult();
             r.error = "文件不存在";
             return r;
         }
-        connect();
-        stage = "upload";
-        try {
-            String boundary = "----MuseNoise" + UUID.randomUUID().toString().replace("-", "");
-            StringBuilder sb = new StringBuilder();
-            sb.append("--").append(boundary).append("\r\n")
-                    .append("Content-Disposition: form-data; name=\"path\"\r\n\r\n").append(targetPath).append("\r\n");
-            sb.append("--").append(boundary).append("\r\n")
-                    .append("Content-Disposition: form-data; name=\"create_parent\"\r\n\r\ntrue\r\n");
-            sb.append("--").append(boundary).append("\r\n")
-                    .append("Content-Disposition: form-data; name=\"overwrite\"\r\n\r\n")
-                    .append(overwrite ? "true" : "false").append("\r\n");
-            if (optimisticForSend) {
-                sb.append("--").append(boundary).append("\r\n")
-                        .append("Content-Disposition: form-data; name=\"optimistic_upload_for_send\"\r\n\r\ntrue\r\n");
-            }
-            String safeName = file.getName().replaceAll("[\"\\r\\n]", "_");
-            sb.append("--").append(boundary).append("\r\n")
-                    .append("Content-Disposition: form-data; name=\"file\"; filename=\"").append(safeName).append("\"\r\n")
-                    .append("Content-Type: application/octet-stream\r\n\r\n");
-            byte[] prefix = sb.toString().getBytes(StandardCharsets.UTF_8);
-            byte[] suffix = ("\r\n--" + boundary + "--\r\n").getBytes(StandardCharsets.UTF_8);
+        if (!isConnected()) connect();
+        stage = "upload-multipart";
 
-            List<String[]> headers = new ArrayList<>();
-            headers.add(new String[]{"x-app-id", APP_ID});
-            headers.add(new String[]{"x-request-id", UUID.randomUUID().toString()});
-            headers.add(new String[]{"Content-Type", "multipart/form-data; boundary=" + boundary});
-            headers.add(new String[]{"Accept", "application/json, */*"});
+        String boundary = "----MuseNoise" + UUID.randomUUID().toString().replace("-", "");
+        StringBuilder sb = new StringBuilder();
+        sb.append("--").append(boundary).append("\r\n")
+                .append("Content-Disposition: form-data; name=\"path\"\r\n\r\n").append(targetPath).append("\r\n");
+        sb.append("--").append(boundary).append("\r\n")
+                .append("Content-Disposition: form-data; name=\"create_parent\"\r\n\r\ntrue\r\n");
+        sb.append("--").append(boundary).append("\r\n")
+                .append("Content-Disposition: form-data; name=\"overwrite\"\r\n\r\n")
+                .append(overwrite ? "true" : "false").append("\r\n");
+        if (optimisticForSend) {
+            sb.append("--").append(boundary).append("\r\n")
+                    .append("Content-Disposition: form-data; name=\"optimistic_upload_for_send\"\r\n\r\ntrue\r\n");
+        }
+        String safeName = file.getName().replaceAll("[\"\\r\\n]", "_");
+        sb.append("--").append(boundary).append("\r\n")
+                .append("Content-Disposition: form-data; name=\"file\"; filename=\"").append(safeName).append("\"\r\n")
+                .append("Content-Type: application/octet-stream\r\n\r\n");
+        byte[] prefix = sb.toString().getBytes(StandardCharsets.UTF_8);
+        byte[] suffix = ("\r\n--" + boundary + "--\r\n").getBytes(StandardCharsets.UTF_8);
+        long fileLen = file.length();
+        long totalWireBody = prefix.length + fileLen + suffix.length;
 
-            Pending p = new Pending();
-            long streamId;
-            synchronized (stateLock) { streamId = nextStreamId++; }
-            pending.put(streamId, p);
-            // 首帧：请求头，body 留空，end_body=false，后续走 body_chunk
-            byte[] appReq = Proto.writeApplicationRequest("POST", path, headers, new byte[0], false);
-            sendServiceFrame(streamId, Proto.writeServiceFrameRequest(streamId, appReq));
+        List<String[]> headers = buildBaseHeaders("multipart/form-data; boundary=" + boundary);
+        headers.add(new String[]{"Content-Length", String.valueOf(totalWireBody)});
 
-            // 发送正文块
-            ByteArrayOutputStream pendingBuf = new ByteArrayOutputStream(BODY_CHUNK_BYTES + prefix.length);
-            pendingBuf.write(prefix);
-            try (InputStream in = new FileInputStream(file)) {
-                byte[] buf = new byte[BODY_CHUNK_BYTES];
-                int n;
-                while ((n = in.read(buf)) != -1) {
-                    pendingBuf.write(buf, 0, n);
-                    if (pendingBuf.size() >= BODY_CHUNK_BYTES) {
-                        sendBodyChunk(streamId, pendingBuf.toByteArray(), false);
-                        pendingBuf.reset();
+        Pending p = new Pending();
+        long streamId;
+        synchronized (stateLock) { streamId = nextStreamId++; }
+        pending.put(streamId, p);
+        // 首帧：请求头，body 留空，end_body=false，后续走 body_chunk
+        byte[] appReq = Proto.writeApplicationRequest("POST", path, headers, new byte[0], false);
+        sendServiceFrame(streamId, Proto.writeServiceFrameRequest(streamId, appReq));
+
+        boolean abortedEarly = false;
+        long sentFileBytes = 0L;
+        ByteArrayOutputStream pendingBuf = new ByteArrayOutputStream(BODY_CHUNK_BYTES + prefix.length);
+        pendingBuf.write(prefix);
+        try (InputStream in = new FileInputStream(file)) {
+            byte[] buf = new byte[BODY_CHUNK_BYTES];
+            int n;
+            while ((n = in.read(buf)) != -1) {
+                if (p.done.getCount() == 0 || failure != null) {
+                    abortedEarly = true;
+                    break;
+                }
+                pendingBuf.write(buf, 0, n);
+                sentFileBytes += n;
+                if (pendingBuf.size() >= BODY_CHUNK_BYTES) {
+                    sendBodyChunk(streamId, pendingBuf.toByteArray(), false);
+                    pendingBuf.reset();
+                    if (progressCallback != null) {
+                        progressCallback.onProgress(sentFileBytes, fileLen);
                     }
                 }
             }
+        }
+        if (!abortedEarly && p.done.getCount() > 0 && failure == null) {
             pendingBuf.write(suffix);
-            // 如果还有数据，最后一并发送并 end_body=true；如果正文为空则前面没发过，也在这里发。
-            if (pendingBuf.size() > 0) {
-                sendBodyChunk(streamId, pendingBuf.toByteArray(), true);
-            } else {
-                sendBodyChunk(streamId, new byte[0], true);
+            sendBodyChunk(streamId, pendingBuf.toByteArray(), true);
+            if (progressCallback != null) {
+                progressCallback.onProgress(fileLen, fileLen);
             }
-            return await(p, streamId);
-        } finally {
-            close();
+        }
+        return await(p, streamId);
+    }
+
+    /**
+     * 在已建立的 Noise 连接上走网页同款 /fs/write 分块 JSON 上传：
+     * - 每块 512 KiB（524288 字节）原始数据转 Base64；
+     * - 多块文件先写同目录 .upload-<uuid>.part，再 /fs/stat 校验字节数并 /fs/rename 原子发布；
+     * - 失败时自动清理临时 .part 文件。
+     */
+    public HttpResult uploadViaFsWriteOnOpen(String targetPath, File file, boolean overwrite,
+                                             JarvisFsClient.ProgressCallback progressCallback) throws Exception {
+        if (file == null || !file.exists() || !file.isFile()) {
+            HttpResult r = new HttpResult();
+            r.error = "文件不存在";
+            return r;
+        }
+        if (!isConnected()) connect();
+        stage = "upload-fs-write";
+
+        long fileSize = file.length();
+        int totalChunks = fileSize == 0L ? 0 : (int) ((fileSize + FS_WRITE_CHUNK_BYTES - 1L) / FS_WRITE_CHUNK_BYTES);
+        boolean staged = totalChunks > 1;
+        int slash = targetPath.lastIndexOf('/');
+        String dirPrefix = slash >= 0 ? targetPath.substring(0, slash + 1) : "";
+        String partPath = dirPrefix + ".upload-" + UUID.randomUUID() + ".part";
+        String writePath = staged ? partPath : targetPath;
+
+        try {
+            if (totalChunks == 0) {
+                JSONObject req = new JSONObject();
+                req.put("path", writePath);
+                req.put("data_base64", "");
+                req.put("overwrite", overwrite);
+                req.put("append", false);
+                req.put("create_parent", true);
+                HttpResult wr = requestOnOpen("POST", "/fs/write", "application/json",
+                        req.toString().getBytes(StandardCharsets.UTF_8));
+                if (!wr.ok()) return wr;
+                if (progressCallback != null) progressCallback.onProgress(0L, 0L);
+            } else {
+                long sent = 0L;
+                byte[] buf = new byte[FS_WRITE_CHUNK_BYTES];
+                try (InputStream in = new FileInputStream(file)) {
+                    for (int chunkIdx = 0; chunkIdx < totalChunks; chunkIdx++) {
+                        int readTotal = 0;
+                        while (readTotal < buf.length) {
+                            int n = in.read(buf, readTotal, buf.length - readTotal);
+                            if (n == -1) break;
+                            readTotal += n;
+                        }
+                        if (readTotal <= 0) break;
+                        byte[] slice = (readTotal == buf.length) ? buf : Arrays.copyOf(buf, readTotal);
+                        String b64 = Base64.getEncoder().encodeToString(slice);
+
+                        JSONObject req = new JSONObject();
+                        req.put("path", writePath);
+                        req.put("data_base64", b64);
+                        req.put("overwrite", chunkIdx == 0 && (staged || overwrite));
+                        req.put("append", chunkIdx != 0);
+                        req.put("create_parent", chunkIdx == 0);
+
+                        stage = "upload-fs-write(" + (chunkIdx + 1) + "/" + totalChunks + ")";
+                        HttpResult wr = requestOnOpen("POST", "/fs/write", "application/json",
+                                req.toString().getBytes(StandardCharsets.UTF_8));
+                        if (!wr.ok()) {
+                            if (staged) cleanupPartQuietly(partPath);
+                            return wr;
+                        }
+                        sent += readTotal;
+                        if (progressCallback != null) {
+                            progressCallback.onProgress(sent, fileSize);
+                        }
+                    }
+                }
+            }
+
+            if (staged) {
+                stage = "upload-fs-stat";
+                JSONObject statReq = new JSONObject();
+                statReq.put("path", partPath);
+                HttpResult statResp = requestOnOpen("POST", "/fs/stat", "application/json",
+                        statReq.toString().getBytes(StandardCharsets.UTF_8));
+                if (!statResp.ok()) {
+                    cleanupPartQuietly(partPath);
+                    return statResp;
+                }
+                JSONObject statJson = new JSONObject(statResp.text());
+                long remoteSize = statJson.optLong("size", -1L);
+                String kind = statJson.optString("kind", "");
+                if (!"file".equals(kind) || remoteSize != fileSize) {
+                    cleanupPartQuietly(partPath);
+                    HttpResult mismatch = new HttpResult();
+                    mismatch.error = "fs/stat 校验失败: kind=" + kind + " remoteSize=" + remoteSize + " localSize=" + fileSize;
+                    return mismatch;
+                }
+
+                stage = "upload-fs-rename";
+                JSONObject renameReq = new JSONObject();
+                renameReq.put("source", partPath);
+                renameReq.put("destination", targetPath);
+                renameReq.put("create_parent", true);
+                renameReq.put("overwrite", overwrite);
+                HttpResult renameResp = requestOnOpen("POST", "/fs/rename", "application/json",
+                        renameReq.toString().getBytes(StandardCharsets.UTF_8));
+                if (!renameResp.ok()) {
+                    cleanupPartQuietly(partPath);
+                    return renameResp;
+                }
+            }
+
+            HttpResult ok = new HttpResult();
+            ok.status = 200;
+            JSONObject okJson = new JSONObject();
+            okJson.put("ok", true);
+            okJson.put("path", targetPath);
+            okJson.put("bytes_written", fileSize);
+            ok.body = okJson.toString().getBytes(StandardCharsets.UTF_8);
+            return ok;
+        } catch (Exception e) {
+            if (staged) cleanupPartQuietly(partPath);
+            throw e;
+        }
+    }
+
+    private void cleanupPartQuietly(String partPath) {
+        try {
+            if (!isConnected()) return;
+            JSONObject del = new JSONObject();
+            del.put("path", partPath);
+            del.put("recursive", false);
+            requestOnOpen("POST", "/fs/delete", "application/json",
+                    del.toString().getBytes(StandardCharsets.UTF_8));
+        } catch (Exception ignored) {
         }
     }
 
@@ -448,13 +758,20 @@ public final class NativeNoiseClient {
     }
 
     public void close() {
+        WebSocket socket = this.ws;
+        this.ws = null;
         try {
-            if (ws != null) ws.close(1000, "done");
+            if (socket != null) socket.close(1000, "done");
         } catch (Exception ignored) {
         }
-        if (http != null) {
-            try { http.connectionPool().evictAll(); } catch (Exception ignored) {}
-            try { http.dispatcher().executorService().shutdown(); } catch (Exception ignored) {}
+        OkHttpClient client = this.http;
+        this.http = null;
+        if (client != null) {
+            try { client.connectionPool().evictAll(); } catch (Exception ignored) {}
+            try { client.dispatcher().executorService().shutdown(); } catch (Exception ignored) {}
+        }
+        synchronized (stateLock) {
+            handshakeEstablished = false;
         }
     }
 
@@ -499,6 +816,11 @@ public final class NativeNoiseClient {
             boolean endBody;
         }
 
+        static final class ResetData {
+            int code;
+            String reason = "";
+        }
+
         static final class Reader {
             final byte[] data;
             int pos;
@@ -515,14 +837,6 @@ public final class NativeNoiseClient {
                     if (shift > 63) throw new IllegalArgumentException("varint too long");
                 }
                 throw new IllegalArgumentException("truncated varint");
-            }
-            int nextTag() {
-                long tag = readVarint();
-                return (int) (tag >>> 3);
-            }
-            int nextWire() {
-                // caller should use peek; not used
-                return 0;
             }
             byte[] readBytes() {
                 int len = (int) readVarint();
@@ -690,6 +1004,20 @@ public final class NativeNoiseClient {
                 else r.skip(wire);
             }
             return b;
+        }
+
+        static ResetData readReset(byte[] data) {
+            ResetData rd = new ResetData();
+            Reader r = new Reader(data);
+            while (!r.eof()) {
+                long tag = r.readVarint();
+                int field = (int) (tag >>> 3);
+                int wire = (int) (tag & 7);
+                if (field == 1 && wire == WIRE_VARINT) rd.code = (int) r.readVarint();
+                else if (field == 2 && wire == WIRE_BYTES) rd.reason = new String(r.readBytes(), StandardCharsets.UTF_8);
+                else r.skip(wire);
+            }
+            return rd;
         }
 
         static byte[] writeServiceFrameRequest(long streamId, byte[] appReq) {

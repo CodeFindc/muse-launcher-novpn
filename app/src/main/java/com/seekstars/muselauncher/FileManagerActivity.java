@@ -373,15 +373,17 @@ public class FileManagerActivity extends AppCompatActivity {
     private HatchNativeChannel buildNativeClient() {
         try {
             JarvisSessionStore.Credentials creds = JarvisSessionStore.loadBlocking(getApplicationContext(), accountId);
-            if (creds.jwt.isEmpty() || creds.vmHost.isEmpty()) return null;
-            String base = creds.hasValidBaseUrl() ? creds.baseUrl : "https://hatch.metaaivm.com/";
-            String cookie = JarvisSessionStore.getAccountCookie(accountId, base);
             String noiseAuth = JarvisSessionStore.getNoiseAuthToken(getApplicationContext(), accountId);
             if (noiseAuth == null || noiseAuth.isEmpty()) noiseAuth = creds.jwt;
+            if (noiseAuth == null || noiseAuth.isEmpty() || creds.vmHost.isEmpty()) return null;
+            String base = creds.hasValidBaseUrl() ? creds.baseUrl : "https://hatch.metaaivm.com/";
+            String cookie = JarvisSessionStore.getAccountCookie(accountId, base);
+            String rawProxy = (currentAccount != null && currentAccount.proxy != null) ? currentAccount.proxy.trim() : "";
             HatchNativeChannel nc = new HatchNativeChannel(
                     base, creds.vmHost, noiseAuth, cookie, resolveAccountUserAgent(),
                     JarvisSessionStore.getVmId(getApplicationContext(), accountId),
-                    JarvisSessionStore.getNotaryToken(getApplicationContext(), accountId));
+                    JarvisSessionStore.getNotaryToken(getApplicationContext(), accountId),
+                    rawProxy);
             return nc.isConfigured() ? nc : null;
         } catch (Throwable ignored) {
             return null;
@@ -536,14 +538,14 @@ public class FileManagerActivity extends AppCompatActivity {
                             }
                         }
                     }
-                    // 网页/HTTP 通道（保留）：零拷贝流式直传，未知长度或传输异常降级 64 KiB 暂存后上传
-                    if (meta.size > 0) {
+                    // 网页/HTTP 通道（保留）：仅当原生通道未启用或失败时回退
+                    if ((wr == null || !wr.ok) && client != null && meta.size > 0) {
                         try (InputStream in = AttachmentStagingHelper.openUriInputStream(getContentResolver(), uri)) {
                             if (in == null) throw new IOException("无法读取文件");
                             wr = client.uploadStream(in, meta.size, safeName, remotePath, null, true, false, null, progressCb);
                         }
                     }
-                    if (wr == null || (!wr.ok && "transport".equals(wr.code))) {
+                    if ((wr == null || (!wr.ok && "transport".equals(wr.code))) && client != null) {
                         File stagedFile = null;
                         try {
                             File uploadDir = new File(getCacheDir(), AttachmentStagingHelper.UPLOAD_DIR);
@@ -560,11 +562,11 @@ public class FileManagerActivity extends AppCompatActivity {
                             }
                         }
                     }
-                    if (wr.ok) {
+                    if (wr != null && wr.ok) {
                         okCount++;
                         lastUploadedPath = wr.path;
                     } else {
-                        String errMsg = wr.message;
+                        String errMsg = wr != null ? wr.message : "上传失败";
                         runUiSafe(() -> Toast.makeText(this, "上传失败: " + errMsg, Toast.LENGTH_SHORT).show());
                     }
                 } catch (Exception e) {

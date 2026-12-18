@@ -3,35 +3,25 @@ package com.seekstars.muselauncher;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
-import java.io.BufferedInputStream;
 import java.io.File;
-import java.io.FileInputStream;
-import java.io.IOException;
-import java.io.InputStream;
-import java.net.InetAddress;
 import java.net.URI;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
-
-import okhttp3.Dns;
-import okhttp3.MediaType;
-import okhttp3.MultipartBody;
-import okhttp3.OkHttpClient;
-import okhttp3.Request;
-import okhttp3.RequestBody;
-import okhttp3.Response;
-import okio.BufferedSink;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
- * 原生第二通道：按官方 APK 的 HatchFileOperations 走 /fs/upload（VM_JWT + multipart），
- * 但把 <vm_id>.metaaivm.com 通过自定义 Dns 指到 hatch 边缘 IP，让 OkHttp 用 VM 主机做 SNI/Host。
- * 与网页 Noise RPC fs.write 通道并存；失败时调用方回退网页通道。
+ * 原生第二通道：直连 wss /v1/noise（Noise_XX_25519_AESGCM_SHA256），
+ * 严格遵循账号代理（Fail-Closed）；在 Noise 隧道内优先尝试 /fs/upload 流式 multipart，
+ * 若服务端不支持 multipart 路由则在同一原生 Noise 隧道内自动回退至网页同款 /fs/write（512KiB 分块 + stat + rename）。
  */
 public final class HatchNativeChannel {
 
-    private static final MediaType JSON = MediaType.get("application/json; charset=utf-8");
-    private static final MediaType OCTET = MediaType.get("application/octet-stream");
+    private static final Set<String> MULTIPART_UNSUPPORTED =
+            Collections.newSetFromMap(new ConcurrentHashMap<>());
 
     private final String vmHost;
     private final String vmId;
@@ -39,16 +29,20 @@ public final class HatchNativeChannel {
     private final String jwt;
     private final String cookie;
     private final String userAgent;
+    private final String rawProxy;
     private final String edgeHost;
-    private final String pathPrefix;
-    private final OkHttpClient http;
 
     public HatchNativeChannel(String edgeBaseUrl, String vmHost, String jwt, String cookie, String userAgent) {
-        this(edgeBaseUrl, vmHost, jwt, cookie, userAgent, "", "");
+        this(edgeBaseUrl, vmHost, jwt, cookie, userAgent, "", "", "");
     }
 
     public HatchNativeChannel(String edgeBaseUrl, String vmHost, String jwt, String cookie, String userAgent,
                               String vmId, String notaryToken) {
+        this(edgeBaseUrl, vmHost, jwt, cookie, userAgent, vmId, notaryToken, "");
+    }
+
+    public HatchNativeChannel(String edgeBaseUrl, String vmHost, String jwt, String cookie, String userAgent,
+                              String vmId, String notaryToken, String rawProxy) {
         String base = (edgeBaseUrl == null || edgeBaseUrl.trim().isEmpty())
                 ? "https://hatch.metaaivm.com/" : edgeBaseUrl.trim();
         this.vmHost = vmHost == null ? "" : vmHost.trim().toLowerCase(Locale.ROOT);
@@ -63,37 +57,18 @@ public final class HatchNativeChannel {
         this.cookie = cookie == null ? "" : cookie.trim();
         this.userAgent = (userAgent == null || userAgent.trim().isEmpty())
                 ? JarvisFsClient.DEFAULT_USER_AGENT : userAgent.trim();
+        this.rawProxy = rawProxy == null ? "" : rawProxy.trim();
         String eh = "hatch.metaaivm.com";
-        String prefix = "";
         try {
             URI u = URI.create(base.startsWith("wss://") ? "https://" + base.substring(6) : base);
             if (u.getHost() != null && !u.getHost().isEmpty()) eh = u.getHost().toLowerCase(Locale.ROOT);
-            String p = u.getPath() == null ? "" : u.getPath();
-            while (p.startsWith("/")) p = p.substring(1);
-            if (!p.isEmpty() && !p.endsWith("/")) p += "/";
-            prefix = p;
         } catch (Exception ignored) {
         }
         this.edgeHost = eh;
-        this.pathPrefix = prefix;
-        final String connectHost = this.edgeHost;
-        final String targetHost = this.vmHost;
-        Dns dns = hostname -> {
-            if (hostname != null && (hostname.equalsIgnoreCase(targetHost) || hostname.equalsIgnoreCase(connectHost))) {
-                return java.util.Arrays.asList(InetAddress.getAllByName(connectHost));
-            }
-            return java.util.Arrays.asList(InetAddress.getAllByName(hostname));
-        };
-        this.http = new OkHttpClient.Builder()
-                .dns(dns)
-                .connectTimeout(30, java.util.concurrent.TimeUnit.SECONDS)
-                .readTimeout(600, java.util.concurrent.TimeUnit.SECONDS)
-                .writeTimeout(600, java.util.concurrent.TimeUnit.SECONDS)
-                .build();
     }
 
     public boolean isConfigured() {
-        return !vmHost.isEmpty() && !jwt.isEmpty();
+        return !vmId.isEmpty() && !jwt.isEmpty();
     }
 
     public String vmHost() {
@@ -104,47 +79,33 @@ public final class HatchNativeChannel {
         return edgeHost;
     }
 
-    private String apiUrl(String apiPath) {
-        return "https://" + vmHost + "/" + pathPrefix + apiPath;
-    }
-
-    private Request.Builder baseRequest(String apiPath) {
-        Request.Builder b = new Request.Builder()
-                .url(apiUrl(apiPath))
-                .header("User-Agent", userAgent)
-                .header("Accept", "application/json, */*")
-                .header("Accept-Language", Locale.getDefault().toLanguageTag())
-                .header("Origin", "https://muse.ai")
-                .header("Referer", "https://muse.ai/")
-                .header("Authorization", "Bearer " + jwt);
-        if (!cookie.isEmpty()) b.header("Cookie", cookie);
-        return b;
-    }
-
     /** 原生 Noise 通道：POST /fs/list（HTTP-over-Noise）。 */
     public JarvisFsClient.ListResult listDirectory(String path, List<String> extensions) {
         String normalizedPath = (path == null || path.trim().isEmpty())
                 ? JarvisFsClient.UPLOAD_PATH_PREFIX : path.trim();
+        NativeNoiseClient nc = new NativeNoiseClient(edgeBaseHost(), vmId, jwt, notaryToken, userAgent, rawProxy);
         try {
             JSONObject payload = new JSONObject();
             payload.put("path", normalizedPath);
             JSONArray exts = new JSONArray();
             if (extensions != null) for (String ext : extensions) exts.put(ext);
             payload.put("extensions", exts);
-            NativeNoiseClient nc = new NativeNoiseClient(edgeBaseHost(), vmId, jwt, notaryToken, userAgent);
             NativeNoiseClient.HttpResult resp = nc.request("POST", apiPath("fs/list"),
-                    "application/json; charset=utf-8", payload.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                    "application/json", payload.toString().getBytes(StandardCharsets.UTF_8));
             if (!resp.ok()) {
                 return new JarvisFsClient.ListResult(false, normalizedPath, new ArrayList<>(),
                         "原生 Noise /fs/list " + (resp.error != null ? resp.error : ("HTTP " + resp.status))
                                 + " vm_id=" + vmId + " notary=" + (notaryToken.isEmpty() ? "no" : "yes")
                                 + " auth=" + (jwt.isEmpty() ? "no" : "yes")
+                                + " proxy=" + nc.proxyMode()
                                 + " " + snippet(resp.text()));
             }
             return parseListBody(resp.text(), normalizedPath);
         } catch (Exception e) {
             return new JarvisFsClient.ListResult(false, normalizedPath, new ArrayList<>(),
-                    "原生 Noise /fs/list 失败: " + e.getMessage());
+                    "原生 Noise /fs/list 失败 [proxy=" + nc.proxyMode() + "]: " + e.getMessage());
+        } finally {
+            nc.close();
         }
     }
 
@@ -182,36 +143,76 @@ public final class HatchNativeChannel {
         }
     }
 
-    /** 原生 Noise 通道：POST /fs/upload（multipart，HTTP-over-Noise，流式）。 */
+    /**
+     * 原生 Noise 通道上传：
+     * 1. 若当前 VM 未标记为不支持 multipart，优先走 /fs/upload 流式 multipart；
+     * 2. 若 /fs/upload 返回 400/404/405/415/501 或 stream reset，自动切到网页同款 /fs/write（512KiB 分块 + stat + rename）。
+     */
     public JarvisFsClient.WriteResult uploadFile(File file, String targetPath, boolean overwrite,
                                                 boolean optimisticForSend, String requestId,
                                                 JarvisFsClient.ProgressCallback progressCallback) {
-        if (file == null || !file.exists() || !file.isFile() || file.length() <= 0) {
+        if (file == null || !file.exists() || !file.isFile()) {
             return new JarvisFsClient.WriteResult(false, null, 0, "Empty or missing file",
                     "empty_or_missing_file", 0);
         }
-        String rawFilename = targetPath != null && targetPath.contains("/")
-                ? targetPath.substring(targetPath.lastIndexOf('/') + 1) : file.getName();
-        String safeName = JarvisFsClient.sanitizeFilename(rawFilename.isEmpty() ? file.getName() : rawFilename);
+        String vmKey = edgeHost + "|" + vmId;
+        NativeNoiseClient nc = new NativeNoiseClient(edgeBaseHost(), vmId, jwt, notaryToken, userAgent, rawProxy);
         try {
-            NativeNoiseClient nc = new NativeNoiseClient(edgeBaseHost(), vmId, jwt, notaryToken, userAgent);
-            NativeNoiseClient.HttpResult resp = nc.uploadMultipart(apiPath("fs/upload"), targetPath, file,
-                    overwrite, optimisticForSend);
-            if (resp.error != null) {
+            nc.connect();
+            boolean tryMultipart = !MULTIPART_UNSUPPORTED.contains(vmKey) && file.length() > 0;
+            NativeNoiseClient.HttpResult resp = null;
+            if (tryMultipart) {
+                resp = nc.uploadMultipartOnOpen(apiPath("fs/upload"), targetPath, file,
+                        overwrite, optimisticForSend, progressCallback);
+                if (resp.ok()) {
+                    JarvisFsClient.WriteResult wr = JarvisFsClient.parseUploadResponse(resp.status, resp.text(), targetPath);
+                    if (wr.ok) return wr;
+                }
+                boolean routeUnsupported = (resp.status == 404 || resp.status == 405
+                        || resp.status == 415 || resp.status == 501);
+                boolean shouldFallbackFsWrite = routeUnsupported || resp.status == 400 || resp.streamReset;
+                if (routeUnsupported && MULTIPART_UNSUPPORTED.size() < 64) {
+                    MULTIPART_UNSUPPORTED.add(vmKey);
+                }
+                if (!shouldFallbackFsWrite) {
+                    if (resp.error != null) {
+                        return new JarvisFsClient.WriteResult(false, null, 0,
+                                "原生 Noise /fs/upload 失败: " + resp.error
+                                        + " vm_id=" + vmId + " notary=" + (notaryToken.isEmpty() ? "no" : "yes")
+                                        + " auth=" + (jwt.isEmpty() ? "no" : "yes")
+                                        + " proxy=" + nc.proxyMode(), "transport", 0);
+                    }
+                    JarvisFsClient.WriteResult wr = JarvisFsClient.parseUploadResponse(resp.status, resp.text(), targetPath);
+                    return new JarvisFsClient.WriteResult(false, null, 0,
+                            wr.message + " body=" + snippet(resp.text()), wr.code, resp.status);
+                }
+                // 若 /fs/upload 触发了连接关闭，重新建立 Noise 隧道再走 /fs/write
+                if (!nc.isConnected()) {
+                    nc.connect();
+                }
+            }
+
+            NativeNoiseClient.HttpResult writeResp = nc.uploadViaFsWriteOnOpen(
+                    targetPath, file, overwrite, progressCallback);
+            if (writeResp.error != null) {
                 return new JarvisFsClient.WriteResult(false, null, 0,
-                        "原生 Noise /fs/upload 失败: " + resp.error
+                        "原生 Noise /fs/write 失败: " + writeResp.error
                                 + " vm_id=" + vmId + " notary=" + (notaryToken.isEmpty() ? "no" : "yes")
-                                + " auth=" + (jwt.isEmpty() ? "no" : "yes"), "transport", 0);
+                                + " auth=" + (jwt.isEmpty() ? "no" : "yes")
+                                + " proxy=" + nc.proxyMode(), "transport", 0);
             }
-            JarvisFsClient.WriteResult wr = JarvisFsClient.parseUploadResponse(resp.status, resp.text(), targetPath);
-            if (!wr.ok) {
-                return new JarvisFsClient.WriteResult(false, null, 0,
-                        wr.message + " body=" + snippet(resp.text()), wr.code, resp.status);
+            if (writeResp.ok()) {
+                return new JarvisFsClient.WriteResult(true, targetPath, file.length(), null, null, writeResp.status);
             }
-            return wr;
+            JarvisFsClient.WriteResult wr = JarvisFsClient.parseUploadResponse(writeResp.status, writeResp.text(), targetPath);
+            return new JarvisFsClient.WriteResult(false, null, 0,
+                    "原生 Noise /fs/write HTTP " + writeResp.status + " body=" + snippet(writeResp.text()),
+                    wr.code, writeResp.status);
         } catch (Exception e) {
             return new JarvisFsClient.WriteResult(false, null, 0,
-                    "原生 Noise /fs/upload 失败: " + e.getMessage(), "transport", 0);
+                    "原生 Noise 上传失败 [proxy=" + nc.proxyMode() + "]: " + e.getMessage(), "transport", 0);
+        } finally {
+            nc.close();
         }
     }
 
@@ -221,7 +222,7 @@ public final class HatchNativeChannel {
     }
 
     private String apiPath(String api) {
-        // 网页 Noise RPC 的 ApplicationRequest.path 就是 /fs/list、/fs/upload。
+        // 网页 Noise RPC 的 ApplicationRequest.path 就是 /fs/list、/fs/upload、/fs/write。
         return "/" + api;
     }
 

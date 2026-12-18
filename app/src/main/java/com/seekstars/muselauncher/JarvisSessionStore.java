@@ -199,6 +199,8 @@ public final class JarvisSessionStore {
             String clean = url.trim();
             int q = clean.indexOf('?');
             String query = q >= 0 ? clean.substring(q + 1) : "";
+            int hash = query.indexOf('#');
+            if (hash >= 0) query = query.substring(0, hash);
             String base = q >= 0 ? clean.substring(0, q) : clean;
             if (base.startsWith("wss://")) base = "https://" + base.substring(6);
             else if (base.startsWith("ws://")) base = "http://" + base.substring(5);
@@ -806,7 +808,7 @@ public final class JarvisSessionStore {
                 + "    if(!window.__museJarvisBridge||!window.__museJarvisBridge.onCaptured)return;"
                 + "    var uu=String(ru||'');var aa=tok?('Bearer '+tok):'';var dd=String(d||'');"
                 + "    if(!aa&&!dd&&!b&&uu.indexOf('/fs/')<0&&uu.indexOf('/gateway')<0)return;"
-                + "    var k=uu.slice(0,120)+'|'+aa.slice(0,32)+'|'+dd;"
+                + "    var k=uu+'|'+aa+'|'+dd;"
                 + "    if(k===lastKey)return;lastKey=k;"
                 + "    window.__museJarvisBridge.onCaptured(uu,aa,dd);"
                 + "  }catch(e){}"
@@ -851,7 +853,10 @@ public final class JarvisSessionStore {
                 + "      var vm=arr[i];"
                 + "      if(!vm||typeof vm.vm_ws_url!=='string'||!vm.vm_ws_url)continue;"
                 + "      var tok=(typeof vm.vm_auth_token==='string')?vm.vm_auth_token:'';"
-                + "      emit(vm.vm_ws_url, tok?('Bearer '+tok):'', '', 8);"
+                + "      var wsUrl=vm.vm_ws_url;"
+                + "      var nt=(typeof vm.notary_token==='string'&&vm.notary_token)?vm.notary_token:((typeof vm.noise_notary_token==='string'&&vm.noise_notary_token)?vm.noise_notary_token:'');"
+                + "      if(nt&&wsUrl.indexOf('notary_token=')<0){wsUrl+=(wsUrl.indexOf('?')>=0?'&':'?')+'notary_token='+encodeURIComponent(nt);}"
+                + "      emit(wsUrl, tok?('Bearer '+tok):'', '', 8);"
                 + "    }"
                 + "  }catch(e){}"
                 + "}"

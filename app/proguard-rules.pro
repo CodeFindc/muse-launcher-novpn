@@ -10,3 +10,6 @@
 -dontwarn io.nekohasekai.libbox.**
 -keep class go.** { *; }
 -dontwarn go.**
+-keep class org.bouncycastle.crypto.agreement.X25519Agreement { *; }
+-keep class org.bouncycastle.crypto.params.X25519** { *; }
+-dontwarn org.bouncycastle.**
