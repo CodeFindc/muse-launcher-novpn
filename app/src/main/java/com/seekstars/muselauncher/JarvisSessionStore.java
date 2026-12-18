@@ -39,7 +39,7 @@ public final class JarvisSessionStore {
     public static final String PREF_NAME = "jarvis_fs_prefs";
     public static final String KEY_BASE_URL_PREFIX = "base_url_";
     public static final String KEY_JWT_ENC_PREFIX = "vm_jwt_enc_";
-    private static final int MAX_TRACE_ENTRIES = 40;
+    private static final int MAX_TRACE_ENTRIES = 80;
 
     public static final class Credentials {
         public final String baseUrl;
@@ -1082,6 +1082,17 @@ public final class JarvisSessionStore {
                 + "function scanScriptText(u,txt){"
                 + "  try{"
                 + "    if(!txt)return;"
+                + "    var defIdx=txt.indexOf('907579');"
+                + "    while(defIdx>=0){"
+                + "      var pre=txt.slice(Math.max(0,defIdx-20),defIdx);"
+                + "      var post=txt.slice(defIdx,defIdx+12);"
+                + "      if(!/\\.i\\(\\s*$/.test(pre)){"
+                + "        var dsn=txt.slice(Math.max(0,defIdx-90),defIdx+170).replace(/\\s+/g,' ');"
+                + "        trace('SCRIPT_DEF',String(u).split('/').pop().split('?')[0]+' '+dsn);"
+                + "        break;"
+                + "      }"
+                + "      defIdx=txt.indexOf('907579',defIdx+1);"
+                + "    }"
                 + "    var pats=['907579,e=>','async uploadFile','uploadFile:','uploadFile=','fs/upload','fs/list','fs/download','fs/delete','fileserver-','/api/session/','presign','noise_message_2','uploadFile'];"
                 + "    var found=0;"
                 + "    for(var i=0;i<pats.length;i++){"
