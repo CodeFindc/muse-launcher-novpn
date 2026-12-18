@@ -168,7 +168,9 @@ public final class JarvisSessionStore {
                 if ("authorization".equals(key)) {
                     detectedJwt = extractBearerJwt(e.getValue());
                     if (detectedJwt != null) break;
-                } else if ("x-vm-jwt".equals(key) || "x-jarvis-token".equals(key)) {
+                } else if ("x-vm-jwt".equals(key) || "x-jarvis-token".equals(key)
+                        || "x-auth-token".equals(key) || "x-access-token".equals(key)
+                        || "x-token".equals(key)) {
                     String raw = e.getValue() == null ? "" : e.getValue().trim();
                     if (raw.length() >= 16 && !raw.contains(" ")) {
                         detectedJwt = raw;
@@ -195,8 +197,12 @@ public final class JarvisSessionStore {
         if (ctx == null || accountId <= 0) return;
         String detectedBase = extractBaseUrl(url);
         String detectedJwt = extractBearerJwt(authHeader);
-        if (detectedJwt == null && authHeader != null && authHeader.trim().startsWith("eyJ") && authHeader.trim().length() >= 16) {
-            detectedJwt = authHeader.trim();
+        if (detectedJwt == null && authHeader != null) {
+            String raw = authHeader.trim();
+            if (raw.length() >= 16 && !raw.contains(" ")
+                    && (raw.startsWith("eyJ") || detectedBase != null || isJarvisLikeUrl(url))) {
+                detectedJwt = raw;
+            }
         }
         if (detectedJwt == null && url != null) {
             detectedJwt = extractQueryToken(url);
@@ -390,7 +396,7 @@ public final class JarvisSessionStore {
                 + "    if(tok)state.jwt=tok;"
                 + "    if(d&&typeof d==='string'&&d.trim())state.dir=d.trim();"
                 + "    if(!window.__museJarvisBridge||!window.__museJarvisBridge.onCaptured)return;"
-                + "    var uu=String(ru||'');var aa=String(tok||a||'');var dd=String(d||'');"
+                + "    var uu=String(ru||'');var aa=tok?('Bearer '+tok):String(a||'');var dd=String(d||'');"
                 + "    if(!aa&&!dd&&!b&&uu.indexOf('/fs/')<0&&uu.indexOf('/gateway')<0)return;"
                 + "    var k=uu.slice(0,120)+'|'+aa.slice(0,32)+'|'+dd;"
                 + "    if(k===lastKey)return;lastKey=k;"
@@ -408,16 +414,24 @@ public final class JarvisSessionStore {
                 + "    if(o&&o.lastDir&&(!state.dir||state.dir==='workspace/user/files'))state.dir=o.lastDir;"
                 + "  }catch(e){}"
                 + "}"
+                + "function isTokenBearingUrl(u){"
+                + "  if(!u)return false;"
+                + "  var l=String(u).toLowerCase();"
+                + "  if(!isTrustedAuthUrl(l))return false;"
+                + "  return l.indexOf('/fs/')>=0||l.indexOf('/gateway')>=0||l.indexOf('/vm')>=0||l.indexOf('/jarvis')>=0"
+                + "    ||l.indexOf('/sandbox')>=0||l.indexOf('/hatch')>=0||l.indexOf('/session')>=0||l.indexOf('/token')>=0"
+                + "    ||l.indexOf('/workspace')>=0||l.indexOf('/files')>=0||l.indexOf('/thread')>=0||l.indexOf('/api/')>=0;"
+                + "}"
                 + "function scanText(txt,allowGenericToken){"
                 + "  if(!txt||typeof txt!=='string'||txt.length>1000000)return;"
-                + "  if(txt.indexOf('gateway')<0&&txt.indexOf('/fs/')<0&&txt.indexOf('eyJ')<0&&txt.indexOf('ecto1usercontent')<0&&txt.indexOf('metaaiusercontent')<0)return;"
+                + "  if(txt.indexOf('gateway')<0&&txt.indexOf('/fs/')<0&&txt.indexOf('eyJ')<0&&txt.indexOf('ecto1usercontent')<0&&txt.indexOf('metaaiusercontent')<0&&txt.indexOf('vm_jwt')<0&&txt.indexOf('vmJwt')<0&&txt.indexOf('jarvis_jwt')<0)return;"
                 + "  try{"
                 + "    var norm=(txt.indexOf('\\\\/')>=0||txt.indexOf('\\\\\"')>=0)?txt.replace(/\\\\\\//g,'/').replace(/\\\\\"/g,'\"'):txt;"
                 + "    var mGw=norm.match(/wss:\\/\\/[^\"'\\s<>\\\\]+(?:\\/gateway[^\"'\\s<>\\\\]*|\\/(?:ws)(?:[?\"'\\s]|$))/);"
                 + "    if(mGw)emit(mGw[0].replace(/[\"'\\s]+$/,''),'','');"
                 + "    var mFs=norm.match(/https:\\/\\/[^\"'\\s<>\\\\]+\\/fs\\/[a-zA-Z0-9_\\-\\/]*/);"
                 + "    if(mFs)emit(mFs[0],'','');"
-                + "    var mJwt=norm.match(/\"(?:vm_jwt|vmJwt|jarvis_jwt|jarvisJwt|gateway_token|gatewayToken|gateway_jwt|sandbox_jwt|sandboxToken|vm_token|vmToken|fs_token|fsToken)\"\\s*:\\s*\"(eyJ[A-Za-z0-9_\\-.]{16,})\"/);"
+                + "    var mJwt=norm.match(/\"(?:vm_jwt|vmJwt|jarvis_jwt|jarvisJwt|gateway_token|gatewayToken|gateway_jwt|sandbox_jwt|sandboxToken|vm_token|vmToken|fs_token|fsToken)\"\\s*:\\s*\"([A-Za-z0-9_\\-.]{20,})\"/);"
                 + "    if(!mJwt&&allowGenericToken){"
                 + "      mJwt=norm.match(/\"(?:access_token|auth_token|token|jwt)\"\\s*:\\s*\"(eyJ[A-Za-z0-9_\\-.]{16,})\"/);"
                 + "    }"
@@ -434,17 +448,17 @@ public final class JarvisSessionStore {
                 + "  if(!hdrs)return '';"
                 + "  try{"
                 + "    if(typeof hdrs.get==='function'){"
-                + "      return hdrs.get('Authorization')||hdrs.get('authorization')||hdrs.get('x-vm-jwt')||hdrs.get('x-jarvis-token')||'';"
+                + "      return hdrs.get('Authorization')||hdrs.get('authorization')||hdrs.get('x-vm-jwt')||hdrs.get('x-jarvis-token')||hdrs.get('x-auth-token')||hdrs.get('x-access-token')||hdrs.get('x-token')||'';"
                 + "    }"
                 + "    if(Array.isArray(hdrs)){"
                 + "      for(var i=0;i<hdrs.length;i++){"
                 + "        var k=String(hdrs[i][0]||'').toLowerCase();"
-                + "        if(k==='authorization'||k==='x-vm-jwt'||k==='x-jarvis-token')return hdrs[i][1]||'';"
+                + "        if(k==='authorization'||k==='x-vm-jwt'||k==='x-jarvis-token'||k==='x-auth-token'||k==='x-access-token'||k==='x-token')return hdrs[i][1]||'';"
                 + "      }"
                 + "    }else{"
                 + "      for(var p in hdrs){"
                 + "        var k2=String(p).toLowerCase();"
-                + "        if(k2==='authorization'||k2==='x-vm-jwt'||k2==='x-jarvis-token')return hdrs[p]||'';"
+                + "        if(k2==='authorization'||k2==='x-vm-jwt'||k2==='x-jarvis-token'||k2==='x-auth-token'||k2==='x-access-token'||k2==='x-token')return hdrs[p]||'';"
                 + "      }"
                 + "    }"
                 + "  }catch(e){}"
@@ -467,7 +481,8 @@ public final class JarvisSessionStore {
                 + "            if(resp&&resp.url)emit(resp.url,'','');"
                 + "            var ct=(resp&&resp.headers&&resp.headers.get)?(resp.headers.get('content-type')||'').toLowerCase():'';"
                 + "            if(resp&&resp.clone&&(ct.indexOf('json')>=0||ct.indexOf('text/x-component')>=0||ct.indexOf('text/plain')>=0||ct==='')){"
-                + "              resp.clone().text().then(scanText).catch(function(){});"
+                + "              var allowGen=isTokenBearingUrl((resp&&resp.url)||url);"
+                + "              resp.clone().text().then(function(t){scanText(t,allowGen);}).catch(function(){});"
                 + "            }"
                 + "          }catch(e){}"
                 + "        }).catch(function(){});"
@@ -482,12 +497,12 @@ public final class JarvisSessionStore {
                 + "  var origSend=XMLHttpRequest.prototype.send;"
                 + "  XMLHttpRequest.prototype.open=function(m,u){this.__mjUrl=resolveUrl(u);return origOpen.apply(this,arguments);};"
                 + "  XMLHttpRequest.prototype.setRequestHeader=function(k,v){"
-                + "    try{var lk=String(k||'').toLowerCase();if(lk==='authorization'||lk==='x-vm-jwt'||lk==='x-jarvis-token')emit(this.__mjUrl||'',v,'');}catch(e){}"
+                + "    try{var lk=String(k||'').toLowerCase();if(lk==='authorization'||lk==='x-vm-jwt'||lk==='x-jarvis-token'||lk==='x-auth-token'||lk==='x-access-token'||lk==='x-token')emit(this.__mjUrl||'',v,'');}catch(e){}"
                 + "    return origSetHdr.apply(this,arguments);"
                 + "  };"
                 + "  XMLHttpRequest.prototype.send=function(body){"
                 + "    try{if(this.__mjUrl)emit(this.__mjUrl,'','');scanBodyForPath(this.__mjUrl||'',body);}catch(e){}"
-                + "    try{this.addEventListener('load',function(){if(typeof this.responseText==='string')scanText(this.responseText);});}catch(e){}"
+                + "    try{var selfUrl=this.__mjUrl||'';this.addEventListener('load',function(){if(typeof this.responseText==='string')scanText(this.responseText,isTokenBearingUrl(selfUrl));});}catch(e){}"
                 + "    return origSend.apply(this,arguments);"
                 + "  };"
                 + "}catch(e){}"
@@ -507,11 +522,14 @@ public final class JarvisSessionStore {
                 + "      }catch(e){}"
                 + "      var ws=protocols!==undefined?new OrigWS(url,protocols):new OrigWS(url);"
                 + "      try{"
-                + "        var origWsSend=ws.send;var sentCnt=0;"
+                + "        var origWsSend=ws.send;var sentCnt=0;var recvCnt=0;"
                 + "        ws.send=function(data){"
-                + "          try{if(sentCnt<8&&typeof data==='string'){sentCnt++;scanText(data,true);}}catch(e){}"
+                + "          try{if(sentCnt<12&&typeof data==='string'){sentCnt++;scanText(data,true);}}catch(e){}"
                 + "          return origWsSend.apply(this,arguments);"
                 + "        };"
+                + "        ws.addEventListener('message',function(ev){"
+                + "          try{if(recvCnt<12&&ev&&typeof ev.data==='string'){recvCnt++;scanText(ev.data,true);}}catch(e){}"
+                + "        });"
                 + "      }catch(e){}"
                 + "      return ws;"
                 + "    };"

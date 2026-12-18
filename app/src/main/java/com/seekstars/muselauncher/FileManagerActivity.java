@@ -346,7 +346,8 @@ public class FileManagerActivity extends AppCompatActivity {
                     tvStatus.setText("目录 " + targetPath + "（共 " + entries.size() + " 项）");
                 } else {
                     String authTag = (!etJwt.getText().toString().trim().isEmpty() ? "JWT" : "仅Cookie");
-                    tvStatus.setText("加载失败 (" + authTag + "): " + res.message);
+                    String curBase = etBaseUrl.getText().toString().trim();
+                    tvStatus.setText("加载失败 (" + authTag + " | " + curBase + "): " + res.message);
                     if (res.message != null && (res.message.contains("HTTP 401") || res.message.contains("HTTP 403"))) {
                         layoutConfig.setVisibility(View.VISIBLE);
                     }
