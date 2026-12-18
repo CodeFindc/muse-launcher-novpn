@@ -283,8 +283,13 @@ public final class JarvisSessionStore {
             detectedJwt = null;
         }
         if (detectedBase != null || detectedJwt != null) {
-            DIAG_CACHE.put(accountId, new CaptureDiag(
-                    detectedBase != null ? detectedBase : redactUrlQuery(url), "native_request", System.currentTimeMillis()));
+            String diagUrl = detectedBase;
+            if (diagUrl == null) {
+                String cached = BASE_CACHE.get(accountId);
+                if (cached != null && JarvisFsClient.isValidFsBaseUrl(cached)) diagUrl = cached;
+            }
+            if (diagUrl == null) diagUrl = redactUrlQuery(url);
+            DIAG_CACHE.put(accountId, new CaptureDiag(diagUrl, "native_request", System.currentTimeMillis()));
             updateCapturedAsync(ctx.getApplicationContext(), accountId, detectedBase, detectedJwt, null);
         }
     }
@@ -310,8 +315,13 @@ public final class JarvisSessionStore {
         String cleanDir = (dirPath != null && !dirPath.trim().isEmpty()) ? dirPath.trim() : null;
         if (detectedBase != null || detectedJwt != null || cleanDir != null) {
             if (detectedBase != null || detectedJwt != null) {
-                DIAG_CACHE.put(accountId, new CaptureDiag(
-                        detectedBase != null ? detectedBase : redactUrlQuery(url), "js_hook", System.currentTimeMillis()));
+                String diagUrl = detectedBase;
+                if (diagUrl == null) {
+                    String cached = BASE_CACHE.get(accountId);
+                    if (cached != null && JarvisFsClient.isValidFsBaseUrl(cached)) diagUrl = cached;
+                }
+                if (diagUrl == null) diagUrl = redactUrlQuery(url);
+                DIAG_CACHE.put(accountId, new CaptureDiag(diagUrl, "js_hook", System.currentTimeMillis()));
                 recordTrace(accountId, "CAPTURED",
                         (detectedBase != null ? ("base=" + detectedBase + " ") : "")
                                 + (detectedJwt != null ? ("jwt=len:" + detectedJwt.length() + " ") : "")

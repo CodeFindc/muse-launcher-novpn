@@ -404,6 +404,9 @@ public class FileManagerActivity extends AppCompatActivity {
 
         executor.execute(() -> {
             JarvisFsClient.ListResult res = client.listDirectory(targetPath, null);
+            JarvisSessionStore.recordTrace(accountId, res.ok ? "FS_LIST_OK" : "FS_LIST_ERR",
+                    (res.ok ? "ok " : "fail ") + (res.message == null ? "" : res.message)
+                            + " path=" + targetPath);
             runUiSafe(() -> {
                 if (reqId != listRequestSeq.get()) return;
                 if (res.ok) {
