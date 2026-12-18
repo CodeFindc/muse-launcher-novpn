@@ -41,6 +41,8 @@ public final class JarvisSessionStore {
     public static final String KEY_BASE_URL_PREFIX = "base_url_";
     public static final String KEY_VM_HOST_PREFIX = "vm_host_";
     public static final String KEY_VM_ID_PREFIX = "vm_id_";
+    public static final String KEY_NOTARY_PREFIX = "notary_";
+    public static final String KEY_NOISE_TOKEN_PREFIX = "noise_token_";
     public static final String KEY_JWT_ENC_PREFIX = "vm_jwt_enc_";
     private static final int MAX_TRACE_ENTRIES = 80;
 
@@ -99,6 +101,8 @@ public final class JarvisSessionStore {
     private static final ConcurrentHashMap<Long, String> DIR_CACHE = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<Long, String> VM_HOST_CACHE = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<Long, String> VM_ID_CACHE = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<Long, String> NOTARY_CACHE = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<Long, String> NOISE_TOKEN_CACHE = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<Long, CaptureDiag> DIAG_CACHE = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<Long, ArrayDeque<String>> TRACE_CACHE = new ConcurrentHashMap<>();
     private static final ExecutorService IO_EXEC = Executors.newSingleThreadExecutor();
@@ -149,6 +153,28 @@ public final class JarvisSessionStore {
         return host == null ? "" : host;
     }
 
+    public static String getNoiseAuthToken(Context ctx, long accountId) {
+        if (accountId <= 0) return "";
+        String t = NOISE_TOKEN_CACHE.get(accountId);
+        if ((t == null || t.isEmpty()) && ctx != null) {
+            SharedPreferences sp = ctx.getApplicationContext().getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE);
+            t = sp.getString(KEY_NOISE_TOKEN_PREFIX + accountId, "");
+            if (t != null && !t.isEmpty()) NOISE_TOKEN_CACHE.put(accountId, t);
+        }
+        return t == null ? "" : t;
+    }
+
+    public static String getNotaryToken(Context ctx, long accountId) {
+        if (accountId <= 0) return "";
+        String t = NOTARY_CACHE.get(accountId);
+        if ((t == null || t.isEmpty()) && ctx != null) {
+            SharedPreferences sp = ctx.getApplicationContext().getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE);
+            t = sp.getString(KEY_NOTARY_PREFIX + accountId, "");
+            if (t != null && !t.isEmpty()) NOTARY_CACHE.put(accountId, t);
+        }
+        return t == null ? "" : t;
+    }
+
     public static String getVmId(Context ctx, long accountId) {
         if (accountId <= 0) return "";
         String id = VM_ID_CACHE.get(accountId);
@@ -167,6 +193,8 @@ public final class JarvisSessionStore {
         if (ctx == null || accountId <= 0 || url == null || url.isEmpty()) return;
         String vmHost = null;
         String vmId = null;
+        String notary = null;
+        String noiseAuth = null;
         try {
             String clean = url.trim();
             int q = clean.indexOf('?');
@@ -192,6 +220,12 @@ public final class JarvisSessionStore {
                     if ("vm_id".equals(k)) {
                         String v = URLDecoder.decode(part.substring(eq + 1), "UTF-8");
                         if (v != null && !v.trim().isEmpty()) vmId = v.trim();
+                    } else if ("notary_token".equals(k)) {
+                        String v = URLDecoder.decode(part.substring(eq + 1), "UTF-8");
+                        if (v != null && !v.trim().isEmpty()) notary = v.trim();
+                    } else if ("auth_token".equals(k)) {
+                        String v = URLDecoder.decode(part.substring(eq + 1), "UTF-8");
+                        if (v != null && !v.trim().isEmpty()) noiseAuth = v.trim();
                     }
                 }
             }
@@ -216,6 +250,18 @@ public final class JarvisSessionStore {
                         .edit().putString(KEY_VM_HOST_PREFIX + accountId, derived).apply();
             }
         }
+        if (notary != null && !notary.isEmpty() && !notary.equals(NOTARY_CACHE.get(accountId))) {
+            NOTARY_CACHE.put(accountId, notary);
+            ctx.getApplicationContext().getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+                    .edit().putString(KEY_NOTARY_PREFIX + accountId, notary).apply();
+            dirty = true;
+        }
+        if (noiseAuth != null && !noiseAuth.isEmpty() && !noiseAuth.equals(NOISE_TOKEN_CACHE.get(accountId))) {
+            NOISE_TOKEN_CACHE.put(accountId, noiseAuth);
+            ctx.getApplicationContext().getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+                    .edit().putString(KEY_NOISE_TOKEN_PREFIX + accountId, noiseAuth).apply();
+            dirty = true;
+        }
         if (dirty) recordTrace(accountId, "VM_ID", "vmHost=" + (vmHost != null ? vmHost : getVmHost(ctx, accountId))
                 + " vmId=" + (vmId != null ? vmId : getVmId(ctx, accountId)));
     }
@@ -228,12 +274,16 @@ public final class JarvisSessionStore {
         DIAG_CACHE.remove(accountId);
         VM_HOST_CACHE.remove(accountId);
         VM_ID_CACHE.remove(accountId);
+        NOTARY_CACHE.remove(accountId);
+        NOISE_TOKEN_CACHE.remove(accountId);
         if (ctx != null) {
             SharedPreferences sp = ctx.getApplicationContext().getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE);
             sp.edit()
                     .remove(KEY_BASE_URL_PREFIX + accountId)
                     .remove(KEY_VM_HOST_PREFIX + accountId)
                     .remove(KEY_VM_ID_PREFIX + accountId)
+                    .remove(KEY_NOTARY_PREFIX + accountId)
+                    .remove(KEY_NOISE_TOKEN_PREFIX + accountId)
                     .remove(KEY_JWT_ENC_PREFIX + accountId)
                     .apply();
         }
@@ -1076,7 +1126,7 @@ public final class JarvisSessionStore {
                 + "try{"
                 + "function noiseHead(buf,off,len,tag){"
                 + "  try{"
-                + "    var n=Math.min(len||0,48);"
+                + "    var n=Math.min(len||0,128);"
                 + "    var u=new Uint8Array(buf,off||0,n);"
                 + "    var s='';"
                 + "    for(var i=0;i<n;i++)s+=String.fromCharCode(u[i]);"
@@ -1126,7 +1176,7 @@ public final class JarvisSessionStore {
                 + "        emit(url,protoTok,'',5);"
                 + "      }catch(e){}"
                 + "      var ws=protocols!==undefined?new OrigWS(url,protocols):new OrigWS(url);"
-                + "      try{var wu=String(url||'');if(/\\/gateway|\\/ws(\\?|$)/i.test(wu)){window.__museJarvisGatewayWS=ws;}ws.__mjNoise=/\\/v1\\/noise/i.test(wu);if(ws.__mjNoise){trace('NOISE_STACK',String((new Error()).stack||'').replace(/\\s+/g,' ').slice(0,240));}}catch(e){}"
+                + "      try{var wu=String(url||'');if(/\\/gateway|\\/ws(\\?|$)/i.test(wu)){window.__museJarvisGatewayWS=ws;}ws.__mjNoise=/\\/v1\\/noise/i.test(wu);if(ws.__mjNoise){trace('NOISE_STACK',String((new Error()).stack||'').replace(/\\s+/g,' ').slice(0,240));try{var rs=performance.getEntriesByType('resource');var rn=[];for(var ri=Math.max(0,rs.length-10);ri<rs.length;ri++){rn.push(String(rs[ri].name||'').split('/').pop().split('?')[0]);}trace('NOISE_RES',rn.join(','));}catch(e){}}}catch(e){}"
                 + "      try{"
                 + "        var recvCnt=0;"
                 + "        ws.addEventListener('message',function(ev){"

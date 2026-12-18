@@ -2930,8 +2930,11 @@ public class MainActivity extends AppCompatActivity {
             }
             String edgeBase = creds.hasValidBaseUrl() ? creds.baseUrl : "https://hatch.metaaivm.com/";
             String cookie = JarvisSessionStore.getAccountCookie(aid, edgeBase);
+            String noiseAuth = JarvisSessionStore.getNoiseAuthToken(appCtx, aid);
+            if (noiseAuth == null || noiseAuth.isEmpty()) noiseAuth = creds.jwt;
             HatchNativeChannel channel = new HatchNativeChannel(
-                    edgeBase, vmHost, creds.jwt, cookie, JarvisFsClient.DEFAULT_USER_AGENT);
+                    edgeBase, vmHost, noiseAuth, cookie, JarvisFsClient.DEFAULT_USER_AGENT,
+                    "", JarvisSessionStore.getNotaryToken(appCtx, aid));
             JarvisSessionStore.recordTrace(aid, "NATIVE_UP_START",
                     "mode=" + uploadMode + " vmHost=" + vmHost + " edge=" + channel.edgeHost());
             List<WebInjectFile> staged = new ArrayList<>();

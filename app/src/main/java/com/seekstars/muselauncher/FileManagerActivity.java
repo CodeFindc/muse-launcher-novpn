@@ -376,8 +376,11 @@ public class FileManagerActivity extends AppCompatActivity {
             if (creds.jwt.isEmpty() || creds.vmHost.isEmpty()) return null;
             String base = creds.hasValidBaseUrl() ? creds.baseUrl : "https://hatch.metaaivm.com/";
             String cookie = JarvisSessionStore.getAccountCookie(accountId, base);
+            String noiseAuth = JarvisSessionStore.getNoiseAuthToken(getApplicationContext(), accountId);
+            if (noiseAuth == null || noiseAuth.isEmpty()) noiseAuth = creds.jwt;
             HatchNativeChannel nc = new HatchNativeChannel(
-                    base, creds.vmHost, creds.jwt, cookie, resolveAccountUserAgent());
+                    base, creds.vmHost, noiseAuth, cookie, resolveAccountUserAgent(),
+                    "", JarvisSessionStore.getNotaryToken(getApplicationContext(), accountId));
             return nc.isConfigured() ? nc : null;
         } catch (Throwable ignored) {
             return null;
