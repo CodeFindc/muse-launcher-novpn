@@ -111,6 +111,7 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.io.RandomAccessFile;
 import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
@@ -148,6 +149,7 @@ public class MainActivity extends AppCompatActivity {
     private static final int REQ_SHARED_EXPORT_ZIP = 10005;
     private static final int REQ_SHARED_IMPORT_ZIP = 10006;
     private static final int REQ_CLIENT_CHAT_UPLOAD = 10007;
+    private static final int REQ_WEB_FILES_UPLOAD = 10008;
     private static final long SHARED_FEED_ARM_MS = 45_000L;
     private static final long MIN_SPLASH_MS = 500;
     private static final long SPLASH_TIMEOUT_MS = 8000;
@@ -336,7 +338,26 @@ public class MainActivity extends AppCompatActivity {
     private ActivityResultLauncher<String[]> backupImportLauncher;
     private boolean pendingExportIncludeCreds = false;
     private long pendingClientChatAccountId = -1L;
+    private long pendingWebFilesAccountId = -1L;
     private volatile boolean clientChatUploadInFlight = false;
+    private volatile boolean webInjectFilesInFlight = false;
+    private static final long WEB_INJECT_MAX_FILE_BYTES = 64L * 1024L * 1024L;
+    private static final int WEB_INJECT_CHUNK_BYTES = 131072;
+    private static final ConcurrentHashMap<Long, List<WebInjectFile>> WEB_INJECT_FILES = new ConcurrentHashMap<>();
+
+    public static final class WebInjectFile {
+        public final File file;
+        public final String name;
+        public final String mime;
+        public final long size;
+
+        public WebInjectFile(File file, String name, String mime, long size) {
+            this.file = file;
+            this.name = name;
+            this.mime = mime;
+            this.size = size;
+        }
+    }
 
     private static final String UPDATE_DOWNLOAD_TOKEN = "__app_update__";
     /** 闲置 30 秒自动回收下载工作线程，不下载时零后台线程常驻 */
@@ -2001,13 +2022,20 @@ public class MainActivity extends AppCompatActivity {
             public void openSystemFilesUpload(String dirPath) {
                 mainHandler.post(() -> {
                     if (isFinishing() || isDestroyed()) return;
-                    Intent fmIntent = new Intent(MainActivity.this, FileManagerActivity.class);
-                    fmIntent.putExtra(FileManagerActivity.EXTRA_ACCOUNT_ID, captureAccountId);
-                    fmIntent.putExtra(FileManagerActivity.EXTRA_AUTO_PICK_UPLOAD, true);
-                    if (dirPath != null && !dirPath.trim().isEmpty()) {
-                        fmIntent.putExtra(FileManagerActivity.EXTRA_INITIAL_PATH, dirPath.trim());
+                    if (!MuseUrlHelper.isTrustedWebPermissionOrigin(lastPageUrlRef.get())) return;
+                    if (webInjectFilesInFlight) {
+                        toast("附件正在上传，请稍候");
+                        return;
                     }
-                    startActivity(fmIntent);
+                    pendingWebFilesAccountId = captureAccountId;
+                    try {
+                        startActivityForResult(
+                                FileChooserHelper.buildMultiPickerIntent(getString(R.string.chooser_pick_file)),
+                                REQ_WEB_FILES_UPLOAD);
+                    } catch (Exception e) {
+                        pendingWebFilesAccountId = -1L;
+                        toast("无法打开文件选择器");
+                    }
                 });
             }
 
@@ -2016,7 +2044,7 @@ public class MainActivity extends AppCompatActivity {
                 mainHandler.post(() -> {
                     if (isFinishing() || isDestroyed()) return;
                     if (!MuseUrlHelper.isTrustedWebPermissionOrigin(lastPageUrlRef.get())) return;
-                    if (clientChatUploadInFlight) {
+                    if (webInjectFilesInFlight || clientChatUploadInFlight) {
                         toast("附件正在上传，请稍候");
                         return;
                     }
@@ -2030,6 +2058,21 @@ public class MainActivity extends AppCompatActivity {
                         toast("无法打开文件选择器");
                     }
                 });
+            }
+
+            @android.webkit.JavascriptInterface
+            public String getPendingWebUploadInfo() {
+                return pendingWebUploadInfoJson(captureAccountId);
+            }
+
+            @android.webkit.JavascriptInterface
+            public String readPendingWebUploadChunk(int index, long offset, int length) {
+                return readPendingWebUploadChunkData(captureAccountId, index, offset, length);
+            }
+
+            @android.webkit.JavascriptInterface
+            public void finishPendingWebUpload() {
+                clearPendingWebUpload(captureAccountId);
             }
 
             @android.webkit.JavascriptInterface
@@ -2769,6 +2812,130 @@ public class MainActivity extends AppCompatActivity {
         }
     }
 
+    /** 把原生选择器选中的文件暂存后注入网页 file input，交给网页自己的 Noise fs.write 上传通道。 */
+    private void injectFilesToWebPage(long accountId, Uri[] rawUris, String mode) {
+        if (rawUris == null || rawUris.length == 0) return;
+        if (accountId <= 0) accountId = store != null ? store.getCurrentId() : -1L;
+        final long aid = accountId;
+        if (aid <= 0) {
+            toast("未找到当前账号");
+            return;
+        }
+        if (webInjectFilesInFlight || clientChatUploadInFlight) {
+            toast("附件正在上传，请稍候");
+            return;
+        }
+        webInjectFilesInFlight = true;
+        final Context appCtx = getApplicationContext();
+        runOnUiThread(() -> toast("准备上传：" + rawUris.length + " 个文件"));
+        uploadStageExecutor.execute(() -> {
+            List<WebInjectFile> staged = new ArrayList<>();
+            File uploadDir = new File(appCtx.getCacheDir(), AttachmentStagingHelper.UPLOAD_DIR);
+            try {
+                for (Uri uri : rawUris) {
+                    if (uri == null) continue;
+                    String displayName = queryClientUploadName(appCtx, uri);
+                    String mime = appCtx.getContentResolver().getType(uri);
+                    if (mime == null || mime.trim().isEmpty()) mime = guessClientUploadMime(displayName);
+                    try (InputStream in = AttachmentStagingHelper.openUriInputStream(appCtx.getContentResolver(), uri)) {
+                        if (in == null) throw new IOException("无法读取所选文件");
+                        File f = AttachmentStagingHelper.stageStream(
+                                in, uploadDir, displayName, WEB_INJECT_MAX_FILE_BYTES,
+                                new java.util.concurrent.atomic.AtomicBoolean(false));
+                        staged.add(new WebInjectFile(f, displayName, mime, f.length()));
+                    }
+                }
+                if (staged.isEmpty()) {
+                    runOnUiThread(() -> toast("所选文件为空，无法上传"));
+                    webInjectFilesInFlight = false;
+                    return;
+                }
+                clearPendingWebUpload(aid);
+                WEB_INJECT_FILES.put(aid, staged);
+                WebView target = webViews != null ? webViews.snapshot().get(aid) : null;
+                if (target == null) {
+                    clearPendingWebUpload(aid);
+                    runOnUiThread(() -> toast("网页已关闭，无法上传"));
+                    webInjectFilesInFlight = false;
+                    return;
+                }
+                final int count = staged.size();
+                target.post(() -> {
+                    String js = "(function(){try{if(window.__museJarvisInjectNativeFiles)return window.__museJarvisInjectNativeFiles();return 'no_hook';}catch(e){return 'err:'+String(e);}})();";
+                    target.evaluateJavascript(js, raw -> {
+                        String result = raw == null ? "" : raw;
+                        boolean ok = result.contains("ok");
+                        runOnUiThread(() -> toast(ok ? ("已交给网页上传 " + count + " 个文件") : ("网页上传注入失败：" + result)));
+                        clearPendingWebUpload(aid);
+                        webInjectFilesInFlight = false;
+                    });
+                });
+            } catch (AttachmentStagingHelper.AttachmentTooLargeException e) {
+                clearPendingWebUpload(aid);
+                runOnUiThread(() -> toast("文件超过 64MB 注入上限，请改用网页内直接选择文件"));
+                webInjectFilesInFlight = false;
+            } catch (Exception e) {
+                clearPendingWebUpload(aid);
+                runOnUiThread(() -> toast("上传准备失败：" + e.getMessage()));
+                webInjectFilesInFlight = false;
+            }
+        });
+    }
+
+    private static String pendingWebUploadInfoJson(long accountId) {
+        try {
+            List<WebInjectFile> list = WEB_INJECT_FILES.get(accountId);
+            if (list == null || list.isEmpty()) return "[]";
+            JSONArray arr = new JSONArray();
+            for (int i = 0; i < list.size(); i++) {
+                WebInjectFile f = list.get(i);
+                JSONObject o = new JSONObject();
+                o.put("name", f.name);
+                o.put("mime", f.mime);
+                o.put("size", f.size);
+                arr.put(o);
+            }
+            return arr.toString();
+        } catch (Exception e) {
+            return "[]";
+        }
+    }
+
+    private static String readPendingWebUploadChunkData(long accountId, int index, long offset, int length) {
+        try {
+            List<WebInjectFile> list = WEB_INJECT_FILES.get(accountId);
+            if (list == null || index < 0 || index >= list.size()) return "";
+            File f = list.get(index).file;
+            int want = Math.min(Math.max(length, 1), WEB_INJECT_CHUNK_BYTES);
+            if (offset < 0 || offset >= f.length()) return "";
+            want = (int) Math.min(want, f.length() - offset);
+            byte[] buf = new byte[want];
+            try (RandomAccessFile raf = new RandomAccessFile(f, "r")) {
+                raf.seek(offset);
+                int n = raf.read(buf, 0, want);
+                if (n <= 0) return "";
+                if (n < want) buf = Arrays.copyOf(buf, n);
+            }
+            return Base64.encodeToString(buf, Base64.NO_WRAP);
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    private static void clearPendingWebUpload(long accountId) {
+        List<WebInjectFile> list = WEB_INJECT_FILES.remove(accountId);
+        if (list == null) return;
+        for (WebInjectFile f : list) {
+            try {
+                if (f.file != null && f.file.exists()) {
+                    //noinspection ResultOfMethodCallIgnored
+                    f.file.delete();
+                }
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
     /**
      * 客户端侧上传：按官方客户端协议把文件流式上传到 /fs/upload（fresh path + VM_JWT），
      * 成功后把 file_ref 项注入当前 muse.ai 页面，页面下一次发送 chat.stream 时自动附带。
@@ -3178,7 +3345,18 @@ public class MainActivity extends AppCompatActivity {
             if (resultCode == RESULT_OK) {
                 Uri[] uris = FileChooserHelper.extractUris(resultCode, data, null, false);
                 if (uris != null && uris.length > 0) {
-                    uploadClientChatFiles(uploadAccountId, uris);
+                    injectFilesToWebPage(uploadAccountId, uris, "chat");
+                }
+            }
+            return;
+        }
+        if (requestCode == REQ_WEB_FILES_UPLOAD) {
+            long uploadAccountId = pendingWebFilesAccountId;
+            pendingWebFilesAccountId = -1L;
+            if (resultCode == RESULT_OK) {
+                Uri[] uris = FileChooserHelper.extractUris(resultCode, data, null, false);
+                if (uris != null && uris.length > 0) {
+                    injectFilesToWebPage(uploadAccountId, uris, "files");
                 }
             }
             return;
