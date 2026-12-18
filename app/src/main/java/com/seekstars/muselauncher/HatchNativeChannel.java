@@ -87,9 +87,13 @@ public final class HatchNativeChannel {
         try {
             JSONObject payload = new JSONObject();
             payload.put("path", normalizedPath);
-            JSONArray exts = new JSONArray();
-            if (extensions != null) for (String ext : extensions) exts.put(ext);
-            payload.put("extensions", exts);
+            if (extensions != null && !extensions.isEmpty()) {
+                JSONArray exts = new JSONArray();
+                for (String ext : extensions) {
+                    if (ext != null && !ext.trim().isEmpty()) exts.put(ext.trim());
+                }
+                if (exts.length() > 0) payload.put("extensions", exts);
+            }
             NativeNoiseClient.HttpResult resp = nc.request("POST", apiPath("fs/list"),
                     "application/json", payload.toString().getBytes(StandardCharsets.UTF_8));
             if (!resp.ok()) {

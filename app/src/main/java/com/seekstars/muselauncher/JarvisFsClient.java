@@ -542,11 +542,13 @@ public final class JarvisFsClient {
         try {
             JSONObject payload = new JSONObject();
             payload.put("path", normalizedPath);
-            JSONArray exts = new JSONArray();
-            if (extensions != null) {
-                for (String ext : extensions) exts.put(ext);
+            if (extensions != null && !extensions.isEmpty()) {
+                JSONArray exts = new JSONArray();
+                for (String ext : extensions) {
+                    if (ext != null && !ext.trim().isEmpty()) exts.put(ext.trim());
+                }
+                if (exts.length() > 0) payload.put("extensions", exts);
             }
-            payload.put("extensions", exts);
 
             HttpResp resp = postJson("fs/list", payload);
             if (resp.code == 200 && resp.json != null && resp.json.isNull("error")) {
