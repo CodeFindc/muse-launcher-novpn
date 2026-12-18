@@ -51,25 +51,34 @@ public final class JarvisFsClient {
     private static final ConcurrentHashMap<String, PasswordAuthentication> PROXY_AUTH_TABLE = new ConcurrentHashMap<>();
     private static final AtomicBoolean PROXY_AUTH_INSTALLED = new AtomicBoolean(false);
 
+    public static final String DEFAULT_USER_AGENT =
+            "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36";
+
     private final String baseUrl;
     private final String jwt;
     private final String rawProxy;
     private final String cookieHeader;
+    private final String userAgent;
     private final int defaultTimeoutMs;
 
     public JarvisFsClient(String baseUrl, String jwt) {
-        this(baseUrl, jwt, null, null, 600_000);
+        this(baseUrl, jwt, null, null, null, 600_000);
     }
 
     public JarvisFsClient(String baseUrl, String jwt, String rawProxy) {
-        this(baseUrl, jwt, rawProxy, null, 600_000);
+        this(baseUrl, jwt, rawProxy, null, null, 600_000);
     }
 
     public JarvisFsClient(String baseUrl, String jwt, String rawProxy, String cookieHeader) {
-        this(baseUrl, jwt, rawProxy, cookieHeader, 600_000);
+        this(baseUrl, jwt, rawProxy, cookieHeader, null, 600_000);
     }
 
     public JarvisFsClient(String baseUrl, String jwt, String rawProxy, String cookieHeader, int defaultTimeoutMs) {
+        this(baseUrl, jwt, rawProxy, cookieHeader, null, defaultTimeoutMs);
+    }
+
+    public JarvisFsClient(String baseUrl, String jwt, String rawProxy, String cookieHeader,
+                          String userAgent, int defaultTimeoutMs) {
         if (baseUrl == null || !baseUrl.startsWith("https://")) {
             throw new IllegalArgumentException("baseUrl must start with https:// (cleartext traffic is disabled)");
         }
@@ -77,10 +86,15 @@ public final class JarvisFsClient {
         this.jwt = jwt == null ? "" : jwt.trim();
         this.rawProxy = rawProxy == null ? "" : rawProxy.trim();
         this.cookieHeader = cookieHeader == null ? "" : cookieHeader.trim();
+        this.userAgent = (userAgent != null && !userAgent.trim().isEmpty()) ? userAgent.trim() : DEFAULT_USER_AGENT;
         this.defaultTimeoutMs = defaultTimeoutMs;
     }
 
     private void applyAuthHeaders(HttpURLConnection conn) {
+        conn.setRequestProperty("User-Agent", userAgent);
+        conn.setRequestProperty("Accept", "application/json, */*");
+        conn.setRequestProperty("Origin", "https://muse.ai");
+        conn.setRequestProperty("Referer", "https://muse.ai/");
         if (!jwt.isEmpty()) {
             conn.setRequestProperty("Authorization", "Bearer " + jwt);
         }
@@ -462,7 +476,8 @@ public final class JarvisFsClient {
                 }
                 return new ListResult(true, normalizedPath, list, null);
             }
-            return new ListResult(false, normalizedPath, new ArrayList<>(), "fs/list failed: HTTP " + resp.code);
+            return new ListResult(false, normalizedPath, new ArrayList<>(),
+                    formatHttpError("fs/list", resp));
         } catch (Exception e) {
             return new ListResult(false, normalizedPath, new ArrayList<>(), e.getMessage());
         }
@@ -475,7 +490,7 @@ public final class JarvisFsClient {
             payload.put("recursive", recursive);
             HttpResp resp = postJson("fs/delete", payload);
             boolean ok = resp.code == 200 && resp.json != null && path.equals(resp.json.optString("path"));
-            return new WriteResult(ok, ok ? path : null, 0, ok ? null : "fs/delete failed: HTTP " + resp.code,
+            return new WriteResult(ok, ok ? path : null, 0, ok ? null : formatHttpError("fs/delete", resp),
                     ok ? null : "http_status", resp.code);
         } catch (Exception e) {
             return new WriteResult(false, null, 0, e.getMessage(), "transport", 0);
@@ -490,7 +505,7 @@ public final class JarvisFsClient {
             payload.put("create_parent", createParent);
             HttpResp resp = postJson("fs/rename", payload);
             boolean ok = resp.code == 200 && resp.json != null && destination.equals(resp.json.optString("destination"));
-            return new WriteResult(ok, ok ? destination : null, 0, ok ? null : "fs/rename failed: HTTP " + resp.code,
+            return new WriteResult(ok, ok ? destination : null, 0, ok ? null : formatHttpError("fs/rename", resp),
                     ok ? null : "http_status", resp.code);
         } catch (Exception e) {
             return new WriteResult(false, null, 0, e.getMessage(), "transport", 0);
@@ -671,11 +686,35 @@ public final class JarvisFsClient {
     private static final class HttpResp {
         final int code;
         final JSONObject json;
+        final String rawText;
 
-        HttpResp(int code, JSONObject json) {
+        HttpResp(int code, JSONObject json, String rawText) {
             this.code = code;
             this.json = json;
+            this.rawText = rawText == null ? "" : rawText;
         }
+    }
+
+    private static String formatHttpError(String action, HttpResp resp) {
+        String base = action + " failed: HTTP " + resp.code;
+        if (resp.json != null) {
+            JSONObject err = resp.json.optJSONObject("error");
+            if (err != null && !err.optString("message", "").isEmpty()) {
+                return base + " - " + err.optString("message");
+            }
+            if (!resp.json.optString("message", "").isEmpty()) {
+                return base + " - " + resp.json.optString("message");
+            }
+            if (!resp.json.optString("detail", "").isEmpty()) {
+                return base + " - " + resp.json.optString("detail");
+            }
+        }
+        String raw = resp.rawText.replaceAll("\\s+", " ").trim();
+        if (!raw.isEmpty()) {
+            if (raw.length() > 120) raw = raw.substring(0, 120) + "...";
+            return base + " - " + raw;
+        }
+        return base;
     }
 
     private HttpResp postJson(String endpoint, JSONObject payload) throws IOException {
@@ -703,7 +742,7 @@ public final class JarvisFsClient {
                 if (text != null && !text.isEmpty()) json = new JSONObject(text);
             } catch (Exception ignored) {
             }
-            return new HttpResp(code, json);
+            return new HttpResp(code, json, text);
         } finally {
             if (conn != null) conn.disconnect();
         }

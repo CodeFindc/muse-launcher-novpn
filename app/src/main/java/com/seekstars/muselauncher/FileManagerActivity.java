@@ -298,7 +298,29 @@ public class FileManagerActivity extends AppCompatActivity {
         String cookie = JarvisSessionStore.getAccountCookie(accountId, resolved);
         if (jwt.isEmpty() && cookie.isEmpty()) return null;
         String rawProxy = currentAccount != null ? currentAccount.proxy : null;
-        return new JarvisFsClient(resolved, jwt, rawProxy, cookie);
+        String ua = resolveAccountUserAgent();
+        return new JarvisFsClient(resolved, jwt, rawProxy, cookie, ua, 600_000);
+    }
+
+    private String resolveAccountUserAgent() {
+        try {
+            if (currentAccount != null) {
+                FingerprintProfile fp = FingerprintProfile.resolve(
+                        currentAccount.id,
+                        currentAccount.fpSeed,
+                        "",
+                        currentAccount.fpTimezone,
+                        currentAccount.fpLanguage,
+                        true,
+                        "",
+                        currentAccount.fpDeviceModel);
+                if (fp != null && fp.userAgent != null && !fp.userAgent.isEmpty()) {
+                    return fp.userAgent;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return JarvisFsClient.DEFAULT_USER_AGENT;
     }
 
     private void refreshDirectory() {
@@ -323,7 +345,11 @@ public class FileManagerActivity extends AppCompatActivity {
                     adapter.notifyDataSetChanged();
                     tvStatus.setText("目录 " + targetPath + "（共 " + entries.size() + " 项）");
                 } else {
-                    tvStatus.setText("加载失败: " + res.message);
+                    String authTag = (!etJwt.getText().toString().trim().isEmpty() ? "JWT" : "仅Cookie");
+                    tvStatus.setText("加载失败 (" + authTag + "): " + res.message);
+                    if (res.message != null && (res.message.contains("HTTP 401") || res.message.contains("HTTP 403"))) {
+                        layoutConfig.setVisibility(View.VISIBLE);
+                    }
                 }
             });
         });

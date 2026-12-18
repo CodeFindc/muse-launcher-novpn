@@ -31,9 +31,7 @@ public class JarvisSessionStoreTest {
         assertEquals(
                 "https://vm-1.ecto1usercontent.com/u1/",
                 JarvisSessionStore.extractBaseUrl("https://vm-1.ecto1usercontent.com/u1/fs/list"));
-        assertEquals(
-                "https://vm-1.ecto1usercontent.com/",
-                JarvisSessionStore.extractBaseUrl("https://vm-1.ecto1usercontent.com/gateway/connect"));
+        assertNull(JarvisSessionStore.extractBaseUrl("https://muse.ai/gateway/connect"));
         assertEquals(
                 "https://vm-1.ecto1usercontent.com/",
                 JarvisSessionStore.extractBaseUrl("wss://vm-1.ecto1usercontent.com/ws?token=eyJhbGciOiJIUzI1NiJ9.x.y"));

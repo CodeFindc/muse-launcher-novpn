@@ -275,11 +275,6 @@ public final class JarvisSessionStore {
                 String candidate = u.substring(0, fsIdx + 1);
                 return JarvisFsClient.jarvisHttpBaseUrl(candidate);
             }
-            int gwIdx = u.indexOf("/gateway");
-            if (gwIdx > 8) {
-                String candidate = u.substring(0, gwIdx + 1);
-                return JarvisFsClient.jarvisHttpBaseUrl(candidate);
-            }
         }
         return null;
     }
@@ -373,8 +368,6 @@ public final class JarvisSessionStore {
                 + "  if(u.indexOf('https://')===0){"
                 + "    var idx=u.indexOf('/fs/');"
                 + "    if(idx>8)return u.slice(0,idx+1);"
-                + "    var gw=u.indexOf('/gateway');"
-                + "    if(gw>8)return u.slice(0,gw+1);"
                 + "  }"
                 + "  return '';"
                 + "}"
@@ -415,7 +408,7 @@ public final class JarvisSessionStore {
                 + "    if(o&&o.lastDir&&(!state.dir||state.dir==='workspace/user/files'))state.dir=o.lastDir;"
                 + "  }catch(e){}"
                 + "}"
-                + "function scanText(txt){"
+                + "function scanText(txt,allowGenericToken){"
                 + "  if(!txt||typeof txt!=='string'||txt.length>1000000)return;"
                 + "  if(txt.indexOf('gateway')<0&&txt.indexOf('/fs/')<0&&txt.indexOf('eyJ')<0&&txt.indexOf('ecto1usercontent')<0&&txt.indexOf('metaaiusercontent')<0)return;"
                 + "  try{"
@@ -424,7 +417,10 @@ public final class JarvisSessionStore {
                 + "    if(mGw)emit(mGw[0].replace(/[\"'\\s]+$/,''),'','');"
                 + "    var mFs=norm.match(/https:\\/\\/[^\"'\\s<>\\\\]+\\/fs\\/[a-zA-Z0-9_\\-\\/]*/);"
                 + "    if(mFs)emit(mFs[0],'','');"
-                + "    var mJwt=norm.match(/\"(?:vm_jwt|vmJwt|jarvis_jwt|jarvisJwt|gateway_token|gatewayToken|gateway_jwt|sandbox_jwt|sandboxToken|vm_token|vmToken|fs_token|fsToken|access_token|auth_token|token|jwt)\"\\s*:\\s*\"(eyJ[A-Za-z0-9_\\-.]{16,})\"/);"
+                + "    var mJwt=norm.match(/\"(?:vm_jwt|vmJwt|jarvis_jwt|jarvisJwt|gateway_token|gatewayToken|gateway_jwt|sandbox_jwt|sandboxToken|vm_token|vmToken|fs_token|fsToken)\"\\s*:\\s*\"(eyJ[A-Za-z0-9_\\-.]{16,})\"/);"
+                + "    if(!mJwt&&allowGenericToken){"
+                + "      mJwt=norm.match(/\"(?:access_token|auth_token|token|jwt)\"\\s*:\\s*\"(eyJ[A-Za-z0-9_\\-.]{16,})\"/);"
+                + "    }"
                 + "    if(mJwt)emit('',mJwt[1],'');"
                 + "  }catch(e){}"
                 + "}"
@@ -513,7 +509,7 @@ public final class JarvisSessionStore {
                 + "      try{"
                 + "        var origWsSend=ws.send;var sentCnt=0;"
                 + "        ws.send=function(data){"
-                + "          try{if(sentCnt<8&&typeof data==='string'){sentCnt++;scanText(data);}}catch(e){}"
+                + "          try{if(sentCnt<8&&typeof data==='string'){sentCnt++;scanText(data,true);}}catch(e){}"
                 + "          return origWsSend.apply(this,arguments);"
                 + "        };"
                 + "      }catch(e){}"
