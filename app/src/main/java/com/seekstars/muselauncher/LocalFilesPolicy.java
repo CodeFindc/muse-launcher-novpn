@@ -9,6 +9,8 @@ import org.json.JSONObject;
 import java.io.File;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -18,6 +20,7 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Queue;
 import java.util.Set;
 import java.util.UUID;
 
@@ -111,6 +114,19 @@ public final class LocalFilesPolicy {
         public final List<String> allowedFolders = new ArrayList<>();
         public final List<String> blockedFolders = new ArrayList<>();
         public final Map<String, String> accountClientIds = new HashMap<>();
+
+        /** 深拷贝配置快照，防止 UI 修改目录列表时后台工作线程并发遍历触发 ConcurrentModificationException。 */
+        public synchronized Config copy() {
+            Config c = new Config();
+            c.autoConnect = this.autoConnect;
+            c.scopeMode = this.scopeMode;
+            c.approvalMode = this.approvalMode;
+            c.confirmPermanentDeleteEvenInAuto = this.confirmPermanentDeleteEvenInAuto;
+            c.allowedFolders.addAll(this.allowedFolders);
+            c.blockedFolders.addAll(this.blockedFolders);
+            c.accountClientIds.putAll(this.accountClientIds);
+            return c;
+        }
 
         public JSONObject toJson() {
             JSONObject obj = new JSONObject();
@@ -267,6 +283,23 @@ public final class LocalFilesPolicy {
             "/proc", "/sys", "/dev", "/system", "/vendor", "/apex", "/data/system", "/data/misc"
     };
 
+    private static final String[][] DENIED_PATH_RUNS = {
+            {".azure"},
+            {".kube"},
+            {".docker", "config.json"},
+            {".docker", "contexts"},
+            {".docker", "machine"},
+            {".cargo", "credentials"},
+            {".claude", ".credentials.json"},
+            {".codex", "auth.json"},
+            {".gemini", "oauth_creds.json"},
+            {".gemini", "mcp-oauth-tokens.json"},
+            {".gemini", "mcp-oauth-tokens-v2.json"},
+            {".config", "gh"},
+            {".config", "git", "credentials"},
+            {".config", "containers", "auth.json"},
+    };
+
     private static final Set<String> EXECUTABLE_EXTENSIONS = Collections.unmodifiableSet(new HashSet<>(Arrays.asList(
             ".apk", ".apks", ".xapk", ".dex", ".odex", ".vdex", ".so", ".elf", ".sh",
             ".exe", ".msi", ".bat", ".cmd", ".ps1", ".vbs", ".js", ".jar", ".py", ".lnk"
@@ -335,24 +368,78 @@ public final class LocalFilesPolicy {
         return EXECUTABLE_EXTENSIONS.contains(path.substring(dot).toLowerCase(Locale.ROOT));
     }
 
+    public String expandHomeIfNeeded(String raw) {
+        if (raw == null) return "";
+        String p = raw.trim();
+        if ("~".equals(p)) return workspaceHome;
+        if (p.startsWith("~/")) return workspaceHome + File.separator + p.substring(2);
+        return p;
+    }
+
     public static boolean isPasswordExportCsv(byte[] bytes) {
         if (bytes == null || bytes.length == 0) return false;
         int len = Math.min(bytes.length, 4096);
-        String text = new String(bytes, 0, len, StandardCharsets.UTF_8);
-        int nl = text.indexOf('\n');
-        if (nl < 0) nl = text.indexOf('\r');
-        String header = (nl >= 0 ? text.substring(0, nl) : text).trim().toLowerCase(Locale.ROOT);
+        String text;
+        // 识别 UTF-32 LE·BE / UTF-16 LE·BE BOM 与无 BOM UTF-16 以及 UTF-8 BOM，杜绝带 BOM 密码导出 CSV 绕过
+        if (len >= 4 && (bytes[0] & 0xFF) == 0xFF && (bytes[1] & 0xFF) == 0xFE && bytes[2] == 0 && bytes[3] == 0) {
+            text = new String(bytes, 4, (len - 4) & ~3, java.nio.charset.Charset.forName("UTF-32LE"));
+        } else if (len >= 4 && bytes[0] == 0 && bytes[1] == 0 && (bytes[2] & 0xFF) == 0xFE && (bytes[3] & 0xFF) == 0xFF) {
+            text = new String(bytes, 4, (len - 4) & ~3, java.nio.charset.Charset.forName("UTF-32BE"));
+        } else if (len >= 2 && (bytes[0] & 0xFF) == 0xFF && (bytes[1] & 0xFF) == 0xFE) {
+            text = new String(bytes, 2, (len - 2) & ~1, StandardCharsets.UTF_16LE);
+        } else if (len >= 2 && (bytes[0] & 0xFF) == 0xFE && (bytes[1] & 0xFF) == 0xFF) {
+            text = new String(bytes, 2, (len - 2) & ~1, StandardCharsets.UTF_16BE);
+        } else if (len >= 3 && (bytes[0] & 0xFF) == 0xEF && (bytes[1] & 0xFF) == 0xBB && (bytes[2] & 0xFF) == 0xBF) {
+            text = new String(bytes, 3, len - 3, StandardCharsets.UTF_8);
+        } else if (looksLikeUtf16Le(bytes, len)) {
+            text = new String(bytes, 0, len & ~1, StandardCharsets.UTF_16LE);
+        } else if (looksLikeUtf16Be(bytes, len)) {
+            text = new String(bytes, 0, len & ~1, StandardCharsets.UTF_16BE);
+        } else {
+            text = new String(bytes, 0, len, StandardCharsets.UTF_8);
+        }
+        int lf = text.indexOf('\n');
+        int cr = text.indexOf('\r');
+        int nl = (lf >= 0 && cr >= 0) ? Math.min(lf, cr) : Math.max(lf, cr);
+        String header = (nl >= 0 ? text.substring(0, nl) : text)
+                .replace("\uFEFF", "").replace("\0", "").trim().toLowerCase(Locale.ROOT);
         if (header.length() < 10 || !header.contains(",")) return false;
         Set<String> cols = new HashSet<>();
         for (String rawCol : header.split(",")) {
-            cols.add(rawCol.replace("\"", "").replace("'", "").trim());
+            cols.add(rawCol.replace("\uFEFF", "").replace("\0", "").replace("\"", "").replace("'", "").trim());
         }
         boolean hasPwd = cols.contains("password") || cols.contains("login_password");
         boolean hasUser = cols.contains("username") || cols.contains("login_username") || cols.contains("login name");
         return hasPwd && hasUser;
     }
 
+    private static boolean looksLikeUtf16Le(byte[] b, int len) {
+        if (len < 12) return false;
+        int sample = Math.min(len & ~1, 64);
+        int oddZero = 0, evenZero = 0;
+        for (int i = 0; i < sample; i += 2) {
+            if (b[i] == 0) evenZero++;
+            if (b[i + 1] == 0) oddZero++;
+        }
+        return oddZero >= (sample / 2) * 3 / 4 && evenZero == 0;
+    }
+
+    private static boolean looksLikeUtf16Be(byte[] b, int len) {
+        if (len < 12) return false;
+        int sample = Math.min(len & ~1, 64);
+        int oddZero = 0, evenZero = 0;
+        for (int i = 0; i < sample; i += 2) {
+            if (b[i] == 0) evenZero++;
+            if (b[i + 1] == 0) oddZero++;
+        }
+        return evenZero >= (sample / 2) * 3 / 4 && oddZero == 0;
+    }
+
     public PathValidation validatePath(String rawPath) {
+        return validatePath(rawPath, false);
+    }
+
+    public PathValidation validatePath(String rawPath, boolean rejectTopLevelSymlink) {
         if (rawPath == null || rawPath.trim().isEmpty()) {
             return PathValidation.fail("invalid_params", "path is required.");
         }
@@ -366,6 +453,16 @@ public final class LocalFilesPolicy {
             p = workspaceHome + File.separator + p.substring(2);
         } else if (!p.startsWith("/") && !new File(p).isAbsolute()) {
             return PathValidation.fail("invalid_params", "path must be an absolute path or start with ~ (" + workspaceHome + ").");
+        }
+
+        // 写/改/移/删类操作：在 getCanonicalFile() 跟随符号链接覆写目标路径之前，严禁顶层路径本身为符号链接
+        if (rejectTopLevelSymlink) {
+            try {
+                if (Files.isSymbolicLink(new File(p).toPath().normalize())) {
+                    return PathValidation.fail("permission_denied", "Refusing to modify, move, copy, or delete a symbolic link.");
+                }
+            } catch (Exception ignored) {
+            }
         }
 
         File target;
@@ -382,7 +479,7 @@ public final class LocalFilesPolicy {
             return PathValidation.fail(deny[0], deny[1]);
         }
 
-        Config cfg = configSupplier.get();
+        Config cfg = configSupplier.get().copy();
         if (cfg.scopeMode == ScopeMode.ALLOWLIST_ONLY) {
             boolean ok = false;
             for (String allowed : cfg.allowedFolders) {
@@ -437,6 +534,11 @@ public final class LocalFilesPolicy {
                 return new String[]{"permission_denied", "That path holds credentials or private app data, so it isn't available to the agent."};
             }
         }
+        for (String[] run : DENIED_PATH_RUNS) {
+            if (containsRun(segs, run)) {
+                return new String[]{"permission_denied", "That path holds credentials or tokens, so it isn't available to the agent."};
+            }
+        }
 
         if (segs.length > 0) {
             String leaf = segs[segs.length - 1];
@@ -459,22 +561,123 @@ public final class LocalFilesPolicy {
             }
         }
 
-        Config cfg = configSupplier.get();
+        // 用户屏蔽目录：仅拦截位于屏蔽目录内部的路径（允许 list/search 其父目录，子项遍历时跳过；
+        // 对包含屏蔽目录的父目录执行 rename/trash/delete 由 enclosesProtectedRoot 单独拦截）
+        Config cfg = configSupplier.get().copy();
         for (String blk : cfg.blockedFolders) {
-            String normBlk = normalizeCanonicalString(blk);
-            if (!normBlk.isEmpty() && (isWithin(canonical, normBlk) || isWithin(normBlk, canonical))) {
-                return new String[]{"permission_denied", "That path is in or encloses a folder blocked by the user."};
+            String normBlk = normalizeCanonicalString(expandHomeIfNeeded(blk));
+            if (!normBlk.isEmpty() && isWithin(canonical, normBlk)) {
+                return new String[]{"permission_denied", "That path is in a folder blocked by the user."};
             }
         }
         return null;
     }
 
     public boolean enclosesProtectedRoot(String canonicalDir) {
+        if (canonicalDir == null || canonicalDir.isEmpty()) return true;
+        if (isWithin(workspaceHome, canonicalDir)) return true;
         if (!trashRoot.isEmpty() && isWithin(trashRoot, canonicalDir)) return true;
-        Config cfg = configSupplier.get();
+        if (!appDataRoot.isEmpty() && isWithin(appDataRoot, canonicalDir)) return true;
+        Config cfg = configSupplier.get().copy();
+        for (String allow : cfg.allowedFolders) {
+            String na = normalizeCanonicalString(expandHomeIfNeeded(allow));
+            if (!na.isEmpty() && isWithin(na, canonicalDir)) return true;
+        }
         for (String blk : cfg.blockedFolders) {
-            String nb = normalizeCanonicalString(blk);
+            String nb = normalizeCanonicalString(expandHomeIfNeeded(blk));
             if (!nb.isEmpty() && isWithin(nb, canonicalDir)) return true;
+        }
+        String[] segs = canonicalDir.split("/");
+        for (String seg : segs) {
+            if (seg.isEmpty()) continue;
+            String lower = seg.toLowerCase(Locale.ROOT);
+            if (DENIED_COMPONENTS.contains(lower) || lower.startsWith("app_webview")) return true;
+        }
+        for (String[] run : DENIED_PATH_RUNS) {
+            if (endsWithRunPrefix(segs, run)) return true;
+        }
+        return false;
+    }
+
+    /** 有界检查目录子树中是否存在受保护/凭据项或符号链接（杜绝整目录 rename/trash/delete 洗白或误删 .env/.ssh）。 */
+    public String[] checkSubtreeSafeForMutation(File dir, int maxScanItems) {
+        String canonicalDir = normalizeCanonical(dir);
+        if (enclosesProtectedRoot(canonicalDir)) {
+            return new String[]{"permission_denied", "That folder is a root or encloses protected, credential, or blocked directories."};
+        }
+        if (dir == null || !dir.exists()) return null;
+        if (Files.isSymbolicLink(dir.toPath())) {
+            return new String[]{"permission_denied", "Moving or deleting symbolic links as folders is refused."};
+        }
+        Queue<Object[]> queue = new ArrayDeque<>();
+        queue.add(new Object[]{dir, 0});
+        int scanned = 0;
+        while (!queue.isEmpty()) {
+            Object[] cur = queue.poll();
+            File folder = (File) cur[0];
+            int depth = (Integer) cur[1];
+            if (depth > 64) {
+                return new String[]{"permission_denied", "Folder nesting is too deep to verify safely."};
+            }
+            File[] children = folder.listFiles();
+            if (children == null) {
+                return new String[]{"permission_denied", "Folder contains inaccessible entries and cannot be moved or deleted safely."};
+            }
+            for (File c : children) {
+                scanned++;
+                if (scanned > maxScanItems) {
+                    return new String[]{"invalid_params", "Folder exceeds safe item limit for whole-folder mutation."};
+                }
+                if (Files.isSymbolicLink(c.toPath())) {
+                    return new String[]{"permission_denied", "Folder contains a symbolic link and cannot be moved or deleted as a whole."};
+                }
+                String cp = normalizeCanonical(c);
+                if (checkDenylistOnly(cp) != null) {
+                    return new String[]{"permission_denied", "Folder contains protected or credential items and cannot be moved or deleted as a whole."};
+                }
+                if (c.isDirectory()) {
+                    if (enclosesProtectedRoot(cp)) {
+                        return new String[]{"permission_denied", "Folder encloses a protected or credential directory."};
+                    }
+                    queue.add(new Object[]{c, depth + 1});
+                }
+            }
+        }
+        return null;
+    }
+
+    private static boolean containsRun(String[] segments, String[] run) {
+        if (run.length == 0 || segments.length < run.length) return false;
+        for (int i = 0; i <= segments.length - run.length; i++) {
+            boolean ok = true;
+            for (int j = 0; j < run.length; j++) {
+                if (!segments[i + j].equalsIgnoreCase(run[j])) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (ok) return true;
+        }
+        return false;
+    }
+
+    private static boolean endsWithRunPrefix(String[] rawSegs, String[] run) {
+        List<String> segs = new ArrayList<>();
+        for (String s : rawSegs) {
+            if (!s.isEmpty()) segs.add(s);
+        }
+        if (segs.isEmpty() || run.length == 0) return false;
+        int maxPrefix = Math.min(segs.size(), run.length);
+        for (int k = 1; k <= maxPrefix; k++) {
+            int start = segs.size() - k;
+            boolean ok = true;
+            for (int j = 0; j < k; j++) {
+                if (!segs.get(start + j).equalsIgnoreCase(run[j])) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (ok) return true;
         }
         return false;
     }
@@ -483,9 +686,24 @@ public final class LocalFilesPolicy {
         if (candidate == null || root == null || candidate.isEmpty() || root.isEmpty()) return false;
         String c = trimTrailingSlash(candidate);
         String r = trimTrailingSlash(root);
+        // 安卓外部存储（/storage/emulated/0、/sdcard、/mnt/sdcard）与 Windows 主机均不区分大小写，杜绝换大小写绕过屏蔽目录
+        boolean ignoreCase = isCaseInsensitivePath(c) || isCaseInsensitivePath(r);
+        if (ignoreCase) {
+            c = c.toLowerCase(Locale.ROOT);
+            r = r.toLowerCase(Locale.ROOT);
+        }
         if (c.equals(r)) return true;
         if ("/".equals(r)) return c.startsWith("/");
         return c.startsWith(r + "/");
+    }
+
+    private static boolean isCaseInsensitivePath(String normPath) {
+        if (File.separatorChar == '\\') return true;
+        String lower = normPath.toLowerCase(Locale.ROOT);
+        return lower.startsWith("/storage/") || lower.equals("/storage")
+                || lower.startsWith("/sdcard/") || lower.equals("/sdcard")
+                || lower.startsWith("/mnt/sdcard/") || lower.equals("/mnt/sdcard")
+                || lower.startsWith("/mnt/media_rw/");
     }
 
     public static String normalizeCanonical(File f) {

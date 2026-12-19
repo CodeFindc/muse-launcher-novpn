@@ -564,6 +564,7 @@ public class MainActivity extends AppCompatActivity {
         autoApproveLevel = store.getAutoApproveLevel();
         localFilesNodeController = new LocalFilesNodeController(getApplicationContext());
         localFilesNodeController.attachActivity(this);
+        localFilesNodeController.setAccountSupplier(id -> store != null ? store.findById(id) : null);
         bgKeepAliveEnabled = store.isBgKeepAliveEnabled();
         if (bgKeepAliveEnabled) {
             KeepAliveService.start(this, Math.max(1, webViews.size()));
@@ -1301,6 +1302,9 @@ public class MainActivity extends AppCompatActivity {
                             updateSubSummaryView.run();
                             Account latest = store.findById(store.getCurrentId());
                             if (latest != null) ProxyHelper.applyForAccount(latest.id, latest.proxy);
+                            if (localFilesNodeController != null) {
+                                localFilesNodeController.onAccountProxyOrSubscriptionChanged(latest);
+                            }
                         });
             });
         }
@@ -3688,6 +3692,10 @@ public class MainActivity extends AppCompatActivity {
                 AvatarStore.evict(changedId);
                 if (fpOrProxyChanged) {
                     rebuildAccountWebView(changedId);
+                    // 仅当被修改的正是当前活跃账号时才重建文件节点，避免编辑无关账号误断活跃连接
+                    if (localFilesNodeController != null && cur != null && cur.id == changedId) {
+                        localFilesNodeController.onAccountProxyOrSubscriptionChanged(cur);
+                    }
                 }
             }
             String changedPoolId = data != null ? data.getStringExtra("pool_id") : null;
@@ -3695,10 +3703,17 @@ public class MainActivity extends AppCompatActivity {
                 AvatarStore.evictPool(changedPoolId);
                 if (fpOrProxyChanged) {
                     MergedPoolStore.MergedAccountPool changedPool = mergedPools != null ? mergedPools.getPool(changedPoolId) : null;
+                    boolean affectsCurrent = false;
                     if (changedPool != null && changedPool.memberAccountIds != null) {
                         for (Long mid : changedPool.memberAccountIds) {
-                            if (mid != null) rebuildAccountWebView(mid);
+                            if (mid != null) {
+                                rebuildAccountWebView(mid);
+                                if (cur != null && cur.id == mid) affectsCurrent = true;
+                            }
                         }
+                    }
+                    if (localFilesNodeController != null && affectsCurrent) {
+                        localFilesNodeController.onAccountProxyOrSubscriptionChanged(cur);
                     }
                 }
             }
@@ -3749,10 +3764,16 @@ public class MainActivity extends AppCompatActivity {
         ProxyHelper.applyForAccount(curId, curProxy, (ok, err) -> {
             if (isFinishing() || isDestroyed() || inBackground) return;
             if (!ok) {
+                if (localFilesNodeController != null) {
+                    localFilesNodeController.onAccountProxyOrSubscriptionChanged(null);
+                }
                 if (curId >= 0 && curId == store.getCurrentId()) {
                     showErrorOverlay("代理启动失败（已拦截直连以防泄露本机 IP）：" + (err != null ? err : ""));
                 }
                 return;
+            }
+            if (localFilesNodeController != null) {
+                localFilesNodeController.syncAccountProxyIfChanged(cur);
             }
             if (currentWebView != null) currentWebView.onResume();
             syncInactiveWebViewsVisibility(currentWebView);
@@ -4157,6 +4178,10 @@ public class MainActivity extends AppCompatActivity {
                             return;
                         }
                         renderAccounts();
+                        if (localFilesNodeController != null) {
+                            Account cur = store.findById(store.getCurrentId());
+                            localFilesNodeController.syncAccountProxyIfChanged(cur);
+                        }
                         toast(getString(R.string.toast_backup_import_ok, count));
                     })
                     .show();
@@ -5805,7 +5830,10 @@ public class MainActivity extends AppCompatActivity {
         toast(getString(R.string.toast_deleted));
         long cur = store.getCurrentId();
         if (cur >= 0) switchTo(cur, true);
-        else updateBackToMuseButton();
+        else {
+            if (localFilesNodeController != null) localFilesNodeController.onAccountSwitched(null);
+            updateBackToMuseButton();
+        }
     }
 
     private void refreshLogged(boolean force) {

@@ -101,8 +101,10 @@ public final class NativeNoiseClient {
     private final String appVersion;
     private OkHttpClient http;
     private volatile WebSocket ws;
+    private volatile boolean disposed = false;
     private CountDownLatch opened;
     private CountDownLatch handshakeDone;
+    private final Object connectLock = new Object();
     private final Object stateLock = new Object();
     private final Object sendLock = new Object();
     private volatile Throwable failure;
@@ -305,107 +307,122 @@ public final class NativeNoiseClient {
 
     public boolean isConnected() {
         synchronized (stateLock) {
-            return handshakeEstablished && failure == null && ws != null;
+            return !disposed && handshakeEstablished && failure == null && ws != null;
         }
     }
 
     public void connect() throws Exception {
-        synchronized (stateLock) {
-            if (handshakeEstablished && failure == null && ws != null) return;
-        }
-        close();
-        synchronized (stateLock) {
-            failure = null;
-            stage = "init";
-            handshakeEstablished = false;
-            sendCs = null;
-            recvCs = null;
-            noise = null;
-            assemblies.clear();
-            pending.clear();
-            opened = new CountDownLatch(1);
-            handshakeDone = new CountDownLatch(1);
-        }
-
-        String url = buildWsUrl();
-        stage = "proxy-init";
-        http = buildOkHttpClient();
-        Request request = new Request.Builder()
-                .url(url)
-                .header("User-Agent", userAgent)
-                .header("Accept-Language", acceptLanguage)
-                .header("Origin", "https://muse.ai")
-                .build();
-        stage = "wait-open";
-        ws = http.newWebSocket(request, new WebSocketListener() {
-            @Override public void onOpen(WebSocket webSocket, Response response) {
-                if (webSocket != NativeNoiseClient.this.ws) return;
-                CountDownLatch o = opened;
-                if (o != null) o.countDown();
+        synchronized (connectLock) {
+            if (disposed) throw new IOException("Noise 客户端已关闭");
+            synchronized (stateLock) {
+                if (handshakeEstablished && failure == null && ws != null) return;
+            }
+            closeConnectionOnly("重连前清理旧连接");
+            if (disposed) throw new IOException("Noise 客户端已关闭");
+            synchronized (stateLock) {
+                failure = null;
+                stage = "init";
+                handshakeEstablished = false;
+                sendCs = null;
+                recvCs = null;
+                noise = null;
+                assemblies.clear();
+                pending.clear();
+                opened = new CountDownLatch(1);
+                handshakeDone = new CountDownLatch(1);
             }
 
-            @Override public void onMessage(WebSocket webSocket, ByteString bytes) {
-                if (webSocket != NativeNoiseClient.this.ws) return;
-                try {
-                    handleIncoming(bytes.toByteArray());
-                } catch (Throwable t) {
-                    fail(new IOException("Noise 收包处理失败 [" + stage + "] "
-                            + t.getClass().getName() + ": " + (t.getMessage() == null ? "(no message)" : t.getMessage()), t));
-                    try { webSocket.close(1000, "noise error"); } catch (Exception ignored) {}
+            String url = buildWsUrl();
+            stage = "proxy-init";
+            http = buildOkHttpClient();
+            if (disposed) {
+                closeConnectionOnly("Noise 客户端已关闭");
+                throw new IOException("Noise 客户端已关闭");
+            }
+            Request request = new Request.Builder()
+                    .url(url)
+                    .header("User-Agent", userAgent)
+                    .header("Accept-Language", acceptLanguage)
+                    .header("Origin", "https://muse.ai")
+                    .build();
+            stage = "wait-open";
+            ws = http.newWebSocket(request, new WebSocketListener() {
+                @Override public void onOpen(WebSocket webSocket, Response response) {
+                    if (webSocket != NativeNoiseClient.this.ws) return;
+                    CountDownLatch o = opened;
+                    if (o != null) o.countDown();
                 }
-            }
 
-            @Override public void onMessage(WebSocket webSocket, String text) {
-                // Noise 通道应为二进制帧；忽略其他文本。
-            }
-
-            @Override public void onFailure(WebSocket webSocket, Throwable t, Response response) {
-                if (webSocket != NativeNoiseClient.this.ws) return;
-                String httpDetail = "";
-                if (response != null) {
-                    String bodyHint = "";
-                    try (ResponseBody rb = response.body()) {
-                        if (rb != null) {
-                            String raw = rb.string();
-                            if (raw != null && !raw.trim().isEmpty()) {
-                                String clean = raw.replaceAll("\\s+", " ").trim();
-                                bodyHint = " body=" + (clean.length() > 160 ? clean.substring(0, 160) : clean);
-                            }
-                        }
-                    } catch (Throwable ignored) {
+                @Override public void onMessage(WebSocket webSocket, ByteString bytes) {
+                    if (webSocket != NativeNoiseClient.this.ws) return;
+                    try {
+                        handleIncoming(bytes.toByteArray());
+                    } catch (Throwable t) {
+                        fail(new IOException("Noise 收包处理失败 [" + stage + "] "
+                                + t.getClass().getName() + ": " + (t.getMessage() == null ? "(no message)" : t.getMessage()), t));
+                        try { webSocket.close(1000, "noise error"); } catch (Exception ignored) {}
                     }
-                    httpDetail = " http=" + response.code() + " " + response.message() + bodyHint;
                 }
-                fail(new IOException("Noise WebSocket 失败 [" + stage + " proxy=" + proxyMode + "] "
-                        + (t == null ? "unknown" : (t.getClass().getName() + ": " + (t.getMessage() == null ? "(no message)" : t.getMessage())))
-                        + httpDetail));
+
+                @Override public void onMessage(WebSocket webSocket, String text) {
+                    // Noise 通道应为二进制帧；忽略其他文本。
+                }
+
+                @Override public void onFailure(WebSocket webSocket, Throwable t, Response response) {
+                    if (webSocket != NativeNoiseClient.this.ws) return;
+                    String httpDetail = "";
+                    if (response != null) {
+                        String bodyHint = "";
+                        try (ResponseBody rb = response.body()) {
+                            if (rb != null) {
+                                String raw = rb.string();
+                                if (raw != null && !raw.trim().isEmpty()) {
+                                    String clean = raw.replaceAll("\\s+", " ").trim();
+                                    bodyHint = " body=" + (clean.length() > 160 ? clean.substring(0, 160) : clean);
+                                }
+                            }
+                        } catch (Throwable ignored) {
+                        }
+                        httpDetail = " http=" + response.code() + " " + response.message() + bodyHint;
+                    }
+                    fail(new IOException("Noise WebSocket 失败 [" + stage + " proxy=" + proxyMode + "] "
+                            + (t == null ? "unknown" : (t.getClass().getName() + ": " + (t.getMessage() == null ? "(no message)" : t.getMessage())))
+                            + httpDetail));
+                }
+
+                @Override public void onClosed(WebSocket webSocket, int code, String reason) {
+                    if (webSocket != NativeNoiseClient.this.ws) return;
+                    fail(new IOException("Noise WebSocket 已关闭 [" + stage + "] code=" + code + " reason=" + reason));
+                }
+            });
+            try {
+                if (!opened.await(25, TimeUnit.SECONDS)) throw new IOException("Noise WebSocket 连接超时 [wait-open proxy=" + proxyMode + "]");
+                if (failure != null) throw asException(failure);
+                if (disposed) throw new IOException("Noise 客户端已关闭");
+
+                stage = "send-msg1";
+                noise = new NoiseXX();
+                noise.initialize();
+                byte[] nonce = NoiseXX.randomBytes(32);
+                byte[] payload = new byte[34];
+                payload[0] = 0x0a;
+                payload[1] = 0x20;
+                System.arraycopy(nonce, 0, payload, 2, 32);
+                byte[] message1 = noise.writeMessage1(payload);
+                WebSocket curWs = ws;
+                if (curWs == null || !curWs.send(ByteString.of(message1))) throw new IOException("Noise message1 发送失败 [send-msg1]");
+
+                stage = "wait-msg2";
+                if (!handshakeDone.await(20, TimeUnit.SECONDS)) throw new IOException("Noise 握手超时 [wait-msg2]");
+                if (failure != null) throw asException(failure);
+                if (disposed) throw new IOException("Noise 客户端已关闭");
+                synchronized (stateLock) {
+                    if (!handshakeEstablished) throw new IOException("Noise 握手未完成");
+                }
+            } catch (Exception e) {
+                closeConnectionOnly(e.getMessage() == null ? "Noise 连接失败" : e.getMessage());
+                throw e;
             }
-
-            @Override public void onClosed(WebSocket webSocket, int code, String reason) {
-                if (webSocket != NativeNoiseClient.this.ws) return;
-                fail(new IOException("Noise WebSocket 已关闭 [" + stage + "] code=" + code + " reason=" + reason));
-            }
-        });
-        if (!opened.await(25, TimeUnit.SECONDS)) throw new IOException("Noise WebSocket 连接超时 [wait-open proxy=" + proxyMode + "]");
-        if (failure != null) throw asException(failure);
-
-        stage = "send-msg1";
-        noise = new NoiseXX();
-        noise.initialize();
-        byte[] nonce = NoiseXX.randomBytes(32);
-        byte[] payload = new byte[34];
-        payload[0] = 0x0a;
-        payload[1] = 0x20;
-        System.arraycopy(nonce, 0, payload, 2, 32);
-        byte[] message1 = noise.writeMessage1(payload);
-        boolean sent = ws.send(ByteString.of(message1));
-        if (!sent) throw new IOException("Noise message1 发送失败 [send-msg1]");
-
-        stage = "wait-msg2";
-        if (!handshakeDone.await(20, TimeUnit.SECONDS)) throw new IOException("Noise 握手超时 [wait-msg2]");
-        if (failure != null) throw asException(failure);
-        synchronized (stateLock) {
-            if (!handshakeEstablished) throw new IOException("Noise 握手未完成");
         }
     }
 
@@ -694,9 +711,27 @@ public final class NativeNoiseClient {
             byte[] payload = Arrays.copyOfRange(serviceReq, from, to);
             byte[] frame = Proto.writeNoiseFrame(chunkId, i, total, payload);
             synchronized (sendLock) {
+                if (disposed) throw new IOException("Noise 客户端已关闭");
                 if (failure != null) throw asException(failure);
-                byte[] ct = sendCs.encryptWithAd(new byte[0], frame);
-                if (!ws.send(ByteString.of(ct))) throw new IOException("Noise 帧发送失败");
+                WebSocket socket = this.ws;
+                NoiseXX.CipherState cs = this.sendCs;
+                if (socket == null || cs == null) throw new IOException("Noise 连接已断开");
+                byte[] ct = cs.encryptWithAd(new byte[0], frame);
+                boolean enqueued;
+                try {
+                    enqueued = socket.send(ByteString.of(ct));
+                } catch (Throwable t) {
+                    // 加密后发送抛异常会导致 AEAD 发送 Nonce 失步，必须立即作废会话并切断连接
+                    fail(t);
+                    try { socket.cancel(); } catch (Throwable ignored) {}
+                    throw asException(t);
+                }
+                if (!enqueued) {
+                    IOException ioe = new IOException("Noise 帧发送失败");
+                    fail(ioe);
+                    try { socket.cancel(); } catch (Throwable ignored) {}
+                    throw ioe;
+                }
             }
         }
     }
@@ -781,12 +816,29 @@ public final class NativeNoiseClient {
 
     /** 在已建立的 Noise 连接上发送普通请求（不关闭连接，供复用）。 */
     public HttpResult requestOnOpen(String verb, String path, String contentType, byte[] body) throws Exception {
-        return requestOnOpenWithHeaders(verb, path, contentType, body, null);
+        return requestOnOpenWithHeaders(verb, path, contentType, body, null, true);
+    }
+
+    public HttpResult requestOnOpen(String verb, String path, String contentType, byte[] body, boolean allowReconnect) throws Exception {
+        return requestOnOpenWithHeaders(verb, path, contentType, body, null, allowReconnect);
     }
 
     public HttpResult requestOnOpenWithHeaders(String verb, String path, String contentType,
                                                byte[] body, List<String[]> extraHeaders) throws Exception {
-        if (!isConnected()) connect();
+        return requestOnOpenWithHeaders(verb, path, contentType, body, extraHeaders, true);
+    }
+
+    public HttpResult requestOnOpenWithHeaders(String verb, String path, String contentType,
+                                               byte[] body, List<String[]> extraHeaders, boolean allowReconnect) throws Exception {
+        if (disposed) throw new IOException("Noise 客户端已关闭");
+        if (!isConnected()) {
+            if (!allowReconnect) {
+                HttpResult r = new HttpResult();
+                r.error = "Noise 会话已断开";
+                return r;
+            }
+            connect();
+        }
         stage = "request:" + path;
         Pending p = new Pending();
         long streamId = startRequest(verb, path, buildBaseHeaders(contentType, extraHeaders), body, true, p);
@@ -884,12 +936,26 @@ public final class NativeNoiseClient {
     /** 在已建立的 Noise 连接上执行流式 multipart /fs/upload（含 Content-Length、发送队列背压与早停检测）。 */
     public HttpResult uploadMultipartOnOpen(String path, String targetPath, File file, boolean overwrite,
                                             boolean optimisticForSend, JarvisFsClient.ProgressCallback progressCallback) throws Exception {
+        return uploadMultipartOnOpen(path, targetPath, file, overwrite, optimisticForSend, progressCallback, true);
+    }
+
+    public HttpResult uploadMultipartOnOpen(String path, String targetPath, File file, boolean overwrite,
+                                            boolean optimisticForSend, JarvisFsClient.ProgressCallback progressCallback,
+                                            boolean allowReconnect) throws Exception {
+        if (disposed) throw new IOException("Noise 客户端已关闭");
         if (file == null || !file.exists() || !file.isFile()) {
             HttpResult r = new HttpResult();
             r.error = "文件不存在";
             return r;
         }
-        if (!isConnected()) connect();
+        if (!isConnected()) {
+            if (!allowReconnect) {
+                HttpResult r = new HttpResult();
+                r.error = "Noise 会话已断开";
+                return r;
+            }
+            connect();
+        }
         stage = "upload-multipart";
 
         String boundary = "----MuseNoise" + UUID.randomUUID().toString().replace("-", "");
@@ -975,12 +1041,26 @@ public final class NativeNoiseClient {
      */
     public HttpResult uploadViaFsWriteOnOpen(String targetPath, File file, boolean overwrite,
                                              JarvisFsClient.ProgressCallback progressCallback) throws Exception {
+        return uploadViaFsWriteOnOpen(targetPath, file, overwrite, progressCallback, true);
+    }
+
+    public HttpResult uploadViaFsWriteOnOpen(String targetPath, File file, boolean overwrite,
+                                             JarvisFsClient.ProgressCallback progressCallback,
+                                             boolean allowReconnect) throws Exception {
+        if (disposed) throw new IOException("Noise 客户端已关闭");
         if (file == null || !file.exists() || !file.isFile()) {
             HttpResult r = new HttpResult();
             r.error = "文件不存在";
             return r;
         }
-        if (!isConnected()) connect();
+        if (!isConnected()) {
+            if (!allowReconnect) {
+                HttpResult r = new HttpResult();
+                r.error = "Noise 会话已断开";
+                return r;
+            }
+            connect();
+        }
         stage = "upload-fs-write";
 
         long fileSize = file.length();
@@ -1000,7 +1080,7 @@ public final class NativeNoiseClient {
                 req.put("append", false);
                 req.put("create_parent", true);
                 HttpResult wr = requestOnOpen("POST", "/fs/write", "application/json",
-                        req.toString().getBytes(StandardCharsets.UTF_8));
+                        req.toString().getBytes(StandardCharsets.UTF_8), allowReconnect);
                 if (!wr.ok()) return wr;
                 if (progressCallback != null) progressCallback.onProgress(0L, 0L);
             } else {
@@ -1027,7 +1107,7 @@ public final class NativeNoiseClient {
 
                         stage = "upload-fs-write(" + (chunkIdx + 1) + "/" + totalChunks + ")";
                         HttpResult wr = requestOnOpen("POST", "/fs/write", "application/json",
-                                req.toString().getBytes(StandardCharsets.UTF_8));
+                                req.toString().getBytes(StandardCharsets.UTF_8), allowReconnect);
                         if (!wr.ok()) {
                             if (staged) cleanupPartQuietly(partPath);
                             return wr;
@@ -1045,7 +1125,7 @@ public final class NativeNoiseClient {
                 JSONObject statReq = new JSONObject();
                 statReq.put("path", partPath);
                 HttpResult statResp = requestOnOpen("POST", "/fs/stat", "application/json",
-                        statReq.toString().getBytes(StandardCharsets.UTF_8));
+                        statReq.toString().getBytes(StandardCharsets.UTF_8), allowReconnect);
                 if (!statResp.ok()) {
                     cleanupPartQuietly(partPath);
                     return statResp;
@@ -1067,7 +1147,7 @@ public final class NativeNoiseClient {
                 renameReq.put("create_parent", true);
                 renameReq.put("overwrite", overwrite);
                 HttpResult renameResp = requestOnOpen("POST", "/fs/rename", "application/json",
-                        renameReq.toString().getBytes(StandardCharsets.UTF_8));
+                        renameReq.toString().getBytes(StandardCharsets.UTF_8), allowReconnect);
                 if (!renameResp.ok()) {
                     cleanupPartQuietly(partPath);
                     return renameResp;
@@ -1095,7 +1175,7 @@ public final class NativeNoiseClient {
             del.put("path", partPath);
             del.put("recursive", false);
             requestOnOpen("POST", "/fs/delete", "application/json",
-                    del.toString().getBytes(StandardCharsets.UTF_8));
+                    del.toString().getBytes(StandardCharsets.UTF_8), false);
         } catch (Exception ignored) {
         }
     }
@@ -1106,10 +1186,44 @@ public final class NativeNoiseClient {
         sendServiceFrame(streamId, sf);
     }
 
-    public void close() {
+    private void wakeAllPendingOnClose(String reason) {
+        CountDownLatch o = opened;
+        if (o != null) o.countDown();
+        CountDownLatch h = handshakeDone;
+        if (h != null) h.countDown();
+        List<Runnable> endNotifications = new ArrayList<>();
+        for (Map.Entry<Long, Pending> e : new ArrayList<>(pending.entrySet())) {
+            Pending p = pending.remove(e.getKey());
+            if (p == null) continue;
+            synchronized (p) {
+                if (p.isEventStream() && !p.eventEnded) {
+                    p.eventEnded = true;
+                    final EventStreamListener listener = p.eventListener;
+                    endNotifications.add(() -> listener.onEnded(reason));
+                }
+                if (p.result == null) {
+                    HttpResult r = new HttpResult();
+                    r.status = p.status;
+                    r.bytesTransferred = p.writtenBytes;
+                    r.error = reason;
+                    p.result = r;
+                }
+            }
+            p.done.countDown();
+        }
+        for (Runnable r : endNotifications) {
+            try { r.run(); } catch (Throwable ignored) {}
+        }
+    }
+
+    private void closeConnectionOnly(String reason) {
         closeCount.incrementAndGet();
-        WebSocket socket = this.ws;
-        this.ws = null;
+        WebSocket socket;
+        synchronized (sendLock) {
+            socket = this.ws;
+            this.ws = null;
+            this.sendCs = null;
+        }
         try {
             if (socket != null) socket.close(1000, "done");
         } catch (Exception ignored) {
@@ -1121,7 +1235,14 @@ public final class NativeNoiseClient {
         }
         synchronized (stateLock) {
             handshakeEstablished = false;
+            recvCs = null;
         }
+        wakeAllPendingOnClose(reason);
+    }
+
+    public void close() {
+        disposed = true;
+        closeConnectionOnly("Noise 连接已关闭");
     }
 
     // ------------------- protobuf helpers ------------------- //

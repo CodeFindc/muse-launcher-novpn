@@ -227,4 +227,229 @@ public class MuseFilesNodeTest {
         assertTrue(del.payload.optBoolean("permanent"));
         assertFalse(moved.exists());
     }
+
+    @Test
+    public void securityRegressions_nullJson_blockedParentList_rootProtection_ReDoS_andEdgeCases() throws Exception {
+        // 1. P1-9: JSONObject.NULL 字段绝不解析为字面 "null"
+        JSONObject writeWithNullVm = new JSONObject()
+                .put("path", "~/null_vm_test.txt")
+                .put("content", "ok")
+                .put("vm_path", JSONObject.NULL);
+        assertTrue(engine.execute("files.write", writeWithNullVm, null).ok);
+
+        JSONObject searchNullFields = new JSONObject()
+                .put("path", "~")
+                .put("query", JSONObject.NULL)
+                .put("kind", JSONObject.NULL);
+        assertTrue(engine.execute("files.search", searchNullFields, null).ok);
+
+        JSONObject invokeNullParams = new JSONObject()
+                .put("event", "client.invoke")
+                .put("payload", new JSONObject()
+                        .put("invoke_id", "inv-null-1")
+                        .put("command", "files.list")
+                        .put("params_json", JSONObject.NULL)
+                        .put("path", "~"));
+        MuseFilesNodeClient.InvokeEnvelope parsed = MuseFilesNodeClient.Protocol.tryParseClientInvoke(invokeNullParams);
+        assertNotNull(parsed);
+        assertEquals("~", parsed.args.optString("path"));
+
+        // 2. P0-4: 禁止删除/搬运根目录 ~、~/.claude 以及含 .env 的父目录
+        assertFalse(engine.execute("files.delete",
+                new JSONObject().put("paths_json", new JSONArray().put("~").toString()), null).ok);
+
+        File claudeDir = new File(workspaceHome, ".claude");
+        assertTrue(claudeDir.mkdirs());
+        Files.write(new File(claudeDir, ".credentials.json").toPath(), "{}".getBytes(StandardCharsets.UTF_8));
+        LocalFilesCommandEngine.CommandResult renameClaude = engine.execute("files.rename",
+                new JSONObject().put("from_path", claudeDir.getAbsolutePath())
+                        .put("to_path", new File(workspaceHome, "claude_laundered").getAbsolutePath()), null);
+        assertFalse(renameClaude.ok);
+        assertEquals("permission_denied", renameClaude.errorCode);
+
+        File envProj = new File(workspaceHome, "env_proj");
+        assertTrue(envProj.mkdirs());
+        Files.write(new File(envProj, ".env").toPath(), "TOKEN=1".getBytes(StandardCharsets.UTF_8));
+        assertFalse(engine.execute("files.delete",
+                new JSONObject().put("paths_json", new JSONArray().put(envProj.getAbsolutePath()).toString()), null).ok);
+
+        // 3. P1-11: 屏蔽子目录后仍允许列出父目录，同时安卓外置存储大小写不敏感匹配
+        File priv = new File(workspaceHome, "PrivateDir");
+        assertTrue(priv.mkdirs());
+        config.blockedFolders.add(priv.getAbsolutePath());
+        LocalFilesCommandEngine.CommandResult lsHome = engine.execute("files.list", new JSONObject().put("path", "~"), null);
+        assertTrue(lsHome.ok);
+        assertFalse(lsHome.payload.toString().contains("PrivateDir"));
+        assertFalse(policy.validatePath(new File(priv, "a.txt").getAbsolutePath()).ok());
+        assertTrue(LocalFilesPolicy.isWithin("/storage/emulated/0/PRIVATE/secret.txt", "/storage/emulated/0/private"));
+
+        // 4. P1-11: UTF-8 BOM 与 UTF-16 LE BOM 密码导出 CSV 拦截
+        File bomCsv = new File(workspaceHome, "bom_pwd.csv");
+        byte[] bomPrefix = new byte[]{(byte) 0xEF, (byte) 0xBB, (byte) 0xBF};
+        byte[] csvBody = "name,url,username,password\nx,y,u,p\n".getBytes(StandardCharsets.UTF_8);
+        byte[] allBom = new byte[bomPrefix.length + csvBody.length];
+        System.arraycopy(bomPrefix, 0, allBom, 0, bomPrefix.length);
+        System.arraycopy(csvBody, 0, allBom, bomPrefix.length, csvBody.length);
+        Files.write(bomCsv.toPath(), allBom);
+        assertEquals("permission_denied", engine.execute("files.read", new JSONObject().put("path", bomCsv.getAbsolutePath()), null).errorCode);
+
+        // 5. P1-11: 迭代通配符匹配免疫 ReDoS
+        long t0 = System.currentTimeMillis();
+        StringBuilder a60 = new StringBuilder();
+        for (int i = 0; i < 60; i++) a60.append('a');
+        assertFalse(LocalFilesCommandEngine.globMatchIgnoreCase(a60 + "c", "*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*b"));
+        assertTrue(System.currentTimeMillis() - t0 < 200L);
+
+        // 6. P2: files.read 末行 line_too_long 不越界 next_offset
+        File bigLine = new File(workspaceHome, "big_line.txt");
+        char[] chars = new char[LocalFilesPolicy.READ_MAX_BYTES + 4096];
+        java.util.Arrays.fill(chars, 'z');
+        Files.write(bigLine.toPath(), new String(chars).getBytes(StandardCharsets.UTF_8));
+        LocalFilesCommandEngine.CommandResult rdBig = engine.execute("files.read", new JSONObject().put("path", bigLine.getAbsolutePath()), null);
+        assertTrue(rdBig.ok);
+        assertEquals("line_too_long", rdBig.payload.optString("truncated_reason"));
+        assertTrue(rdBig.payload.optBoolean("eof"));
+        assertFalse(rdBig.payload.has("next_offset"));
+
+        // 7. P2: files.search 非法日期报错 + 带偏移 ISO 日期支持
+        assertEquals("invalid_params", engine.execute("files.search",
+                new JSONObject().put("path", "~").put("modified_after", "bad-date"), null).errorCode);
+        assertTrue(engine.execute("files.search",
+                new JSONObject().put("path", "~").put("modified_after", "2020-01-01T00:00:00+08:00"), null).ok);
+
+        // 8. P2: 拒绝 UTF-32 LE & files.edit 捕获重叠匹配 ("aaa" in "aaaa")
+        File utf32 = new File(workspaceHome, "utf32.bin");
+        Files.write(utf32.toPath(), new byte[]{(byte) 0xFF, (byte) 0xFE, 0x00, 0x00, 0x41, 0x00, 0x00, 0x00});
+        assertEquals("invalid_params", engine.execute("files.read", new JSONObject().put("path", utf32.getAbsolutePath()), null).errorCode);
+
+        File overlap = new File(workspaceHome, "overlap.txt");
+        Files.write(overlap.toPath(), "aaaa".getBytes(StandardCharsets.UTF_8));
+        assertEquals("invalid_params", engine.execute("files.edit",
+                new JSONObject().put("path", overlap.getAbsolutePath()).put("old_text", "aaa").put("new_text", "bbb"), null).errorCode);
+
+        // 9. P1-10: NativeNoiseClient 关闭后不可复活重连
+        NativeNoiseClient nc = new NativeNoiseClient("https://hatch.metaaivm.com/", "vm1", "jwt", "", "ua");
+        nc.close();
+        try {
+            nc.connect();
+            fail("Expected IOException when connecting a disposed NativeNoiseClient");
+        } catch (Exception expected) {
+            assertTrue(expected.getMessage() != null && expected.getMessage().contains("已关闭"));
+        }
+    }
+
+    @Test
+    public void round2Regressions_readLastLineNoNl_renameToProtected_restoreBlocked_andAtomicDownload() throws Exception {
+        // 1. #2: files.read 无末尾换行符时不丢弃末行（total_lines / eof / next_offset 准确）
+        File threeNoNl = new File(workspaceHome, "three_no_nl.txt");
+        Files.write(threeNoNl.toPath(), "line1\nline2\nline3".getBytes(StandardCharsets.UTF_8));
+        LocalFilesCommandEngine.CommandResult rd = engine.execute("files.read",
+                new JSONObject().put("path", threeNoNl.getAbsolutePath()).put("offset", 1).put("limit", 2), null);
+        assertTrue(rd.ok);
+        assertEquals("line1\nline2", rd.payload.optString("content"));
+        assertEquals(2, rd.payload.optInt("line_count"));
+        assertEquals(3, rd.payload.optInt("total_lines"));
+        assertFalse(rd.payload.optBoolean("eof"));
+        assertTrue(rd.payload.optBoolean("truncated"));
+        assertEquals(3, rd.payload.optInt("next_offset"));
+
+        File singleNoNl = new File(workspaceHome, "single_no_nl.txt");
+        Files.write(singleNoNl.toPath(), "only-one".getBytes(StandardCharsets.UTF_8));
+        LocalFilesCommandEngine.CommandResult past = engine.execute("files.read",
+                new JSONObject().put("path", singleNoNl.getAbsolutePath()).put("offset", 2).put("limit", 5), null);
+        assertFalse(past.ok);
+        assertEquals("invalid_params", past.errorCode);
+
+        // 2. #4: files.rename / files.copy 禁止以 ~/.docker 等受保护凭据前缀为目标目录
+        File staging = new File(workspaceHome, "staging_cred");
+        assertTrue(staging.mkdirs());
+        Files.write(new File(staging, "config.json").toPath(), "{}".getBytes(StandardCharsets.UTF_8));
+        File dockerDst = new File(workspaceHome, ".docker");
+
+        LocalFilesCommandEngine.CommandResult rn = engine.execute("files.rename",
+                new JSONObject().put("from_path", staging.getAbsolutePath()).put("to_path", dockerDst.getAbsolutePath()), null);
+        assertFalse(rn.ok);
+        assertEquals("permission_denied", rn.errorCode);
+        assertFalse(dockerDst.exists());
+
+        LocalFilesCommandEngine.CommandResult cp = engine.execute("files.copy",
+                new JSONObject().put("from_path", staging.getAbsolutePath()).put("to_path", dockerDst.getAbsolutePath()), null);
+        assertFalse(cp.ok);
+        assertEquals("permission_denied", cp.errorCode);
+        assertFalse(dockerDst.exists());
+
+        // 3. P2: files.restore 同卷恢复仍复核新增的 blockedFolders
+        File proj = new File(workspaceHome, "proj_restore");
+        File subBlocked = new File(proj, "now_blocked");
+        assertTrue(subBlocked.mkdirs());
+        Files.write(new File(subBlocked, "a.txt").toPath(), "data".getBytes(StandardCharsets.UTF_8));
+
+        assertTrue(engine.execute("files.trash",
+                new JSONObject().put("paths_json", new JSONArray().put(proj.getAbsolutePath()).toString()), null).ok);
+        assertFalse(proj.exists());
+
+        config.blockedFolders.add(subBlocked.getAbsolutePath());
+        LocalFilesCommandEngine.CommandResult rst = engine.execute("files.restore",
+                new JSONObject().put("path", proj.getAbsolutePath()), null);
+        assertFalse(rst.ok);
+        assertEquals("permission_denied", rst.errorCode);
+        assertFalse(subBlocked.exists());
+
+        // 4. P2: files.download 原子防覆盖（目标已存在时绝不覆盖）
+        File existingDst = new File(workspaceHome, "keep_existing.txt");
+        Files.write(existingDst.toPath(), "original-keep".getBytes(StandardCharsets.UTF_8));
+        LocalFilesCommandEngine.VmFileTransferBridge fakeVm = new LocalFilesCommandEngine.VmFileTransferBridge() {
+            @Override
+            public LocalFilesCommandEngine.VmUploadOutcome uploadFileToVm(File f, String n) {
+                return new LocalFilesCommandEngine.VmUploadOutcome(true, "uploads/x", f.length(), null);
+            }
+            @Override
+            public LocalFilesCommandEngine.VmDownloadOutcome downloadFileFromVm(String p, long max) {
+                return new LocalFilesCommandEngine.VmDownloadOutcome(true, "NEW".getBytes(StandardCharsets.UTF_8), null, null);
+            }
+        };
+        LocalFilesCommandEngine.CommandResult dl = engine.execute("files.download",
+                new JSONObject().put("vm_path", "outputs/a.txt").put("path", existingDst.getAbsolutePath()), fakeVm);
+        assertFalse(dl.ok);
+        assertEquals("original-keep", new String(Files.readAllBytes(existingDst.toPath()), StandardCharsets.UTF_8));
+
+        // 5. Round3 P1-#1: files.write(vm_path=...) 覆盖已存在目标文件必须成功（修复 POSIX 双重 renameTo 回归）
+        File vmTarget = new File(workspaceHome, "vm_overwrite.txt");
+        Files.write(vmTarget.toPath(), "old-local-data".getBytes(StandardCharsets.UTF_8));
+        LocalFilesCommandEngine.CommandResult wrVm = engine.execute("files.write",
+                new JSONObject().put("path", vmTarget.getAbsolutePath()).put("vm_path", "outputs/fresh.txt"), fakeVm);
+        assertTrue("files.write(vm_path) overwriting existing file must succeed", wrVm.ok);
+        assertEquals("NEW", new String(Files.readAllBytes(vmTarget.toPath()), StandardCharsets.UTF_8));
+
+        // 6. Round3 P2: UTF-32BE BOM 与 CR 换行后跟 LF 的密码导出 CSV 拦截
+        byte[] utf32BeHeader = "\uFEFFname,url,username,password\n".getBytes(java.nio.charset.Charset.forName("UTF-32BE"));
+        assertTrue(LocalFilesPolicy.isPasswordExportCsv(utf32BeHeader));
+        byte[] crThenLf = "name,url,username,password\rrow1,https://a,u,p\nrow2,https://b,u2,p2".getBytes(StandardCharsets.UTF_8);
+        assertTrue(LocalFilesPolicy.isPasswordExportCsv(crThenLf));
+
+        // 7. Round4 P1-#5 & P2: files.copy / files.rename 遇既有目标目录绝不误删或污染已有内容
+        File srcDir = new File(workspaceHome, "copy_src_r4");
+        assertTrue(srcDir.mkdirs());
+        Files.write(new File(srcDir, "a.txt").toPath(), "src-a".getBytes(StandardCharsets.UTF_8));
+        File existingDir = new File(workspaceHome, "copy_existing_r4");
+        assertTrue(existingDir.mkdirs());
+        File existingKeep = new File(existingDir, "keep.txt");
+        Files.write(existingKeep.toPath(), "keep-me".getBytes(StandardCharsets.UTF_8));
+
+        LocalFilesCommandEngine.CommandResult cpExist = engine.execute("files.copy",
+                new JSONObject().put("from_path", srcDir.getAbsolutePath()).put("to_path", existingDir.getAbsolutePath()), null);
+        assertFalse(cpExist.ok);
+        assertTrue("Existing destination file must remain untouched", existingKeep.exists());
+        assertEquals("keep-me", new String(Files.readAllBytes(existingKeep.toPath()), StandardCharsets.UTF_8));
+
+        // 8. Round4 P2: MuseFilesNodeClient.start(invalidEp) 先停旧会话并置 FAILED，不残留 activeAccountId
+        MuseFilesNodeClient node = new MuseFilesNodeClient(() -> config, engine);
+        try {
+            node.start(new MuseFilesNodeClient.EndpointConfig(1L, "a", "cid", "https://127.0.0.1:1/", "", "", "", "ua", "", "en"));
+            assertEquals(MuseFilesNodeClient.ConnectionState.FAILED, node.getState());
+            assertEquals(-1L, node.getActiveAccountId());
+        } finally {
+            node.shutdown();
+        }
+    }
 }
