@@ -274,8 +274,8 @@ public final class JarvisSessionStore {
         return vmId != null && VALID_VM_ID.matcher(vmId.trim()).matches();
     }
 
-    private static void captureVmIdentity(Context ctx, long accountId, String url) {
-        if (ctx == null || accountId <= 0 || url == null || url.isEmpty()) return;
+    private static boolean captureVmIdentity(Context ctx, long accountId, String url) {
+        if (ctx == null || accountId <= 0 || url == null || url.isEmpty()) return false;
         String vmHost = null;
         String vmId = null;
         String notary = null;
@@ -292,7 +292,7 @@ public final class JarvisSessionStore {
             URI u = URI.create(base);
             String host = u.getHost();
             if (host == null || !isAllowedVmIdentityHost(host)) {
-                return;
+                return false;
             }
             host = host.toLowerCase(Locale.ROOT);
             if (DEV_VM_HOST.matcher(host).matches()) {
@@ -321,7 +321,7 @@ public final class JarvisSessionStore {
                 }
             }
         } catch (Exception ignored) {
-            return;
+            return false;
         }
         final String fVmHost = (vmHost != null && !vmHost.isEmpty() && !vmHost.equals(VM_HOST_CACHE.get(accountId))) ? vmHost : null;
         final String fVmId = (vmId != null && !vmId.isEmpty() && !vmId.equals(VM_ID_CACHE.get(accountId))) ? vmId : null;
@@ -330,7 +330,7 @@ public final class JarvisSessionStore {
         final String fNotary = (notary != null && !notary.isEmpty() && !notary.equals(NOTARY_CACHE.get(accountId))) ? notary : null;
         final String fNoiseAuth = (noiseAuth != null && !noiseAuth.isEmpty() && !noiseAuth.equals(NOISE_TOKEN_CACHE.get(accountId))) ? noiseAuth : null;
 
-        if (fVmHost == null && fVmId == null && fNotary == null && fNoiseAuth == null) return;
+        if (fVmHost == null && fVmId == null && fNotary == null && fNoiseAuth == null) return false;
 
         if (fVmHost != null) VM_HOST_CACHE.put(accountId, fVmHost);
         if (fVmId != null) {
@@ -376,6 +376,7 @@ public final class JarvisSessionStore {
         });
         recordTrace(accountId, "VM_ID", "vmHost=" + (fVmHost != null ? fVmHost : (fDerivedHost != null ? fDerivedHost : VM_HOST_CACHE.getOrDefault(accountId, "")))
                 + " vmId=" + (fVmId != null ? fVmId : VM_ID_CACHE.getOrDefault(accountId, "")));
+        return true;
     }
 
     /** 清除指定账号的缓存与持久化凭据（用于重置旧的错误配置）。 */
@@ -515,12 +516,12 @@ public final class JarvisSessionStore {
         return true;
     }
 
-    /** 自动捕获通道 A：从原生 WebResourceRequest 中提取 baseUrl / Bearer JWT（仅允许受信任域名，防第三方投毒）。 */
-    public static void captureFromNativeRequest(Context ctx, long accountId, String url, Map<String, String> headers) {
-        if (ctx == null || accountId <= 0 || url == null || url.isEmpty()) return;
+    /** 自动捕获通道 A：从原生 WebResourceRequest 中提取 baseUrl / Bearer JWT（仅允许受信任域名，防第三方投毒）；仅在确实捕获到凭据/身份时返回 true。 */
+    public static boolean captureFromNativeRequest(Context ctx, long accountId, String url, Map<String, String> headers) {
+        if (ctx == null || accountId <= 0 || url == null || url.isEmpty()) return false;
         String reqHost = extractHost(url);
-        if (!isAllowedAutoCaptureHost(reqHost)) return;
-        captureVmIdentity(ctx, accountId, url);
+        if (!isAllowedAutoCaptureHost(reqHost)) return false;
+        boolean vmUpdated = captureVmIdentity(ctx, accountId, url);
         String detectedBase = extractAutoCaptureBaseUrl(url);
         String detectedJwt = null;
         StringBuilder hdrNames = null;
@@ -565,7 +566,9 @@ public final class JarvisSessionStore {
             if (diagUrl == null) diagUrl = redactUrlQuery(url);
             DIAG_CACHE.put(accountId, new CaptureDiag(diagUrl, "native_request", System.currentTimeMillis()));
             updateCapturedAsync(ctx.getApplicationContext(), accountId, detectedBase, detectedJwt, null);
+            return true;
         }
+        return vmUpdated;
     }
 
     /** 自动捕获通道 B：从受信任 muse.ai 主框架 JS Hook 回传的 URL / Auth / 当前目录中提取（强制校验目标 URL 白名单）。 */
@@ -799,7 +802,7 @@ public final class JarvisSessionStore {
                 + "}catch(e){return;}"
                 + "if(window.__museJarvisHooked){if(window.__museJarvisRescan)window.__museJarvisRescan();return;}"
                 + "window.__museJarvisHooked=true;"
-                + "var state={base:'',jwt:'',jwtScore:0,dir:'workspace/user/files',lastFsAt:0,hiddenByUser:false,hiddenChatUi:false};"
+                + "var state={base:'',jwt:'',jwtScore:0,dir:'workspace/user/files',lastFsAt:0,barOpen:false,barOpenedAt:0,dismissedPendingCount:0,lastPath:(location.pathname||'')};"
                 + "var pendingChatAttachments=[];"
                 + "var vmProbeAt=0;"
                 + "var lastKey='';var scannedResCount=0;var scannedScriptCount=0;var scannedNextFCount=0;var seenTraces={};"
@@ -1261,7 +1264,7 @@ public final class JarvisSessionStore {
                 + "    var items=pendingChatAttachments.slice();"
                 + "    items.push({type:'text',text:''});"
                 + "    var frame={type:'req',id:tid,method:'chat.stream',accept_language:(navigator.language||'zh-CN'),params:{message:'',metadata:{mobile_app_session_id:'web-'+Date.now()},items:items}};"
-                + "    pendingChatAttachments=[];updateChatUploadButton();"
+                + "    pendingChatAttachments=[];state.barOpen=false;state.dismissedPendingCount=0;ensureChatUploadUi();"
                 + "    ws.send(JSON.stringify(frame));"
                 + "    trace('CHAT_ATTACH','sent attachment-only frame for '+tid);"
                 + "    return true;"
@@ -1278,7 +1281,7 @@ public final class JarvisSessionStore {
                 + "    if(!hasText){items.push({type:'text',text:String(obj.params.message||'')});}"
                 + "    var merged=pendingChatAttachments.concat(items);"
                 + "    obj.params.items=merged;"
-                + "    pendingChatAttachments=[];updateChatUploadButton();"
+                + "    pendingChatAttachments=[];state.barOpen=false;state.dismissedPendingCount=0;ensureChatUploadUi();"
                 + "    trace('CHAT_ATTACH','injected '+merged.length+' items');"
                 + "    return JSON.stringify(obj);"
                 + "  }catch(e){return data;}"
@@ -1289,7 +1292,7 @@ public final class JarvisSessionStore {
                 + "    if(!arr||!arr.length)return 0;"
                 + "    var added=0;"
                 + "    for(var i=0;i<arr.length;i++){var it=arr[i];if(it&&it.path){pendingChatAttachments.push(it);added++;}}"
-                + "    updateChatUploadButton();return added;"
+                + "    if(added>0){state.dismissedPendingCount=0;ensureChatUploadUi();}else{updateChatUploadButton();}return added;"
                 + "  }catch(e){return 0;}"
                 + "};"
                 + "window.__museJarvisPendingAttachmentCount=function(){try{return pendingChatAttachments.length;}catch(e){return 0;}};"
@@ -1488,7 +1491,6 @@ public final class JarvisSessionStore {
                 + "}"
                 + "function isSystemFilesView(){"
                 + "  try{"
-                + "    if(state.hiddenByUser)return false;"
                 + "    var href=(location.href||'').toLowerCase();"
                 + "    if(href.indexOf('file')>=0||href.indexOf('workspace')>=0||href.indexOf('library')>=0||href.indexOf('system')>=0)return true;"
                 + "    var hs=document.querySelectorAll('h1,h2,h3,[role=\"heading\"],[aria-current=\"page\"]');"
@@ -1500,11 +1502,33 @@ public final class JarvisSessionStore {
                 + "  }catch(e){}"
                 + "  return false;"
                 + "}"
+                + "function syncUploadBarPath(){"
+                + "  try{"
+                + "    var cur=location.pathname||'';"
+                + "    if(cur!==state.lastPath){state.lastPath=cur;state.barOpen=false;}"
+                + "  }catch(e){}"
+                + "}"
+                + "function isUploadBarVisible(){"
+                + "  try{"
+                + "    var b1=document.getElementById('__muse_sysfiles_upload_bar');"
+                + "    if(b1&&b1.style.display&&b1.style.display!=='none')return true;"
+                + "    var b2=document.getElementById('__muse_chat_upload_bar');"
+                + "    if(b2&&b2.style.display&&b2.style.display!=='none')return true;"
+                + "  }catch(e){}"
+                + "  return false;"
+                + "}"
+                + "function closeUploadBar(dismissPending){"
+                + "  state.barOpen=false;"
+                + "  if(dismissPending)state.dismissedPendingCount=pendingChatAttachments.length;"
+                + "  var b1=document.getElementById('__muse_sysfiles_upload_bar');if(b1)b1.style.display='none';"
+                + "  var b2=document.getElementById('__muse_chat_upload_bar');if(b2)b2.style.display='none';"
+                + "}"
                 + "function ensureSystemFilesUploadUi(){"
                 + "  try{"
                 + "    if(!document.body)return;"
+                + "    syncUploadBarPath();"
                 + "    var bar=document.getElementById('__muse_sysfiles_upload_bar');"
-                + "    var visible=isSystemFilesView();"
+                + "    var visible=isSystemFilesView()&&state.barOpen;"
                 + "    if(!visible){if(bar)bar.style.display='none';return;}"
                 + "    if(!bar){"
                 + "      bar=document.createElement('div');"
@@ -1520,6 +1544,7 @@ public final class JarvisSessionStore {
                 + "      btnNative.style.cssText='cursor:pointer;padding:3px 8px;border-radius:999px;background:rgba(47,124,246,0.16);color:#2F7CF6;font-size:11.5px;';"
                 + "      btnNative.onclick=function(){"
                 + "        if(Date.now()-(bar.__mjDraggedAt||0)<250)return;"
+                + "        closeUploadBar(false);"
                 + "        rescanNow();rememberWebFileInput();"
                 + "        if(postNative('openNativeFilesUpload',{dir:state.dir}))return;"
                 + "        trace('NATIVE','no openNativeFilesUpload bridge');"
@@ -1527,9 +1552,10 @@ public final class JarvisSessionStore {
                 + "      var btnHide=document.createElement('span');"
                 + "      btnHide.textContent='✕';"
                 + "      btnHide.style.cssText='cursor:pointer;padding:2px 4px;opacity:0.65;font-size:12px;';"
-                + "      btnHide.onclick=function(){state.hiddenByUser=true;bar.style.display='none';};"
+                + "      btnHide.onclick=function(){closeUploadBar(true);};"
                 + "      btnUp.onclick=function(){"
                 + "        if(Date.now()-(bar.__mjDraggedAt||0)<250)return;"
+                + "        closeUploadBar(false);"
                 + "        rescanNow();rememberWebFileInput();"
                 + "        if(postNative('openSystemFilesUpload',{dir:state.dir}))return;"
                 + "        if(clickWebFileInput())return;"
@@ -1544,9 +1570,12 @@ public final class JarvisSessionStore {
                 + "function ensureChatUploadUi(){"
                 + "  try{"
                 + "    if(!document.body)return;"
+                + "    syncUploadBarPath();"
                 + "    var bar=document.getElementById('__muse_chat_upload_bar');"
                 + "    var sysVisible=isSystemFilesView();"
-                + "    var visible=!sysVisible&&isChatUploadPage()&&!state.hiddenChatUi;"
+                + "    var hasActivePending=pendingChatAttachments.length>0&&pendingChatAttachments.length>state.dismissedPendingCount;"
+                + "    var canChat=isChatUploadPage()||!!findWebFileInput();"
+                + "    var visible=!sysVisible&&canChat&&(state.barOpen||hasActivePending);"
                 + "    if(!visible){if(bar)bar.style.display='none';return;}"
                 + "    if(!bar){"
                 + "      bar=document.createElement('div');"
@@ -1554,7 +1583,7 @@ public final class JarvisSessionStore {
                 + "      bar.style.cssText='position:fixed;right:12px;bottom:84px;z-index:2147483646;display:flex;align-items:center;gap:6px;padding:6px 10px;border-radius:999px;font-size:12.5px;font-weight:600;font-family:system-ui,sans-serif;user-select:none;transition:background .2s,color .2s;';"
                 + "      var btn=document.createElement('span');"
                 + "      btn.id='__muse_chat_upload_btn';"
-                + "      btn.textContent='📎 附件';"
+                + "      btn.textContent='📎 添加附件';"
                 + "      btn.style.cssText='cursor:pointer;padding:3px 9px;border-radius:999px;background:#2F7CF6;color:#fff;';"
                 + "      var sendBtn=document.createElement('span');"
                 + "      sendBtn.id='__muse_chat_send_btn';"
@@ -1567,6 +1596,7 @@ public final class JarvisSessionStore {
                 + "      btnNative.style.cssText='cursor:pointer;padding:3px 8px;border-radius:999px;background:rgba(47,124,246,0.16);color:#2F7CF6;font-size:11.5px;';"
                 + "      btnNative.onclick=function(){"
                 + "        if(Date.now()-(bar.__mjDraggedAt||0)<250)return;"
+                + "        closeUploadBar(false);"
                 + "        rescanNow();rememberWebFileInput();"
                 + "        if(postNative('openNativeChatUpload',{}))return;"
                 + "        trace('NATIVE','no openNativeChatUpload bridge');"
@@ -1574,9 +1604,10 @@ public final class JarvisSessionStore {
                 + "      var hide=document.createElement('span');"
                 + "      hide.textContent='✕';"
                 + "      hide.style.cssText='cursor:pointer;padding:2px 4px;opacity:0.65;font-size:12px;';"
-                + "      hide.onclick=function(){state.hiddenChatUi=true;bar.style.display='none';};"
+                + "      hide.onclick=function(){closeUploadBar(true);};"
                 + "      btn.onclick=function(){"
                 + "        if(Date.now()-(bar.__mjDraggedAt||0)<250)return;"
+                + "        closeUploadBar(false);"
                 + "        rescanNow();rememberWebFileInput();"
                 + "        if(postNative('openClientChatUpload',{}))return;"
                 + "        if(clickWebFileInput())return;"
@@ -1589,6 +1620,47 @@ public final class JarvisSessionStore {
                 + "    updateChatUploadButton();"
                 + "  }catch(e){}"
                 + "}"
+                + "window.__museJarvisSetUploadBarOpen=function(open){"
+                + "  try{"
+                + "    syncUploadBarPath();"
+                + "    if(!open){closeUploadBar(true);return 'hidden';}"
+                + "    var canShow=isSystemFilesView()||isChatUploadPage()||!!findWebFileInput();"
+                + "    if(!canShow)return 'not_upload_page';"
+                + "    state.barOpen=true;state.barOpenedAt=Date.now();state.dismissedPendingCount=0;"
+                + "    ensureSystemFilesUploadUi();ensureChatUploadUi();"
+                + "    return isUploadBarVisible()?'shown':'not_upload_page';"
+                + "  }catch(e){return 'err';}"
+                + "};"
+                + "window.__museJarvisToggleUploadBar=function(){"
+                + "  return window.__museJarvisSetUploadBarOpen(!isUploadBarVisible());"
+                + "};"
+                + "try{"
+                + "  document.addEventListener('pointerdown',function(ev){"
+                + "    try{"
+                + "      if(!state.barOpen||pendingChatAttachments.length>0)return;"
+                + "      if(Date.now()-(state.barOpenedAt||0)<250)return;"
+                + "      var t=ev&&ev.target;"
+                + "      var b1=document.getElementById('__muse_sysfiles_upload_bar');"
+                + "      var b2=document.getElementById('__muse_chat_upload_bar');"
+                + "      if((b1&&b1.contains(t))||(b2&&b2.contains(t)))return;"
+                + "      if((b1&&Date.now()-(b1.__mjDraggedAt||0)<250)||(b2&&Date.now()-(b2.__mjDraggedAt||0)<250))return;"
+                + "      closeUploadBar(false);"
+                + "    }catch(e){}"
+                + "  },true);"
+                + "  document.addEventListener('keydown',function(ev){"
+                + "    try{if(ev&&ev.key==='Escape'&&state.barOpen&&pendingChatAttachments.length===0)closeUploadBar(false);}catch(e){}"
+                + "  });"
+                + "  window.addEventListener('dragenter',function(ev){"
+                + "    try{"
+                + "      if(state.barOpen)return;"
+                + "      var ts=ev&&ev.dataTransfer&&ev.dataTransfer.types;"
+                + "      if(ts&&Array.prototype.indexOf.call(ts,'Files')>=0){window.__museJarvisSetUploadBarOpen(true);}"
+                + "    }catch(e){}"
+                + "  });"
+                + "  window.addEventListener('drop',function(){"
+                + "    try{if(state.barOpen&&pendingChatAttachments.length===0)setTimeout(function(){if(state.barOpen&&pendingChatAttachments.length===0)closeUploadBar(false);},400);}catch(e){}"
+                + "  },true);"
+                + "}catch(e){}"
                 + "var lastPollAt=0;"
                 + "function rescanNow(force){"
                 + "  if(!force&&document.hidden)return !!state.base;"

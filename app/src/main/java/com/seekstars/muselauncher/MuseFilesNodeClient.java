@@ -89,10 +89,18 @@ public final class MuseFilesNodeClient {
         public final String userAgent;
         public final String rawProxy;
         public final String acceptLanguage;
+        public final String deviceModel;
 
         public EndpointConfig(long accountId, String accountName, String clientId,
                               String edgeBaseUrl, String vmId, String jwt, String notaryToken,
                               String userAgent, String rawProxy, String acceptLanguage) {
+            this(accountId, accountName, clientId, edgeBaseUrl, vmId, jwt, notaryToken,
+                    userAgent, rawProxy, acceptLanguage, "");
+        }
+
+        public EndpointConfig(long accountId, String accountName, String clientId,
+                              String edgeBaseUrl, String vmId, String jwt, String notaryToken,
+                              String userAgent, String rawProxy, String acceptLanguage, String deviceModel) {
             this.accountId = accountId;
             this.accountName = accountName == null ? "" : accountName;
             this.clientId = clientId == null ? "" : clientId;
@@ -103,6 +111,7 @@ public final class MuseFilesNodeClient {
             this.userAgent = (userAgent == null || userAgent.trim().isEmpty()) ? JarvisFsClient.DEFAULT_USER_AGENT : userAgent.trim();
             this.rawProxy = rawProxy == null ? "" : rawProxy.trim();
             this.acceptLanguage = acceptLanguage == null ? "" : acceptLanguage.trim();
+            this.deviceModel = deviceModel == null ? "" : deviceModel.trim();
         }
     }
 
@@ -183,9 +192,25 @@ public final class MuseFilesNodeClient {
 
         public static JSONObject buildRegisterCapabilitiesPayload(String clientId, String displayName,
                                                                   String platform, String version, String workspaceHome) {
+            return buildRegisterCapabilitiesPayload(clientId, displayName, platform, version, workspaceHome, false, Collections.emptyList());
+        }
+
+        public static JSONObject buildRegisterCapabilitiesPayload(String clientId, String displayName,
+                                                                  String platform, String version, String workspaceHome,
+                                                                  boolean allowlistOnly, List<String> allowedFolders) {
+            return buildRegisterCapabilitiesPayload(clientId, displayName, platform, version, workspaceHome,
+                    allowlistOnly, allowedFolders, "");
+        }
+
+        public static JSONObject buildRegisterCapabilitiesPayload(String clientId, String displayName,
+                                                                  String platform, String version, String workspaceHome,
+                                                                  boolean allowlistOnly, List<String> allowedFolders,
+                                                                  String deviceModel) {
             JSONObject root = new JSONObject();
             try {
-                String model = (Build.MODEL != null && !Build.MODEL.trim().isEmpty()) ? Build.MODEL.trim() : "Android";
+                String model = (deviceModel != null && !deviceModel.trim().isEmpty())
+                        ? deviceModel.trim()
+                        : ((Build.MODEL != null && !Build.MODEL.trim().isEmpty()) ? Build.MODEL.trim() : "Android");
                 root.put("client_id", clientId);
                 root.put("platform", platform != null && !platform.isEmpty() ? platform : PLATFORM_ANDROID);
                 root.put("display_name", (displayName == null || displayName.trim().isEmpty()) ? ("Android (" + model + ")") : displayName.trim());
@@ -201,7 +226,7 @@ public final class MuseFilesNodeClient {
 
                 JSONObject caps = new JSONObject();
                 caps.put("data_sources", new JSONObject());
-                caps.put("device_commands", LocalFilesCommandEngine.buildOfficialDeviceCommandsJson(workspaceHome));
+                caps.put("device_commands", LocalFilesCommandEngine.buildOfficialDeviceCommandsJson(workspaceHome, allowlistOnly, allowedFolders));
                 caps.put("hatch_app_commands", new JSONObject());
                 root.put("capabilities", caps);
             } catch (Exception ignored) {
@@ -488,6 +513,10 @@ public final class MuseFilesNodeClient {
     private volatile long activeSubscribeStreamId = 0L;
     private volatile long activeAccountId = -1L;
     private volatile String activeProxy = "";
+    private volatile EndpointConfig activeEndpoint;
+    private final Object reregisterLock = new Object();
+    private volatile boolean pendingReregister = false;
+    private volatile boolean reregisterRunning = false;
 
     public MuseFilesNodeClient(LocalFilesPolicy.ConfigSupplier configSupplier, LocalFilesCommandEngine engine) {
         this.configSupplier = configSupplier;
@@ -543,6 +572,7 @@ public final class MuseFilesNodeClient {
                 final int myGen = generation.incrementAndGet();
                 activeAccountId = ep.accountId;
                 activeProxy = ep.rawProxy;
+                activeEndpoint = ep;
                 state = ConnectionState.CONNECTING;
                 statusMessage = "正在连接 Muse VM…";
                 notifyState = state;
@@ -572,6 +602,8 @@ public final class MuseFilesNodeClient {
         revokeTaskGrant();
         activeAccountId = -1L;
         activeProxy = "";
+        activeEndpoint = null;
+        pendingReregister = false;
         NativeNoiseClient n = activeNoise;
         long sid = activeSubscribeStreamId;
         activeNoise = null;
@@ -601,6 +633,82 @@ public final class MuseFilesNodeClient {
         registeredCommandCount = 0;
         state = ConnectionState.STOPPED;
         statusMessage = "已停止本地文件节点";
+    }
+
+    /** 在已在线连接上串行重推 capabilities（CONNECTING/RECONNECTING 期间自动暂存待注册后补发，消除乱序与漏推）。 */
+    public void reregisterCapabilitiesAsync() {
+        reregisterCapabilitiesAsync(0L);
+    }
+
+    public void reregisterCapabilitiesAsync(long staggerDelayMs) {
+        synchronized (lifecycleLock) {
+            if (invokeExec.isShutdown()) return;
+            if (state == ConnectionState.CONNECTING || state == ConnectionState.RECONNECTING) {
+                pendingReregister = true;
+                return;
+            }
+            if (state != ConnectionState.REGISTERED || activeNoise == null || activeEndpoint == null) {
+                return;
+            }
+            pendingReregister = true;
+            if (reregisterRunning) return;
+            reregisterRunning = true;
+        }
+        try {
+            invokeExec.execute(() -> {
+                try {
+                    if (staggerDelayMs > 0L) {
+                        try { Thread.sleep(staggerDelayMs); } catch (InterruptedException ie) { return; }
+                    }
+                    while (true) {
+                        final NativeNoiseClient noise;
+                        final EndpointConfig ep;
+                        final int myGen;
+                        synchronized (lifecycleLock) {
+                            if (!pendingReregister || state != ConnectionState.REGISTERED
+                                    || activeNoise == null || activeEndpoint == null || invokeExec.isShutdown()) {
+                                reregisterRunning = false;
+                                return;
+                            }
+                            pendingReregister = false;
+                            noise = activeNoise;
+                            ep = activeEndpoint;
+                            myGen = generation.get();
+                        }
+                        synchronized (reregisterLock) {
+                            if (generation.get() != myGen) continue;
+                            try {
+                                String model = !ep.deviceModel.isEmpty()
+                                        ? ep.deviceModel
+                                        : ((Build.MODEL != null && !Build.MODEL.trim().isEmpty()) ? Build.MODEL.trim() : "Android");
+                                LocalFilesPolicy.Config regCfg = configSupplier.get().copy();
+                                JSONObject regPayload = Protocol.buildRegisterCapabilitiesPayload(
+                                        ep.clientId,
+                                        "Android (" + model + ")",
+                                        PLATFORM_ANDROID,
+                                        CLIENT_VERSION,
+                                        engine.getPolicy().getWorkspaceHome(),
+                                        regCfg.scopeMode == LocalFilesPolicy.ScopeMode.ALLOWLIST_ONLY,
+                                        regCfg.allowedFolders,
+                                        model);
+                                noise.requestOnOpen(
+                                        "POST", PATH_REGISTER_CAPABILITIES, "application/json",
+                                        regPayload.toString().getBytes(StandardCharsets.UTF_8), false);
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    }
+                } finally {
+                    synchronized (lifecycleLock) {
+                        reregisterRunning = false;
+                    }
+                }
+            });
+        } catch (Throwable ignored) {
+            synchronized (lifecycleLock) {
+                reregisterRunning = false;
+            }
+        }
     }
 
     /** Activity 销毁时彻底关闭节点并回收 invokeExec 线程池。 */
@@ -641,6 +749,7 @@ public final class MuseFilesNodeClient {
                     synchronized (lifecycleLock) {
                         if (generation.get() != myGen) return;
                         activeProxy = refreshed.rawProxy;
+                        activeEndpoint = refreshed;
                     }
                     ep = refreshed;
                 }
@@ -655,6 +764,12 @@ public final class MuseFilesNodeClient {
                 backoffSec = outcome.code == 1 ? 2 : Math.min(30, backoffSec * 2);
                 String reasonText = (outcome.detail == null || outcome.detail.isEmpty()) ? "连接已断开" : outcome.detail;
                 setStateIfCurrent(myGen, ConnectionState.RECONNECTING, reasonText + "，" + backoffSec + "s 后自动重连…");
+            } catch (NativeNoiseClient.InvalidProxyConfigException ipce) {
+                if (generation.get() != myGen) return;
+                // 永久性非法代理配置不再无限重试，彻底避免周期性拖垮全局 SingBoxBridge
+                finishTerminalIfCurrent(myGen, ConnectionState.FAILED,
+                        ipce.getMessage() == null ? "代理配置无效，已停止自动重连" : ipce.getMessage());
+                return;
             } catch (Throwable t) {
                 if (generation.get() != myGen) return;
                 backoffSec = Math.min(30, backoffSec * 2);
@@ -740,17 +855,31 @@ public final class MuseFilesNodeClient {
                 activeSubscribeStreamId = sub.streamId;
             }
 
-            String model = (Build.MODEL != null && !Build.MODEL.trim().isEmpty()) ? Build.MODEL.trim() : "Android";
+            String model = !ep.deviceModel.isEmpty()
+                    ? ep.deviceModel
+                    : ((Build.MODEL != null && !Build.MODEL.trim().isEmpty()) ? Build.MODEL.trim() : "Android");
+            synchronized (lifecycleLock) {
+                if (generation.get() != myGen) return new SessionOutcome(0, null);
+                // 在快照 regCfg 前复位 pendingReregister，确保初次注册期间新到的变更能被后续补推
+                pendingReregister = false;
+            }
+            LocalFilesPolicy.Config regCfg = configSupplier.get().copy();
             JSONObject regPayload = Protocol.buildRegisterCapabilitiesPayload(
                     ep.clientId,
                     "Android (" + model + ")",
                     PLATFORM_ANDROID,
                     CLIENT_VERSION,
-                    engine.getPolicy().getWorkspaceHome());
+                    engine.getPolicy().getWorkspaceHome(),
+                    regCfg.scopeMode == LocalFilesPolicy.ScopeMode.ALLOWLIST_ONLY,
+                    regCfg.allowedFolders,
+                    model);
 
-            NativeNoiseClient.HttpResult regResp = noise.requestOnOpen(
-                    "POST", PATH_REGISTER_CAPABILITIES, "application/json",
-                    regPayload.toString().getBytes(StandardCharsets.UTF_8), false);
+            NativeNoiseClient.HttpResult regResp;
+            synchronized (reregisterLock) {
+                regResp = noise.requestOnOpen(
+                        "POST", PATH_REGISTER_CAPABILITIES, "application/json",
+                        regPayload.toString().getBytes(StandardCharsets.UTF_8), false);
+            }
             if (generation.get() != myGen) return new SessionOutcome(0, null);
             if (!regResp.ok()) {
                 String err = "注册节点失败: "
@@ -760,6 +889,7 @@ public final class MuseFilesNodeClient {
 
             ConnectionState regState = null;
             String regMsg = null;
+            boolean needFlushReregister;
             synchronized (lifecycleLock) {
                 if (generation.get() != myGen) return new SessionOutcome(0, null);
                 registeredCommandCount = LocalFilesCommandEngine.ALL_COMMANDS.size();
@@ -767,8 +897,12 @@ public final class MuseFilesNodeClient {
                 statusMessage = "已注册原生文件节点（" + registeredCommandCount + " 项 files.* 在线 · 代理: " + noise.proxyMode() + "）";
                 regState = state;
                 regMsg = statusMessage;
+                needFlushReregister = pendingReregister;
             }
             notifyStateListeners(regState, regMsg);
+            if (needFlushReregister) {
+                reregisterCapabilitiesAsync(0L);
+            }
 
             while (generation.get() == myGen && !Thread.currentThread().isInterrupted()) {
                 if (streamClosed.await(KEEPALIVE_INTERVAL_MS, TimeUnit.MILLISECONDS)) break;
@@ -800,6 +934,7 @@ public final class MuseFilesNodeClient {
             if (generation.get() != myGen) return;
             activeAccountId = -1L;
             activeProxy = "";
+            activeEndpoint = null;
             registeredCommandCount = 0;
             state = terminalState;
             statusMessage = msg == null ? "" : msg;
@@ -852,7 +987,8 @@ public final class MuseFilesNodeClient {
                 } else {
                     LocalFilesPolicy.ApprovalRequest req = new LocalFilesPolicy.ApprovalRequest(
                             inv.invokeId, inv.command, engine.describeAction(inv.command, inv.args),
-                            inv.args.toString(), "files.delete".equals(inv.command));
+                            inv.args.toString(), "files.delete".equals(inv.command),
+                            ep.accountId, ep.accountName);
                     long waitMs = Math.max(15_000L, Math.min(95_000L, inv.serverTimeoutMs - 5_000L));
                     LocalFilesPolicy.ApprovalDecision dec = handler.requestApproval(req, waitMs);
                     // 审批返回后复验 generation，杜绝切号/断连后旧审批放行
@@ -880,7 +1016,8 @@ public final class MuseFilesNodeClient {
         long cost = Math.max(0L, System.currentTimeMillis() - t0);
         recordAudit(new LocalFilesPolicy.AuditEntry(
                 System.currentTimeMillis(), inv.command, targetPath, res.ok,
-                res.ok ? res.summary : (res.errorCode + ": " + res.errorMessage), cost));
+                res.ok ? res.summary : (res.errorCode + ": " + res.errorMessage), cost,
+                ep.accountId, ep.accountName));
         deliverResult(noise, ep.clientId, inv, res, myGen);
     }
 

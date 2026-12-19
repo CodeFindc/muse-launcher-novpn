@@ -67,15 +67,34 @@ public final class NativeNoiseClient {
         }
     }
 
+    /** 永久性代理配置非法异常（非瞬时网络波动，节点监督器遇到后不再无限重试，防止拖垮全局桥接）。 */
+    public static final class InvalidProxyConfigException extends IOException {
+        public InvalidProxyConfigException(String message) {
+            super(message);
+        }
+    }
+
     private static final long ASSEMBLY_TTL_MS = 60_000L;
     private static final int MAX_ASSEMBLIES = 64;
-    /** 共享基础 OkHttpClient（复用 Dispatcher 线程池，避免每次 Noise 请求新建并销毁整个线程池） */
-    private static final OkHttpClient SHARED_HTTP_BASE = new OkHttpClient.Builder()
-            .connectTimeout(25, TimeUnit.SECONDS)
-            .readTimeout(0, TimeUnit.SECONDS)
-            .writeTimeout(0, TimeUnit.SECONDS)
-            .pingInterval(25, TimeUnit.SECONDS)
-            .build();
+    /** 共享基础 OkHttpClient（高并发 Dispatcher 防止多账号长连 Noise WebSocket 占满默认 5/host 槽位导致死锁饿死） */
+    private static final OkHttpClient SHARED_HTTP_BASE = buildSharedBaseClient();
+
+    private static OkHttpClient buildSharedBaseClient() {
+        okhttp3.Dispatcher dispatcher = new okhttp3.Dispatcher();
+        dispatcher.setMaxRequests(128);
+        dispatcher.setMaxRequestsPerHost(64);
+        return new OkHttpClient.Builder()
+                .dispatcher(dispatcher)
+                .connectTimeout(25, TimeUnit.SECONDS)
+                .readTimeout(0, TimeUnit.SECONDS)
+                .writeTimeout(0, TimeUnit.SECONDS)
+                .pingInterval(25, TimeUnit.SECONDS)
+                .build();
+    }
+
+    static int sharedMaxRequestsPerHostForTests() {
+        return SHARED_HTTP_BASE.dispatcher().getMaxRequestsPerHost();
+    }
 
     public static final class HttpResult {
         public int status;
@@ -237,20 +256,25 @@ public final class NativeNoiseClient {
             return SHARED_HTTP_BASE;
         }
 
-        String effective = ProxyHelper.resolveEffectiveProxy(rawProxy);
+        ProxyHelper.ResolveResult resolved = ProxyHelper.resolveEffectiveProxyDetailed(rawProxy);
+        String effective = resolved.effectiveProxy;
         if (effective == null || effective.isEmpty()) {
             proxyMode = "unavailable";
-            throw new IOException("账号代理不可用，已阻止直连以防泄露真实 IP");
+            if (resolved.permanentConfigError) {
+                throw new InvalidProxyConfigException("桥接代理 URI 配置无效：" + resolved.error);
+            }
+            throw new IOException("账号代理不可用，已阻止直连以防泄露真实 IP"
+                    + (resolved.error.isEmpty() ? "" : (" (" + resolved.error + ")")));
         }
         MediaDownloadHelper.ProxySpec spec = MediaDownloadHelper.parseProxy(effective);
         if (spec == null) {
             proxyMode = "invalid";
-            throw new IOException("账号代理地址无效，已阻止直连");
+            throw new InvalidProxyConfigException("账号代理地址无效，已阻止直连");
         }
 
         proxyMode = spec.type == Proxy.Type.SOCKS ? "socks" : "http";
         Proxy proxy = new Proxy(spec.type, InetSocketAddress.createUnresolved(spec.host, spec.port));
-        // 从共享基础客户端派生：复用 Dispatcher 线程池，仅覆盖独立 proxy / connectionPool，避免多代理串池
+        // 从共享基础客户端派生：复用高并发 Dispatcher 线程池，仅覆盖独立 proxy / connectionPool，避免多代理串池
         OkHttpClient.Builder builder = SHARED_HTTP_BASE.newBuilder()
                 .connectionPool(new okhttp3.ConnectionPool(2, 60, TimeUnit.SECONDS))
                 .proxy(proxy);
@@ -265,7 +289,21 @@ public final class NativeNoiseClient {
                             .build();
                 });
             } else if (spec.type == Proxy.Type.SOCKS) {
-                ProxyAuthenticatorRegistry.register(spec.host, spec.port, spec.user, spec.pass);
+                // 注意：OkHttp 4.12 RealWebSocket.connect() 会把 EventListener 重置为 EventListener.NONE，
+                // 但会完整保留应用拦截器且与 ConnectInterceptor/Socket.connect() 同线程同步执行；
+                // 故在应用拦截器 try/finally 中绑定线程级 SOCKS5 凭据，支持同网关多账号并发零串号。
+                final String sHost = spec.host;
+                final int sPort = spec.port;
+                final String sUser = spec.user;
+                final String sPass = spec.pass == null ? "" : spec.pass;
+                builder.addInterceptor(chain -> {
+                    ProxyAuthenticatorRegistry.setThreadCredential(sHost, sPort, sUser, sPass);
+                    try {
+                        return chain.proceed(chain.request());
+                    } finally {
+                        ProxyAuthenticatorRegistry.clearThreadCredential();
+                    }
+                });
             }
         }
         return builder.build();

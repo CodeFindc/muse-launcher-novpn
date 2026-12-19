@@ -78,13 +78,22 @@ public final class LocalFilesPolicy {
         public final String actionSummary;
         public final String detail;
         public final boolean destructive;
+        public final long accountId;
+        public final String accountName;
 
         public ApprovalRequest(String invokeId, String command, String actionSummary, String detail, boolean destructive) {
+            this(invokeId, command, actionSummary, detail, destructive, 0L, "");
+        }
+
+        public ApprovalRequest(String invokeId, String command, String actionSummary, String detail,
+                               boolean destructive, long accountId, String accountName) {
             this.invokeId = invokeId;
             this.command = command;
             this.actionSummary = actionSummary;
             this.detail = detail;
             this.destructive = destructive;
+            this.accountId = accountId;
+            this.accountName = accountName == null ? "" : accountName;
         }
     }
 
@@ -95,14 +104,23 @@ public final class LocalFilesPolicy {
         public final boolean ok;
         public final String summary;
         public final long durationMs;
+        public final long accountId;
+        public final String accountName;
 
         public AuditEntry(long timestampMs, String command, String targetPath, boolean ok, String summary, long durationMs) {
+            this(timestampMs, command, targetPath, ok, summary, durationMs, 0L, "");
+        }
+
+        public AuditEntry(long timestampMs, String command, String targetPath, boolean ok, String summary,
+                          long durationMs, long accountId, String accountName) {
             this.timestampMs = timestampMs;
             this.command = command;
             this.targetPath = targetPath;
             this.ok = ok;
             this.summary = summary;
             this.durationMs = durationMs;
+            this.accountId = accountId;
+            this.accountName = accountName == null ? "" : accountName;
         }
     }
 
@@ -481,32 +499,53 @@ public final class LocalFilesPolicy {
 
         Config cfg = configSupplier.get().copy();
         if (cfg.scopeMode == ScopeMode.ALLOWLIST_ONLY) {
-            boolean ok = false;
+            List<String> validAllowed = new ArrayList<>();
             for (String allowed : cfg.allowedFolders) {
-                String norm = normalizeCanonicalString(allowed);
-                if (!norm.isEmpty() && isWithin(canonical, norm)) {
-                    ok = true;
-                    break;
+                String norm = normalizeCanonicalString(expandHomeIfNeeded(allowed));
+                if (!norm.isEmpty()) {
+                    if (isWithin(canonical, norm)) {
+                        return PathValidation.valid(target, canonical);
+                    }
+                    if (!validAllowed.contains(norm)) validAllowed.add(norm);
                 }
             }
-            if (!ok) {
-                return PathValidation.fail("permission_denied", "That path is outside the user's allowed folders in Muse.");
+            if (validAllowed.isEmpty()) {
+                return PathValidation.fail("permission_denied",
+                        "No folders are currently allowed in Muse allowlist mode. Add at least one allowed folder in Muse Local Files settings.");
             }
-            return PathValidation.valid(target, canonical);
+            return PathValidation.fail("permission_denied",
+                    "That path is outside the user's allowed folders in Muse. Allowed folders: " + formatFolderList(validAllowed));
         }
 
         // 默认 WORKSPACE_WITH_DENYLIST：放行 workspaceHome 以及用户额外添加的授权目录
         if (isWithin(canonical, workspaceHome)) {
             return PathValidation.valid(target, canonical);
         }
+        List<String> extraAllowed = new ArrayList<>();
         for (String allowed : cfg.allowedFolders) {
-            String norm = normalizeCanonicalString(allowed);
-            if (!norm.isEmpty() && isWithin(canonical, norm)) {
-                return PathValidation.valid(target, canonical);
+            String norm = normalizeCanonicalString(expandHomeIfNeeded(allowed));
+            if (!norm.isEmpty()) {
+                if (isWithin(canonical, norm)) {
+                    return PathValidation.valid(target, canonical);
+                }
+                if (!extraAllowed.contains(norm)) extraAllowed.add(norm);
             }
         }
+        String extraHint = extraAllowed.isEmpty() ? "" : (" Allowed folders: " + formatFolderList(extraAllowed));
         return PathValidation.fail("permission_denied",
-                "That path is outside the Muse workspace (" + workspaceHome + ") and user-allowed folders.");
+                "That path is outside the Muse workspace (" + workspaceHome + ") and user-allowed folders." + extraHint);
+    }
+
+    private static String formatFolderList(List<String> dirs) {
+        if (dirs == null || dirs.isEmpty()) return "";
+        int limit = Math.min(dirs.size(), 8);
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < limit; i++) {
+            if (i > 0) sb.append(", ");
+            sb.append(dirs.get(i));
+        }
+        if (dirs.size() > limit) sb.append(" (+").append(dirs.size() - limit).append(" more)");
+        return sb.toString();
     }
 
     public String[] checkDenylistOnly(String canonical) {

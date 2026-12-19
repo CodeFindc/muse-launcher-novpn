@@ -194,14 +194,31 @@ public class ProxyHelper {
      * - 标准 http/https/socks5 原样归一化返回；
      * - 空串或桥接不可用返回空串。
      */
+    public static final class ResolveResult {
+        public final String effectiveProxy;
+        public final String error;
+        public final boolean permanentConfigError;
+
+        public ResolveResult(String effectiveProxy, String error, boolean permanentConfigError) {
+            this.effectiveProxy = effectiveProxy == null ? "" : effectiveProxy;
+            this.error = error == null ? "" : error;
+            this.permanentConfigError = permanentConfigError;
+        }
+    }
+
     public static String resolveEffectiveProxy(String rawProxy) {
-        if (rawProxy == null || rawProxy.trim().isEmpty()) return "";
+        return resolveEffectiveProxyDetailed(rawProxy).effectiveProxy;
+    }
+
+    /** 原子解析账号代理（返回不可变 ResolveResult，避免并发多账号读取 SingBoxBridge 静态错误字段产生竞态）。 */
+    public static ResolveResult resolveEffectiveProxyDetailed(String rawProxy) {
+        if (rawProxy == null || rawProxy.trim().isEmpty()) return new ResolveResult("", "", false);
         String target = normalize(rawProxy.trim());
         if (ProxyUriParser.isBridgeProtocol(target)) {
-            String local = SingBoxBridge.ensureStarted(target);
-            return local != null ? local : "";
+            SingBoxBridge.StartResult sr = SingBoxBridge.ensureStartedDetailed(target);
+            return new ResolveResult(sr.localProxyUrl != null ? sr.localProxyUrl : "", sr.error, sr.permanentConfigError);
         }
-        return target;
+        return new ResolveResult(target, "", false);
     }
 
     /** 判断代理是否支持 SOCKS5 UDP Associate（sing-box mixed 入站或显式 socks5 代理），可供本地 TURN 转发 WebRTC UDP。 */

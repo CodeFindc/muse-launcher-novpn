@@ -205,12 +205,55 @@ public final class LocalFilesCommandEngine {
 
     /** 构造与 Muse_6.20.0.0-Windows 完全一致的 capabilities.device_commands 注册 JSON（整数 NodeArgType）。 */
     public static JSONObject buildOfficialDeviceCommandsJson(String workspaceHome) {
+        return buildOfficialDeviceCommandsJson(workspaceHome, false, Collections.emptyList());
+    }
+
+    public static JSONObject buildOfficialDeviceCommandsJson(String workspaceHome, boolean allowlistOnly, List<String> allowedFolders) {
         String home = (workspaceHome == null || workspaceHome.isEmpty()) ? "/workspace" : workspaceHome;
+        List<String> allCleanAllowed = new ArrayList<>();
+        if (allowedFolders != null) {
+            for (String f : allowedFolders) {
+                if (f != null && !f.trim().isEmpty()) {
+                    String norm = f.trim();
+                    if ("~".equals(norm)) {
+                        norm = home;
+                    } else if (norm.startsWith("~/")) {
+                        norm = home + "/" + norm.substring(2);
+                    }
+                    while (norm.length() > 1 && norm.endsWith("/")) norm = norm.substring(0, norm.length() - 1);
+                    if (!allCleanAllowed.contains(norm)) allCleanAllowed.add(norm);
+                }
+            }
+        }
+        int shown = Math.min(allCleanAllowed.size(), 8);
+        StringBuilder joinedSb = new StringBuilder();
+        for (int i = 0; i < shown; i++) {
+            if (i > 0) joinedSb.append(", ");
+            joinedSb.append(allCleanAllowed.get(i));
+        }
+        if (allCleanAllowed.size() > shown) {
+            joinedSb.append(" (+").append(allCleanAllowed.size() - shown).append(" more)");
+        }
+        String joinedAllowed = joinedSb.toString();
+        String primaryRoot = allowlistOnly
+                ? (!allCleanAllowed.isEmpty() ? allCleanAllowed.get(0) : "<allowed-folder>")
+                : home;
+        String scopeHint;
+        if (allowlistOnly) {
+            scopeHint = !allCleanAllowed.isEmpty()
+                    ? ("Allowlist mode is active; ONLY paths inside these allowed folders are accessible: " + joinedAllowed
+                        + ". Start from " + allCleanAllowed.get(0) + " (do not use ~ unless it is inside an allowed folder).")
+                    : "Allowlist mode is active, but no allowed folders are configured yet. Ask the user to add an allowed folder in Muse Local Files settings.";
+        } else {
+            scopeHint = !allCleanAllowed.isEmpty()
+                    ? ("~ is the workspace folder (" + home + "). Additional allowed folders: " + joinedAllowed + ".")
+                    : ("~ is the workspace folder (" + home + ").");
+        }
         JSONObject cmds = new JSONObject();
         try {
             cmds.put("files.list", makeCmd(
-                    "List one folder on this Android device. ~ resolves to the isolated workspace (" + home + "). Returns {path, sort, offset, total_count, match_count, scanned_count, truncated, partial, partial_reason?, permission_denied?, next_offset?, entries:[{name, path, size_bytes, modified_at, is_directory}]}.",
-                    new Object[][]{{"path", 1, "Absolute folder path on this device. ~ is the workspace folder (" + home + ")."}},
+                    "List one folder on this Android device. " + scopeHint + " Returns {path, sort, offset, total_count, match_count, scanned_count, truncated, partial, partial_reason?, permission_denied?, next_offset?, entries:[{name, path, size_bytes, modified_at, is_directory}]}.",
+                    new Object[][]{{"path", 1, "Absolute folder path on this device, such as " + primaryRoot + ". " + scopeHint}},
                     new Object[][]{
                             {"sort", 1, "size_desc (default), size_asc, modified_desc, modified_asc, or name."},
                             {"limit", 2, "Entries to return (default 20, max 200)."},
@@ -218,8 +261,8 @@ public final class LocalFilesCommandEngine {
                     }));
 
             cmds.put("files.search", makeCmd(
-                    "Find or list files and folders on this Android device (~ = " + home + "). Scans stop at 100000 entries or 6 seconds and keep the best 1000 matches. Returns {path, query, recursive, sort, offset, next_offset?, total_count, match_count, scanned_count, truncated, partial, entries:[...]}.",
-                    new Object[][]{{"path", 1, "Absolute folder on this device; ~ is " + home + "."}},
+                    "Find or list files and folders on this Android device. " + scopeHint + " Scans stop at 100000 entries or 6 seconds and keep the best 1000 matches. Returns {path, query, recursive, sort, offset, next_offset?, total_count, match_count, scanned_count, truncated, partial, entries:[...]}.",
+                    new Object[][]{{"path", 1, "Absolute folder on this device, such as " + primaryRoot + ". " + scopeHint}},
                     new Object[][]{
                             {"query", 1, "Case-insensitive name substring, or whole-name glob with * and ?."},
                             {"recursive", 4, "Search subfolders (default true)."},
@@ -235,76 +278,76 @@ public final class LocalFilesCommandEngine {
                     }));
 
             cmds.put("files.read", makeCmd(
-                    "Read UTF-8 or UTF-16 text from a file on this device (~ = " + home + "). PNG, JPEG, GIF and WebP images up to 3 MB come back as attached files. Returns {ok, path, content, start_line, line_count, total_lines, truncated, next_offset?, truncated_reason?, upload_hint?, eof, size_bytes}.",
-                    new Object[][]{{"path", 1, "Absolute file path (~ = " + home + ")."}},
+                    "Read UTF-8 or UTF-16 text from a file on this device. " + scopeHint + " PNG, JPEG, GIF and WebP images up to 3 MB come back as attached files. Returns {ok, path, content, start_line, line_count, total_lines, truncated, next_offset?, truncated_reason?, upload_hint?, eof, size_bytes}.",
+                    new Object[][]{{"path", 1, "Absolute file path on this device. " + scopeHint}},
                     new Object[][]{
                             {"offset", 2, "1-indexed line to start from (default 1; start_line accepted)."},
                             {"limit", 2, "Most lines to return (default 2000)."}
                     }));
 
             cmds.put("files.write", makeCmd(
-                    "Create or overwrite a file on this device (~ = " + home + "). Pass exactly one of content (UTF-8 up to 10 MB) or vm_path (file on connected VM up to 50 MB). Parent folder must exist. Returns {ok, path, bytes_written}.",
-                    new Object[][]{{"path", 1, "Absolute file path to write (~ = " + home + ")."}},
+                    "Create or overwrite a file on this device. " + scopeHint + " Pass exactly one of content (UTF-8 up to 10 MB) or vm_path (file on connected VM up to 50 MB). Parent folder must exist. Returns {ok, path, bytes_written}.",
+                    new Object[][]{{"path", 1, "Absolute file path to write, such as " + primaryRoot + "/notes.txt. " + scopeHint}},
                     new Object[][]{
                             {"content", 1, "Full new UTF-8 contents of the file."},
                             {"vm_path", 1, "Path of a regular file on the connected VM, relative to VM home."}
                     }));
 
             cmds.put("files.edit", makeCmd(
-                    "Replace exactly one text snippet in an existing text file in place (~ = " + home + "). Returns {ok, path, bytes_written, replacements}.",
+                    "Replace exactly one text snippet in an existing text file in place. " + scopeHint + " Returns {ok, path, bytes_written, replacements}.",
                     new Object[][]{
-                            {"path", 1, "Absolute path of the existing file to edit."},
+                            {"path", 1, "Absolute path of the existing file to edit. " + scopeHint},
                             {"old_text", 1, "Exact text to find (must match once)."},
                             {"new_text", 1, "Replacement text."}
                     },
                     new Object[0][]));
 
             cmds.put("files.mkdir", makeCmd(
-                    "Create a folder on this device (~ = " + home + "). Returns {ok, path}.",
-                    new Object[][]{{"path", 1, "Absolute folder path to create."}},
+                    "Create a folder on this device. " + scopeHint + " Returns {ok, path}.",
+                    new Object[][]{{"path", 1, "Absolute folder path to create. " + scopeHint}},
                     new Object[][]{{"create_intermediates", 4, "Create missing parent folders (default false)."}}));
 
             cmds.put("files.rename", makeCmd(
-                    "Move or rename a file or folder on this device (~ = " + home + "). Destination must not exist. Returns {ok, from_path, to_path}.",
+                    "Move or rename a file or folder on this device. " + scopeHint + " Destination must not exist. Returns {ok, from_path, to_path}.",
                     new Object[][]{
-                            {"from_path", 1, "Source absolute path."},
-                            {"to_path", 1, "Destination absolute path."}
+                            {"from_path", 1, "Source absolute path. " + scopeHint},
+                            {"to_path", 1, "Destination absolute path. " + scopeHint}
                     },
                     new Object[0][]));
 
             cmds.put("files.copy", makeCmd(
-                    "Copy a file or folder byte for byte (~ = " + home + "). Destination must not exist. Returns {ok, from_path, to_path}.",
+                    "Copy a file or folder byte for byte. " + scopeHint + " Destination must not exist. Returns {ok, from_path, to_path}.",
                     new Object[][]{
-                            {"from_path", 1, "Source absolute path."},
-                            {"to_path", 1, "Destination absolute path."}
+                            {"from_path", 1, "Source absolute path. " + scopeHint},
+                            {"to_path", 1, "Destination absolute path. " + scopeHint}
                     },
                     new Object[0][]));
 
             cmds.put("files.trash", makeCmd(
-                    "Move files or folders to a recoverable trash folder (~ = " + home + "). files.restore puts an item back. Returns {ok, permanent, requested_count, removed_count, failed_count, results:[...]}.",
-                    new Object[][]{{"paths_json", 1, "JSON array string of 1+ absolute paths, at most 4 KiB."}},
+                    "Move files or folders to a recoverable trash folder. " + scopeHint + " files.restore puts an item back. Returns {ok, permanent, requested_count, removed_count, failed_count, results:[...]}.",
+                    new Object[][]{{"paths_json", 1, "JSON array string of 1+ absolute paths, at most 4 KiB. " + scopeHint}},
                     new Object[0][]));
 
             cmds.put("files.delete", makeCmd(
-                    "Permanently delete files or folders; cannot be undone. Prefer files.trash. Returns {ok, permanent, requested_count, removed_count, failed_count, results:[...]}.",
-                    new Object[][]{{"paths_json", 1, "JSON array string of 1+ absolute paths, at most 4 KiB."}},
+                    "Permanently delete files or folders; cannot be undone. Prefer files.trash. " + scopeHint + " Returns {ok, permanent, requested_count, removed_count, failed_count, results:[...]}.",
+                    new Object[][]{{"paths_json", 1, "JSON array string of 1+ absolute paths, at most 4 KiB. " + scopeHint}},
                     new Object[0][]));
 
             cmds.put("files.restore", makeCmd(
-                    "Restore an item moved by files.trash since Muse started back to its original path. Returns {ok, path}.",
-                    new Object[][]{{"path", 1, "Original absolute path reported by files.trash."}},
+                    "Restore an item moved by files.trash since Muse started back to its original path. " + scopeHint + " Returns {ok, path}.",
+                    new Object[][]{{"path", 1, "Original absolute path reported by files.trash. " + scopeHint}},
                     new Object[0][]));
 
             cmds.put("files.upload", makeCmd(
-                    "Copy a local regular file (up to 50 MB) to the connected VM. Returns {ok, path, uploaded_path, size_bytes}.",
-                    new Object[][]{{"path", 1, "Absolute path of the file on this device (~ = " + home + ")."}},
+                    "Copy a local regular file (up to 50 MB) to the connected VM. " + scopeHint + " Returns {ok, path, uploaded_path, size_bytes}.",
+                    new Object[][]{{"path", 1, "Absolute path of the file on this device. " + scopeHint}},
                     new Object[0][]));
 
             cmds.put("files.download", makeCmd(
-                    "Save a file from the connected VM (up to 50 MB) to a new path on this device. Never overwrites and refuses executables/APKs. Returns {ok, vm_path, path, size_bytes, quarantined}.",
+                    "Save a file from the connected VM (up to 50 MB) to a new path on this device. Never overwrites and refuses executables/APKs. " + scopeHint + " Returns {ok, vm_path, path, size_bytes, quarantined}.",
                     new Object[][]{
                             {"vm_path", 1, "Path on the VM relative to VM home."},
-                            {"path", 1, "New destination path on this device (~ = " + home + ")."}
+                            {"path", 1, "New destination path on this device, such as " + primaryRoot + "/report.txt. " + scopeHint}
                     },
                     new Object[0][]));
         } catch (Exception ignored) {

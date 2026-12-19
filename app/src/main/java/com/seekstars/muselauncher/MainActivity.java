@@ -564,7 +564,41 @@ public class MainActivity extends AppCompatActivity {
         autoApproveLevel = store.getAutoApproveLevel();
         localFilesNodeController = new LocalFilesNodeController(getApplicationContext());
         localFilesNodeController.attachActivity(this);
-        localFilesNodeController.setAccountSupplier(id -> store != null ? store.findById(id) : null);
+        localFilesNodeController.setAccountSupplier(new LocalFilesNodeController.AccountSupplier() {
+            @Override
+            public Account findAccountById(long id) {
+                return store != null ? store.findById(id) : null;
+            }
+
+            @Override
+            public List<Account> getAllAccounts() {
+                if (store == null) return Collections.emptyList();
+                synchronized (store) {
+                    return new ArrayList<>(store.all());
+                }
+            }
+
+            @Override
+            public String resolveUserAgent(Account acct) {
+                return resolveAccountNativeUserAgent(acct);
+            }
+
+            @Override
+            public String resolveDeviceModel(Account acct) {
+                if (acct != null && store != null && store.isFingerprintIsolationEnabled()) {
+                    try {
+                        String hostGpu = FingerprintProfile.detectHostGpuFamily(
+                                android.os.Build.HARDWARE + " " + android.os.Build.BOARD);
+                        FingerprintProfile fp = FingerprintProfile.resolve(
+                                acct.id, acct.fpSeed, null, acct.fpTimezone, acct.fpLanguage,
+                                true, hostGpu, acct.fpDeviceModel);
+                        if (fp != null && fp.model != null && !fp.model.isEmpty()) return fp.model;
+                    } catch (Throwable ignored) {
+                    }
+                }
+                return "";
+            }
+        });
         bgKeepAliveEnabled = store.isBgKeepAliveEnabled();
         if (bgKeepAliveEnabled) {
             KeepAliveService.start(this, Math.max(1, webViews.size()));
@@ -654,7 +688,7 @@ public class MainActivity extends AppCompatActivity {
         btnRailExpand.setOnClickListener(v -> drawerLayout.openDrawer(drawerContent));
         btnCollapse.setOnClickListener(v -> drawerLayout.closeDrawer(drawerContent));
         if (btnRailQuickUpload != null) {
-            btnRailQuickUpload.setOnClickListener(v -> launchJarvisFileManager(true));
+            btnRailQuickUpload.setOnClickListener(v -> toggleJarvisUploadBar());
             btnRailQuickUpload.setOnLongClickListener(v -> {
                 launchJarvisFileManager(false);
                 return true;
@@ -1303,7 +1337,7 @@ public class MainActivity extends AppCompatActivity {
                             Account latest = store.findById(store.getCurrentId());
                             if (latest != null) ProxyHelper.applyForAccount(latest.id, latest.proxy);
                             if (localFilesNodeController != null) {
-                                localFilesNodeController.onAccountProxyOrSubscriptionChanged(latest);
+                                localFilesNodeController.syncAllAccountProxiesIfChanged(latest);
                             }
                         });
             });
@@ -2168,9 +2202,11 @@ public class MainActivity extends AppCompatActivity {
                 WebResourceResponse handoffResp = tryServeVirtualHandoffMedia(request);
                 if (handoffResp != null) return handoffResp;
                 if (request != null && request.getUrl() != null) {
-                    JarvisSessionStore.captureFromNativeRequest(
+                    boolean captured = JarvisSessionStore.captureFromNativeRequest(
                             captureAppCtx, captureAccountId, request.getUrl().toString(), request.getRequestHeaders());
-                    notifyLocalFilesNodeCredentialsCaptured(captureAccountId);
+                    if (captured) {
+                        notifyLocalFilesNodeCredentialsCaptured(captureAccountId);
+                    }
                 }
                 return super.shouldInterceptRequest(view, request);
             }
@@ -2812,43 +2848,34 @@ public class MainActivity extends AppCompatActivity {
 
     // ---------- 附件上传（修复 + 号上传失败） ----------
 
-    /** 拉起 Jarvis 文件管理/快捷上传前，先在当前 WebView 触发一次主动扫描，尽量补齐页面中已存在的凭据。 */
-    /** 原生快捷上传入口：先用网页当前 file input 准备注入目标，再走原生选择器，最终由网页 Noise fs.write 上传。 */
-    private void startWebNoiseUploadPicker() {
+    /** 按需切换当前 muse.ai 页内「添加附件 / ⚡原生」悬浮条；非上传页或未就绪时回退打开文件管理器。 */
+    private void toggleJarvisUploadBar() {
         if (isFinishing() || isDestroyed()) return;
-        if (webInjectFilesInFlight || nativeUploadInFlight) {
-            toast("附件正在上传，请稍候");
-            return;
-        }
-        final long id = store != null ? store.getCurrentId() : -1L;
         final WebView wv = currentWebView;
-        if (id <= 0 || wv == null) {
-            toast("请先打开账号网页");
+        if (wv == null || !MuseUrlHelper.isMusePage(wv.getUrl())) {
+            launchJarvisFileManager(false);
             return;
         }
-        wv.evaluateJavascript(
-                "(function(){try{if(window.__museJarvisRememberWebFileInput)return window.__museJarvisRememberWebFileInput()?'ok':'no_input';return 'no_hook';}catch(e){return 'err';}})();",
-                raw -> {
-                    String r = raw == null ? "" : raw;
-                    if (!r.contains("ok") || r.contains("no_input") || r.contains("no_hook")) {
-                        toast("当前页面没有可用的上传输入框，请打开 System files 或对话页");
-                        return;
-                    }
-                    pendingClientChatAccountId = id;
-                    try {
-                        startActivityForResult(
-                                FileChooserHelper.buildMultiPickerIntent(getString(R.string.chooser_pick_file)),
-                                REQ_CLIENT_CHAT_UPLOAD);
-                    } catch (Exception e) {
-                        pendingClientChatAccountId = -1L;
-                        toast("无法打开文件选择器");
-                    }
-                });
+        try {
+            wv.evaluateJavascript(
+                    "(function(){try{if(window.__museJarvisToggleUploadBar)return window.__museJarvisToggleUploadBar();return 'no_hook';}catch(e){return 'err';}})();",
+                    raw -> {
+                        if (isFinishing() || isDestroyed()) return;
+                        String r = raw == null ? "" : raw.trim();
+                        if ("\"shown\"".equals(r) || "\"hidden\"".equals(r)) {
+                            return;
+                        }
+                        launchJarvisFileManager(false);
+                    });
+        } catch (Throwable ignored) {
+            launchJarvisFileManager(false);
+        }
     }
 
+    /** 拉起 Jarvis 文件管理/快捷上传前，先在当前 WebView 触发一次主动扫描，尽量补齐页面中已存在的凭据。 */
     private void launchJarvisFileManager(boolean autoPickUpload) {
         if (autoPickUpload) {
-            startWebNoiseUploadPicker();
+            toggleJarvisUploadBar();
             return;
         }
         final long currentId = store != null ? store.getCurrentId() : -1L;
@@ -2857,9 +2884,6 @@ public class MainActivity extends AppCompatActivity {
             Intent fmIntent = new Intent(MainActivity.this, FileManagerActivity.class);
             if (currentId > 0) {
                 fmIntent.putExtra(FileManagerActivity.EXTRA_ACCOUNT_ID, currentId);
-            }
-            if (autoPickUpload) {
-                fmIntent.putExtra(FileManagerActivity.EXTRA_AUTO_PICK_UPLOAD, true);
             }
             startActivity(fmIntent);
         };
@@ -3692,9 +3716,10 @@ public class MainActivity extends AppCompatActivity {
                 AvatarStore.evict(changedId);
                 if (fpOrProxyChanged) {
                     rebuildAccountWebView(changedId);
-                    // 仅当被修改的正是当前活跃账号时才重建文件节点，避免编辑无关账号误断活跃连接
-                    if (localFilesNodeController != null && cur != null && cur.id == changedId) {
-                        localFilesNodeController.onAccountProxyOrSubscriptionChanged(cur);
+                    // 多账号并行模式：精确针对被修改的该账号重建其文件节点，不误断其他账号
+                    Account changedAcct = store.findById(changedId);
+                    if (localFilesNodeController != null && changedAcct != null) {
+                        localFilesNodeController.onAccountProxyOrSubscriptionChanged(changedAcct);
                     }
                 }
             }
@@ -3703,17 +3728,16 @@ public class MainActivity extends AppCompatActivity {
                 AvatarStore.evictPool(changedPoolId);
                 if (fpOrProxyChanged) {
                     MergedPoolStore.MergedAccountPool changedPool = mergedPools != null ? mergedPools.getPool(changedPoolId) : null;
-                    boolean affectsCurrent = false;
                     if (changedPool != null && changedPool.memberAccountIds != null) {
                         for (Long mid : changedPool.memberAccountIds) {
                             if (mid != null) {
                                 rebuildAccountWebView(mid);
-                                if (cur != null && cur.id == mid) affectsCurrent = true;
+                                Account member = store.findById(mid);
+                                if (localFilesNodeController != null && member != null) {
+                                    localFilesNodeController.onAccountProxyOrSubscriptionChanged(member);
+                                }
                             }
                         }
-                    }
-                    if (localFilesNodeController != null && affectsCurrent) {
-                        localFilesNodeController.onAccountProxyOrSubscriptionChanged(cur);
                     }
                 }
             }
@@ -3765,7 +3789,8 @@ public class MainActivity extends AppCompatActivity {
             if (isFinishing() || isDestroyed() || inBackground) return;
             if (!ok) {
                 if (localFilesNodeController != null) {
-                    localFilesNodeController.onAccountProxyOrSubscriptionChanged(null);
+                    if (cur != null) localFilesNodeController.disconnectAccount(cur.id, false);
+                    localFilesNodeController.syncAllAccountProxiesIfChanged(cur);
                 }
                 if (curId >= 0 && curId == store.getCurrentId()) {
                     showErrorOverlay("代理启动失败（已拦截直连以防泄露本机 IP）：" + (err != null ? err : ""));
@@ -3773,7 +3798,7 @@ public class MainActivity extends AppCompatActivity {
                 return;
             }
             if (localFilesNodeController != null) {
-                localFilesNodeController.syncAccountProxyIfChanged(cur);
+                localFilesNodeController.syncAllAccountProxiesIfChanged(cur);
             }
             if (currentWebView != null) currentWebView.onResume();
             syncInactiveWebViewsVisibility(currentWebView);
@@ -3980,6 +4005,11 @@ public class MainActivity extends AppCompatActivity {
             activeUpdateCancelFlag = null;
         }
         mainHandler.removeCallbacksAndMessages(null);
+        // 先关闭全部本地文件节点监督线程再停 SingBoxBridge，彻底杜绝停桥瞬间重连竞态拉起残留实例
+        if (localFilesNodeController != null) {
+            localFilesNodeController.shutdown();
+            localFilesNodeController = null;
+        }
         KeepAliveService.stop(this);
         SingBoxBridge.stop();
         if (webContainer != null) webContainer.removeCallbacks(hideSplashRunnable);
@@ -4027,10 +4057,6 @@ public class MainActivity extends AppCompatActivity {
         webInjectWatchdogs.clear();
         AttachmentStagingHelper.wipeAllStagingFiles(getCacheDir());
         HatchNativeChannel.evictIdleConnectionsAsync(true);
-        if (localFilesNodeController != null) {
-            localFilesNodeController.shutdown();
-            localFilesNodeController = null;
-        }
         LocalTurnProxyServer.getInstance().stop();
         bridgeExecutor.shutdownNow();
         uploadStageExecutor.shutdownNow();
@@ -5814,6 +5840,9 @@ public class MainActivity extends AppCompatActivity {
             if (wv == currentWebView) currentWebView = null;
             webLoaded.remove((int) id);
             destroyWebView(wv);
+        }
+        if (localFilesNodeController != null) {
+            localFilesNodeController.onAccountDeleted(id);
         }
         // 同步清理：头像图片文件 + 桌面上残留的快捷方式（置灰失效）
         AvatarStore.clear(this, id);

@@ -28,58 +28,95 @@ import org.json.JSONObject;
 
 import java.io.File;
 import java.text.SimpleDateFormat;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Date;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
- * 安卓端本地文件节点控制器与管理/审批界面（复刻 Muse_6.20.0.0-Windows 原生 files.* 协议）：
- * - 管理当前账号与 Muse VM 的 Noise XX 原生文件节点连接；
+ * 安卓端本地文件节点控制器与管理/审批界面（复刻 Muse_6.20.0.0-Windows 原生 files.* 协议，支持多账号同时在线）：
+ * - 每个账号拥有独立的 MuseFilesNodeClient（独立 Noise XX 隧道、独立 OkHttp/SingBox 代理与独立 5 分钟任务放行），切号不断连；
+ * - 支持单账号独立启停，以及「连接全部就绪账号」「全部断开」批量操作；
  * - 默认作用域为 App 专属隔离工作区 ~ (<filesDir>/muse_workspace/)，可额外挂载外部目录或配置屏蔽目录；
- * - 默认审批策略：读/列/搜索自动放行，写/改/删弹窗确认（支持允许本次 / 本次任务放行 5 分钟 / 拒绝）；
  * - 所有凭据解密与网络操作均在后台线程执行，零主线程阻塞。
  */
 public final class LocalFilesNodeController {
 
     public interface AccountSupplier {
         Account findAccountById(long accountId);
+        default List<Account> getAllAccounts() { return Collections.emptyList(); }
+        default String resolveUserAgent(Account acct) { return JarvisFsClient.DEFAULT_USER_AGENT; }
+        default String resolveDeviceModel(Account acct) { return ""; }
+    }
+
+    private interface PoolStateListener {
+        void onAnyAccountStateChanged(long accountId, MuseFilesNodeClient.ConnectionState state, String message);
+    }
+
+    private static final class AccountSlot {
+        long connectEpoch = 0L;
+        boolean inFlight = false;
+        long inFlightEpoch = 0L;
+        String inFlightProxy = "";
+        boolean manuallyDisconnected = false;
+        long lastAutoConnectAttemptMs = 0L;
+    }
+
+    /** 原子封装审批弹窗的账号归属、取消状态与 Dialog 实例，闭合 mainHandler.post 排队前取消竞态与跨号误关。 */
+    private static final class ActiveApproval {
+        final long accountId;
+        final AtomicBoolean cancelled = new AtomicBoolean(false);
+        volatile AlertDialog dialog;
+
+        ActiveApproval(long accountId) {
+            this.accountId = accountId;
+        }
     }
 
     private static final long AUTO_CONNECT_COOLDOWN_MS = 5_000L;
+    private static final int MAX_AGGREGATED_AUDIT = 500;
 
     private final Context appCtx;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
-    private final ExecutorService bgExec = Executors.newSingleThreadExecutor(r -> {
-        Thread t = new Thread(r, "muse-local-files-ui-bg");
+    private final AtomicInteger bgThreadSeq = new AtomicInteger(1);
+    private final ExecutorService bgExec = Executors.newFixedThreadPool(4, r -> {
+        Thread t = new Thread(r, "muse-local-files-bg-" + bgThreadSeq.getAndIncrement());
         t.setDaemon(true);
         return t;
     });
     private final Semaphore approvalDialogLock = new Semaphore(1, true);
     private final Object configLock = new Object();
     private final Object connectGate = new Object();
+    private final Object auditLock = new Object();
 
     private volatile LocalFilesPolicy.Config config;
     private final LocalFilesPolicy policy;
     private final LocalFilesCommandEngine engine;
-    private final MuseFilesNodeClient nodeClient;
+    private final Map<Long, MuseFilesNodeClient> clients = new HashMap<>();
+    private final Map<Long, AccountSlot> slots = new HashMap<>();
+    private final List<LocalFilesPolicy.AuditEntry> aggregatedAudit = new ArrayList<>();
+    private final CopyOnWriteArrayList<PoolStateListener> poolStateListeners = new CopyOnWriteArrayList<>();
+
     private volatile Activity hostActivity;
     private volatile AccountSupplier accountSupplier;
     private volatile long currentAccountId = -1L;
-    private volatile long manuallyDisconnectedAccountId = -1L;
-    private long lastAutoConnectAccountId = -1L;
-    private long lastAutoConnectAttemptMs = 0L;
-    private long inFlightAccountId = -1L;
-    private String inFlightProxy = "";
-    private long inFlightEpoch = 0L;
-    private final java.util.concurrent.atomic.AtomicLong connectEpoch = new java.util.concurrent.atomic.AtomicLong(0L);
-    private final AtomicReference<AlertDialog> activeApprovalDialog = new AtomicReference<>();
+    private final AtomicLong globalEpoch = new AtomicLong(0L);
+    private final AtomicReference<ActiveApproval> activeApprovalRef = new AtomicReference<>();
 
     public LocalFilesNodeController(Context ctx) {
         this.appCtx = ctx.getApplicationContext();
@@ -89,8 +126,6 @@ public final class LocalFilesNodeController {
         File appData = appCtx.getFilesDir().getParentFile();
         this.policy = new LocalFilesPolicy(() -> config, ws, appData, trash);
         this.engine = new LocalFilesCommandEngine(policy);
-        this.nodeClient = new MuseFilesNodeClient(() -> config, engine);
-        this.nodeClient.setApprovalHandler(this::handleApprovalBlocking);
     }
 
     public void attachActivity(Activity act) {
@@ -101,94 +136,213 @@ public final class LocalFilesNodeController {
         this.accountSupplier = supplier;
     }
 
-    /** 仅当活跃节点或在途建连的代理/账号实际发生变化时才触发 Fail-Closed 重建（适用于 onResume / 导入备份）。 */
-    public void syncAccountProxyIfChanged(Account account) {
-        if (account == null) {
-            onAccountProxyOrSubscriptionChanged(null);
-            return;
+    private AccountSlot getOrCreateSlotLocked(long accountId) {
+        AccountSlot s = slots.get(accountId);
+        if (s == null) {
+            s = new AccountSlot();
+            slots.put(accountId, s);
         }
-        String nextProxy = account.proxy == null ? "" : account.proxy.trim();
-        boolean needsRebuild = false;
+        return s;
+    }
+
+    private MuseFilesNodeClient getOrCreateClientLocked(long accountId) {
+        MuseFilesNodeClient c = clients.get(accountId);
+        if (c != null) return c;
+        c = new MuseFilesNodeClient(() -> config, engine);
+        c.setApprovalHandler(this::handleApprovalBlocking);
+        final long aid = accountId;
+        c.addStateListener((st, msg) -> {
+            for (PoolStateListener l : poolStateListeners) {
+                try { l.onAnyAccountStateChanged(aid, st, msg); } catch (Throwable ignored) {}
+            }
+        });
+        c.addAuditListener(entry -> {
+            synchronized (auditLock) {
+                if (aggregatedAudit.size() >= MAX_AGGREGATED_AUDIT) aggregatedAudit.remove(0);
+                aggregatedAudit.add(entry);
+            }
+        });
+        clients.put(accountId, c);
+        return c;
+    }
+
+    private static boolean isActiveState(MuseFilesNodeClient.ConnectionState st) {
+        return st == MuseFilesNodeClient.ConnectionState.REGISTERED
+                || st == MuseFilesNodeClient.ConnectionState.CONNECTING
+                || st == MuseFilesNodeClient.ConnectionState.RECONNECTING;
+    }
+
+    public MuseFilesNodeClient.ConnectionState getAccountState(long accountId) {
         synchronized (connectGate) {
-            long activeId = nodeClient.getActiveAccountId();
-            if (activeId > 0) {
-                String curProxy = nodeClient.getActiveProxy() == null ? "" : nodeClient.getActiveProxy().trim();
-                if (account.id != activeId || !nextProxy.equals(curProxy)) {
-                    needsRebuild = true;
-                }
-            } else if (inFlightAccountId > 0) {
-                // bgExec 仍在读取凭据尚未 nodeClient.start 时，比对在途账号与代理快照防旧代理溜进连接
-                if (account.id != inFlightAccountId || !nextProxy.equals(inFlightProxy)) {
-                    needsRebuild = true;
-                }
+            MuseFilesNodeClient c = clients.get(accountId);
+            return c != null ? c.getState() : MuseFilesNodeClient.ConnectionState.STOPPED;
+        }
+    }
+
+    public String getAccountStatusMessage(long accountId) {
+        synchronized (connectGate) {
+            MuseFilesNodeClient c = clients.get(accountId);
+            return c != null ? c.getStatusMessage() : "未连接";
+        }
+    }
+
+    public int getRegisteredCount() {
+        synchronized (connectGate) {
+            int n = 0;
+            for (MuseFilesNodeClient c : clients.values()) {
+                if (c.getState() == MuseFilesNodeClient.ConnectionState.REGISTERED) n++;
+            }
+            return n;
+        }
+    }
+
+    public int getActiveCount() {
+        synchronized (connectGate) {
+            Set<Long> activeIds = new HashSet<>();
+            for (Map.Entry<Long, MuseFilesNodeClient> e : clients.entrySet()) {
+                if (isActiveState(e.getValue().getState())) activeIds.add(e.getKey());
+            }
+            for (Map.Entry<Long, AccountSlot> e : slots.entrySet()) {
+                if (e.getValue().inFlight) activeIds.add(e.getKey());
+            }
+            return activeIds.size();
+        }
+    }
+
+    public List<LocalFilesPolicy.AuditEntry> getAggregatedAuditLog() {
+        synchronized (auditLock) {
+            return new ArrayList<>(aggregatedAudit);
+        }
+    }
+
+    public void clearAggregatedAuditLog() {
+        synchronized (auditLock) {
+            aggregatedAudit.clear();
+        }
+        synchronized (connectGate) {
+            for (MuseFilesNodeClient c : clients.values()) c.clearAuditLog();
+        }
+    }
+
+    public void revokeAllTaskGrants() {
+        synchronized (connectGate) {
+            for (MuseFilesNodeClient c : clients.values()) c.revokeTaskGrant();
+        }
+    }
+
+    public void reregisterAllCapabilitiesAsync() {
+        List<MuseFilesNodeClient> snapshot;
+        synchronized (connectGate) {
+            snapshot = new ArrayList<>(clients.values());
+        }
+        int idx = 0;
+        for (MuseFilesNodeClient c : snapshot) {
+            MuseFilesNodeClient.ConnectionState st = c.getState();
+            if (isActiveState(st)) {
+                // 多账号错峰 150~1200ms 重推，消除同毫秒齐射指纹关联
+                long jitterMs = idx == 0 ? 0L : (150L + (idx * 230L + (System.nanoTime() & 0xFFL)) % 1050L);
+                c.reregisterCapabilitiesAsync(jitterMs);
+                idx++;
             }
         }
-        if (needsRebuild) {
-            onAccountProxyOrSubscriptionChanged(account);
+    }
+
+    /** 兼容单号探查并扩展为全池校验：逐账号核对所有在线/在途节点代理是否变化，仅重建发生漂移或已删账号。 */
+    public void syncAccountProxyIfChanged(Account currentAccount) {
+        syncAllAccountProxiesIfChanged(currentAccount);
+    }
+
+    public void syncAllAccountProxiesIfChanged(Account fallbackCurrent) {
+        AccountSupplier sup = accountSupplier;
+        if (sup == null) return;
+        List<Account> toRebuild = new ArrayList<>();
+        List<Long> toDelete = new ArrayList<>();
+        synchronized (connectGate) {
+            Set<Long> tracked = new HashSet<>();
+            tracked.addAll(clients.keySet());
+            tracked.addAll(slots.keySet());
+            for (Long aid : tracked) {
+                if (aid == null || aid <= 0) continue;
+                MuseFilesNodeClient client = clients.get(aid);
+                AccountSlot slot = slots.get(aid);
+                Account fresh = sup != null ? sup.findAccountById(aid) : null;
+                if (fresh == null && fallbackCurrent != null && fallbackCurrent.id == aid) {
+                    fresh = fallbackCurrent;
+                }
+                if (fresh == null) {
+                    // 即使处于 STOPPED 状态的已删除账号也彻底回收其客户端槽位
+                    toDelete.add(aid);
+                    continue;
+                }
+                boolean active = client != null && isActiveState(client.getState());
+                boolean inFlight = slot != null && slot.inFlight;
+                if (!active && !inFlight) continue;
+
+                String nextProxy = fresh.proxy == null ? "" : fresh.proxy.trim();
+                boolean drifted = false;
+                if (active) {
+                    String curProxy = client.getActiveProxy() == null ? "" : client.getActiveProxy().trim();
+                    if (!nextProxy.equals(curProxy)) drifted = true;
+                }
+                if (inFlight && !nextProxy.equals(slot.inFlightProxy)) {
+                    drifted = true;
+                }
+                if (drifted) toRebuild.add(fresh);
+            }
         }
+        for (Long delId : toDelete) onAccountDeleted(delId);
+        for (Account acct : toRebuild) onAccountProxyOrSubscriptionChanged(acct);
     }
 
-    public MuseFilesNodeClient getNodeClient() {
-        return nodeClient;
-    }
-
+    /** 多账号并行模式：切号绝不断开已在线的其他账号文件节点，仅更新当前焦点并按需自动拉起新切入账号。 */
     public void onAccountSwitched(Account account) {
         long nextId = account != null ? account.id : -1L;
-        synchronized (connectGate) {
-            long prevId = currentAccountId;
-            currentAccountId = nextId;
-            long activeId = nodeClient.getActiveAccountId();
-            boolean accountActuallyChanged = (nextId != prevId) || (activeId > 0 && activeId != nextId);
-            if (manuallyDisconnectedAccountId > 0 && manuallyDisconnectedAccountId != nextId) {
-                manuallyDisconnectedAccountId = -1L;
-            }
-            if (accountActuallyChanged) {
-                // 仅在真正切换账号时递增 connectEpoch 与停旧节点；同号重复回调绝不破坏当前活跃会话的 EndpointRefresher
-                connectEpoch.incrementAndGet();
-                inFlightAccountId = -1L;
-                inFlightProxy = "";
-                if (lastAutoConnectAccountId != nextId) {
-                    lastAutoConnectAttemptMs = 0L;
-                }
-                if (activeId > 0 && activeId != nextId) {
-                    dismissActiveApprovalDialog();
-                    nodeClient.stop();
-                }
-            }
-        }
+        currentAccountId = nextId;
         if (account != null && config.autoConnect) {
             tryAutoConnectIfReady(account);
         }
     }
 
-    /** 账号代理或订阅节点变更后立即 Fail-Closed 重建/停止本地文件节点，绝不继续沿用旧代理或直连。 */
+    /** 账号删除时彻底停机并回收该账号的文件节点客户端，绝不影响其他账号。 */
+    public void onAccountDeleted(long accountId) {
+        if (accountId <= 0) return;
+        MuseFilesNodeClient removed;
+        synchronized (connectGate) {
+            AccountSlot slot = slots.remove(accountId);
+            if (slot != null) {
+                slot.connectEpoch++;
+                slot.inFlight = false;
+                slot.inFlightProxy = "";
+            }
+            removed = clients.remove(accountId);
+        }
+        dismissApprovalDialogForAccount(accountId);
+        if (removed != null) {
+            removed.shutdown();
+        }
+    }
+
+    /** 账号代理或订阅节点变更后立即 Fail-Closed 仅重建/停止受影响账号（传 null 时停止全部连接）。 */
     public void onAccountProxyOrSubscriptionChanged(Account account) {
+        if (account == null) {
+            disconnectAllAccounts(false);
+            return;
+        }
         boolean shouldReconnect = false;
         synchronized (connectGate) {
-            // 与 nodeClient.stop() 同锁原子递增 connectEpoch，彻底闭合到 nodeClient.start() 的 TOCTOU 窗口
-            connectEpoch.incrementAndGet();
-            boolean wasConnectingInFlight = inFlightAccountId > 0
-                    && account != null
-                    && (inFlightAccountId == account.id || account.id == currentAccountId);
-            inFlightAccountId = -1L;
-            inFlightProxy = "";
-            if (account == null) {
-                dismissActiveApprovalDialog();
-                nodeClient.stop();
-                return;
+            AccountSlot slot = getOrCreateSlotLocked(account.id);
+            slot.connectEpoch++;
+            boolean wasInFlight = slot.inFlight;
+            slot.inFlight = false;
+            slot.inFlightProxy = "";
+            MuseFilesNodeClient client = clients.get(account.id);
+            boolean wasActive = client != null && isActiveState(client.getState());
+            if (client != null) {
+                client.stop();
             }
-            long activeId = nodeClient.getActiveAccountId();
-            boolean wasActive = activeId > 0
-                    && (account.id == activeId || account.id == currentAccountId)
-                    && (nodeClient.getState() == MuseFilesNodeClient.ConnectionState.REGISTERED
-                    || nodeClient.getState() == MuseFilesNodeClient.ConnectionState.CONNECTING
-                    || nodeClient.getState() == MuseFilesNodeClient.ConnectionState.RECONNECTING);
-            if (activeId > 0 && (account.id == activeId || account.id == currentAccountId)) {
-                dismissActiveApprovalDialog();
-                nodeClient.stop();
-            }
-            shouldReconnect = (wasActive || wasConnectingInFlight) && manuallyDisconnectedAccountId != account.id;
+            shouldReconnect = (wasActive || wasInFlight) && !slot.manuallyDisconnected;
         }
+        dismissApprovalDialogForAccount(account.id);
         if (shouldReconnect) {
             connectForAccountAsync(account, true, false);
         }
@@ -196,55 +350,222 @@ public final class LocalFilesNodeController {
 
     public void onCredentialsCaptured(Account account) {
         if (account == null || !config.autoConnect) return;
-        if (account.id != currentAccountId) return;
+        // 多账号并行模式：任意账号捕获到 VM 凭据均可自动建立独立节点连接（不限于前台焦点号）
         tryAutoConnectIfReady(account);
     }
 
-    public void shutdown() {
+    public void disconnectAccount(long accountId, boolean markManual) {
+        if (accountId <= 0) return;
         synchronized (connectGate) {
-            connectEpoch.incrementAndGet();
-            inFlightAccountId = -1L;
-            inFlightProxy = "";
+            AccountSlot slot = getOrCreateSlotLocked(accountId);
+            slot.connectEpoch++;
+            slot.inFlight = false;
+            slot.inFlightProxy = "";
+            if (markManual) slot.manuallyDisconnected = true;
+            MuseFilesNodeClient client = clients.get(accountId);
+            if (client != null) client.stop();
+        }
+        dismissApprovalDialogForAccount(accountId);
+    }
+
+    public void disconnectAllAccounts(boolean markManual) {
+        synchronized (connectGate) {
+            globalEpoch.incrementAndGet();
+            for (AccountSlot slot : slots.values()) {
+                slot.connectEpoch++;
+                slot.inFlight = false;
+                slot.inFlightProxy = "";
+                if (markManual) slot.manuallyDisconnected = true;
+            }
+            AccountSupplier sup = accountSupplier;
+            if (markManual && sup != null) {
+                for (Account a : sup.getAllAccounts()) {
+                    if (a != null) getOrCreateSlotLocked(a.id).manuallyDisconnected = true;
+                }
+            }
+            dismissActiveApprovalDialog();
+            for (MuseFilesNodeClient client : clients.values()) {
+                client.stop();
+            }
+        }
+    }
+
+    public void connectAllReadyAccountsAsync() {
+        AccountSupplier sup = accountSupplier;
+        List<Account> all = sup != null ? new ArrayList<>(sup.getAllAccounts()) : Collections.emptyList();
+        if (all.isEmpty()) {
+            toast("暂无可连接的账号");
+            return;
+        }
+        final long batchGlobal = globalEpoch.get();
+        try {
+            bgExec.execute(() -> {
+                int started = 0;
+                int alreadyOnline = 0;
+                int noCreds = 0;
+                int capped = 0;
+                for (Account a : all) {
+                    if (a == null) continue;
+                    // 若期间用户点击了「全部断开」或关闭页面，立即中止剩余批量建连
+                    if (globalEpoch.get() != batchGlobal || Thread.currentThread().isInterrupted()) {
+                        return;
+                    }
+                    Account fresh = sup.findAccountById(a.id);
+                    if (fresh == null) continue;
+                    String freshProxy = fresh.proxy == null ? "" : fresh.proxy.trim();
+                    long myEpoch = -1L;
+                    boolean skipActiveOrInFlight = false;
+                    boolean hitCap = false;
+                    // 在锁内原子预占 slot.inFlight 与 myEpoch，杜绝双击「全部连接」并发重复建连及覆盖期间单号「断开」
+                    synchronized (connectGate) {
+                        if (bgExec.isShutdown() || globalEpoch.get() != batchGlobal) return;
+                        MuseFilesNodeClient existing = clients.get(fresh.id);
+                        AccountSlot s = getOrCreateSlotLocked(fresh.id);
+                        if ((existing != null && isActiveState(existing.getState())) || s.inFlight) {
+                            skipActiveOrInFlight = true;
+                        } else if (getActiveCount() >= SingBoxBridge.MAX_CONCURRENT_NODES) {
+                            hitCap = true;
+                        } else {
+                            s.manuallyDisconnected = false;
+                            myEpoch = ++s.connectEpoch;
+                            s.inFlight = true;
+                            s.inFlightEpoch = myEpoch;
+                            s.inFlightProxy = freshProxy;
+                        }
+                    }
+                    if (skipActiveOrInFlight) {
+                        alreadyOnline++;
+                        continue;
+                    }
+                    if (hitCap) {
+                        capped++;
+                        continue;
+                    }
+                    try {
+                        MuseFilesNodeClient.EndpointConfig ep = buildEndpointBlocking(fresh);
+                        if (globalEpoch.get() != batchGlobal || Thread.currentThread().isInterrupted()) {
+                            return;
+                        }
+                        if (ep == null) {
+                            noCreds++;
+                            continue;
+                        }
+                        if (startPreparedEndpoint(fresh, ep, myEpoch, batchGlobal)) {
+                            started++;
+                        }
+                    } finally {
+                        synchronized (connectGate) {
+                            AccountSlot s = slots.get(fresh.id);
+                            if (s != null && s.inFlightEpoch == myEpoch) {
+                                s.inFlight = false;
+                                s.inFlightProxy = "";
+                            }
+                        }
+                    }
+                }
+                if (globalEpoch.get() != batchGlobal) return;
+                if (started > 0) {
+                    toast("已并发连接 " + started + " 个账号"
+                            + (alreadyOnline > 0 ? "（" + alreadyOnline + " 个已在线）" : "")
+                            + (noCreds > 0 ? "，" + noCreds + " 个需先打开对话页捕获凭据" : "")
+                            + (capped > 0 ? "，" + capped + " 个受并发上限(" + SingBoxBridge.MAX_CONCURRENT_NODES + ")限制" : ""));
+                } else if (alreadyOnline > 0) {
+                    toast("全部就绪账号均已在线（" + alreadyOnline + " 个）"
+                            + (noCreds > 0 ? "，另有 " + noCreds + " 个尚未捕获凭据" : ""));
+                } else {
+                    toast("尚无已捕获 VM 凭据的账号，请先打开对应账号的 muse.ai 对话页");
+                }
+            });
+        } catch (java.util.concurrent.RejectedExecutionException ignored) {
+        }
+    }
+
+    private boolean startPreparedEndpoint(Account freshAcct, MuseFilesNodeClient.EndpointConfig ep,
+                                          long expectedEpoch, long expectedGlobal) {
+        final long targetId = freshAcct.id;
+        synchronized (connectGate) {
+            if (bgExec.isShutdown() || globalEpoch.get() != expectedGlobal) return false;
+            AccountSlot slot = slots.get(targetId);
+            if (slot == null || slot.connectEpoch != expectedEpoch || slot.manuallyDisconnected) return false;
+            MuseFilesNodeClient existing = clients.get(targetId);
+            if (existing != null && isActiveState(existing.getState())) return false;
+            AccountSupplier sup = accountSupplier;
+            Account latestCheck = sup != null ? sup.findAccountById(targetId) : freshAcct;
+            if (latestCheck == null) return false;
+            String latestProxy = latestCheck.proxy == null ? "" : latestCheck.proxy.trim();
+            if (!latestProxy.equals(ep.rawProxy)) return false;
+
+            MuseFilesNodeClient client = getOrCreateClientLocked(targetId);
+            client.start(ep, () -> {
+                if (!isSlotEpochCurrent(targetId, expectedEpoch, expectedGlobal)) {
+                    return null;
+                }
+                AccountSupplier s2 = accountSupplier;
+                Account latest = s2 != null ? s2.findAccountById(targetId) : latestCheck;
+                if (latest == null) return null;
+                return buildEndpointBlocking(latest);
+            });
+            return true;
+        }
+    }
+
+    public void shutdown() {
+        List<MuseFilesNodeClient> toShutdown;
+        synchronized (connectGate) {
+            globalEpoch.incrementAndGet();
+            slots.clear();
             hostActivity = null;
             dismissActiveApprovalDialog();
-            nodeClient.shutdown();
+            toShutdown = new ArrayList<>(clients.values());
+            clients.clear();
             bgExec.shutdownNow();
+        }
+        for (MuseFilesNodeClient c : toShutdown) {
+            c.shutdown();
         }
     }
 
     private void dismissActiveApprovalDialog() {
-        AlertDialog dlg = activeApprovalDialog.getAndSet(null);
-        if (dlg != null) {
-            Runnable action = () -> {
+        dismissApprovalDialogForAccount(-1L);
+    }
+
+    private void dismissApprovalDialogForAccount(long accountId) {
+        ActiveApproval cur = activeApprovalRef.get();
+        if (cur == null) return;
+        if (accountId > 0 && cur.accountId != accountId) return;
+        cur.cancelled.set(true);
+        activeApprovalRef.compareAndSet(cur, null);
+        dismissApprovalInstance(cur);
+    }
+
+    private void dismissApprovalInstance(ActiveApproval ap) {
+        if (ap == null) return;
+        Runnable action = () -> {
+            AlertDialog dlg = ap.dialog;
+            if (dlg != null) {
                 try { if (dlg.isShowing()) dlg.dismiss(); } catch (Throwable ignored) {}
-            };
-            // 在主线程（如 Activity.onDestroy）时同步 dismiss，彻底避免 WindowLeaked
-            if (Looper.myLooper() == Looper.getMainLooper()) {
-                action.run();
-            } else {
-                mainHandler.post(action);
             }
+        };
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            action.run();
+        } else {
+            mainHandler.post(action);
         }
     }
 
     private void tryAutoConnectIfReady(Account account) {
         if (account == null || !config.autoConnect) return;
         synchronized (connectGate) {
-            if (manuallyDisconnectedAccountId == account.id) return;
-            MuseFilesNodeClient.ConnectionState st = nodeClient.getState();
-            // 仅在 STOPPED 且无同号在途建连时允许自动拉起，绝不打断 RECONNECTING/FAILED 退避或重复投递
-            if (st != MuseFilesNodeClient.ConnectionState.STOPPED) {
+            AccountSlot slot = getOrCreateSlotLocked(account.id);
+            if (slot.manuallyDisconnected) return;
+            MuseFilesNodeClient existing = clients.get(account.id);
+            if (existing != null && existing.getState() != MuseFilesNodeClient.ConnectionState.STOPPED) {
                 return;
             }
-            if (inFlightAccountId == account.id) {
-                return;
-            }
+            if (slot.inFlight) return;
             long now = System.currentTimeMillis();
-            if (lastAutoConnectAccountId == account.id && (now - lastAutoConnectAttemptMs) < AUTO_CONNECT_COOLDOWN_MS) {
-                return;
-            }
-            lastAutoConnectAccountId = account.id;
-            lastAutoConnectAttemptMs = now;
+            if ((now - slot.lastAutoConnectAttemptMs) < AUTO_CONNECT_COOLDOWN_MS) return;
+            slot.lastAutoConnectAttemptMs = now;
         }
         connectForAccountAsync(account, true, false);
     }
@@ -273,7 +594,10 @@ public final class LocalFilesNodeController {
             clientId = LocalFilesPolicy.ConfigStore.getOrCreateClientId(appCtx, snap, account.id);
             config = snap;
         }
-        String lang = FingerprintProfile.formatAcceptLanguage(account.fpLanguage);
+        String lang = account.fpLanguage == null ? "" : account.fpLanguage.trim();
+        AccountSupplier sup = accountSupplier;
+        String ua = sup != null ? sup.resolveUserAgent(account) : JarvisFsClient.DEFAULT_USER_AGENT;
+        String model = sup != null ? sup.resolveDeviceModel(account) : "";
         return new MuseFilesNodeClient.EndpointConfig(
                 account.id,
                 account.name,
@@ -282,46 +606,48 @@ public final class LocalFilesNodeController {
                 vmId,
                 effJwt,
                 notary,
-                JarvisFsClient.DEFAULT_USER_AGENT,
+                ua,
                 account.proxy,
-                lang);
+                lang,
+                model);
     }
 
     private void connectForAccountAsync(Account account, boolean silentIfMissingCreds, boolean isManual) {
         if (account == null) return;
         final long myEpoch;
+        final long myGlobal;
         final long targetId = account.id;
         final Account fallbackAccount = account;
         synchronized (connectGate) {
             if (bgExec.isShutdown()) return;
-            if (isManual) manuallyDisconnectedAccountId = -1L;
-            myEpoch = connectEpoch.incrementAndGet();
-            inFlightAccountId = targetId;
-            inFlightProxy = account.proxy == null ? "" : account.proxy.trim();
-            inFlightEpoch = myEpoch;
+            AccountSlot slot = getOrCreateSlotLocked(targetId);
+            if (isManual) slot.manuallyDisconnected = false;
+            myEpoch = ++slot.connectEpoch;
+            myGlobal = globalEpoch.get();
+            slot.inFlight = true;
+            slot.inFlightEpoch = myEpoch;
+            slot.inFlightProxy = account.proxy == null ? "" : account.proxy.trim();
         }
         try {
             bgExec.execute(() -> {
                 try {
-                    if (connectEpoch.get() != myEpoch) return;
-                    // 实时从 AccountSupplier 刷新最新账号对象，杜绝建连在途沿用旧代理快照
+                    if (!isSlotEpochCurrent(targetId, myEpoch, myGlobal)) return;
                     AccountSupplier sup = accountSupplier;
                     Account freshAcct = sup != null ? sup.findAccountById(targetId) : fallbackAccount;
-                    if (freshAcct == null || connectEpoch.get() != myEpoch) return;
+                    if (freshAcct == null || !isSlotEpochCurrent(targetId, myEpoch, myGlobal)) return;
 
                     MuseFilesNodeClient.EndpointConfig ep = buildEndpointBlocking(freshAcct);
-                    if (connectEpoch.get() != myEpoch) return;
+                    if (!isSlotEpochCurrent(targetId, myEpoch, myGlobal)) return;
                     if (ep == null) {
                         if (!silentIfMissingCreds) {
-                            toast("当前账号尚未捕获到 Muse VM 凭据，请先打开 muse.ai 对话页");
+                            toast("[" + freshAcct.name + "] 尚未捕获到 Muse VM 凭据，请先打开该账号对话页");
                         }
                         return;
                     }
-                    // 在 connectGate 锁内完成 epoch 复验与 nodeClient.start，彻底杜绝停机/切代理 Fail-Closed 竞态
                     synchronized (connectGate) {
-                        if (connectEpoch.get() != myEpoch) return;
-                        if (manuallyDisconnectedAccountId == targetId
-                                || (currentAccountId > 0 && targetId != currentAccountId)) {
+                        AccountSlot slot = slots.get(targetId);
+                        if (slot == null || globalEpoch.get() != myGlobal
+                                || slot.connectEpoch != myEpoch || slot.manuallyDisconnected) {
                             return;
                         }
                         AccountSupplier sCheck = accountSupplier;
@@ -331,10 +657,9 @@ public final class LocalFilesNodeController {
                         if (!latestProxy.equals(ep.rawProxy)) {
                             return;
                         }
-                        nodeClient.start(ep, () -> {
-                            if (connectEpoch.get() != myEpoch
-                                    || (currentAccountId > 0 && currentAccountId != targetId)
-                                    || manuallyDisconnectedAccountId == targetId) {
+                        MuseFilesNodeClient client = getOrCreateClientLocked(targetId);
+                        client.start(ep, () -> {
+                            if (!isSlotEpochCurrent(targetId, myEpoch, myGlobal)) {
                                 return null;
                             }
                             AccountSupplier s2 = accountSupplier;
@@ -345,51 +670,71 @@ public final class LocalFilesNodeController {
                     }
                 } finally {
                     synchronized (connectGate) {
-                        if (inFlightEpoch == myEpoch) {
-                            inFlightAccountId = -1L;
-                            inFlightProxy = "";
+                        AccountSlot slot = slots.get(targetId);
+                        if (slot != null && slot.inFlightEpoch == myEpoch) {
+                            slot.inFlight = false;
+                            slot.inFlightProxy = "";
                         }
                     }
                 }
             });
         } catch (java.util.concurrent.RejectedExecutionException ignored) {
             synchronized (connectGate) {
-                if (inFlightEpoch == myEpoch) {
-                    inFlightAccountId = -1L;
-                    inFlightProxy = "";
+                AccountSlot slot = slots.get(targetId);
+                if (slot != null && slot.inFlightEpoch == myEpoch) {
+                    slot.inFlight = false;
+                    slot.inFlightProxy = "";
                 }
             }
         }
     }
 
-    /** 后台线程阻塞等待用户在主线程审批对话框做出决定（带 FIFO 串行保护与 Activity 存活检查）。 */
+    private boolean isSlotEpochCurrent(long accountId, long expectedEpoch, long expectedGlobal) {
+        synchronized (connectGate) {
+            AccountSlot slot = slots.get(accountId);
+            return globalEpoch.get() == expectedGlobal
+                    && slot != null
+                    && slot.connectEpoch == expectedEpoch
+                    && !slot.manuallyDisconnected;
+        }
+    }
+
+    /** 后台线程阻塞等待用户在主线程审批对话框做出决定（统一总超时预算 + 账号归属隔离 + 异常/断连必关弹窗）。 */
     private LocalFilesPolicy.ApprovalDecision handleApprovalBlocking(
             LocalFilesPolicy.ApprovalRequest req, long timeoutMs) {
+        final long deadlineMs = System.currentTimeMillis() + Math.max(15_000L, timeoutMs);
         try {
-            if (!approvalDialogLock.tryAcquire(timeoutMs, TimeUnit.MILLISECONDS)) {
+            long acquireWait = Math.max(1L, deadlineMs - System.currentTimeMillis());
+            if (!approvalDialogLock.tryAcquire(acquireWait, TimeUnit.MILLISECONDS)) {
                 return LocalFilesPolicy.ApprovalDecision.DENY;
             }
         } catch (InterruptedException ie) {
             Thread.currentThread().interrupt();
             return LocalFilesPolicy.ApprovalDecision.DENY;
         }
+        final ActiveApproval ap = new ActiveApproval(req.accountId);
         try {
             Activity act = hostActivity;
             if (!isAlive(act)) return LocalFilesPolicy.ApprovalDecision.DENY;
+            long remainingMs = deadlineMs - System.currentTimeMillis();
+            if (remainingMs <= 1_000L) return LocalFilesPolicy.ApprovalDecision.DENY;
 
             CountDownLatch latch = new CountDownLatch(1);
             AtomicReference<LocalFilesPolicy.ApprovalDecision> choice =
                     new AtomicReference<>(LocalFilesPolicy.ApprovalDecision.DENY);
-            AtomicReference<AlertDialog> dlgRef = new AtomicReference<>();
+            activeApprovalRef.set(ap);
 
             mainHandler.post(() -> {
-                if (!isAlive(act)) {
+                if (ap.cancelled.get() || !isAlive(act)) {
+                    activeApprovalRef.compareAndSet(ap, null);
                     latch.countDown();
                     return;
                 }
+                String acctTag = (req.accountName != null && !req.accountName.isEmpty())
+                        ? ("[" + req.accountName + "] ") : "";
                 String title = req.destructive
-                        ? "⚠ 永久删除审批：" + req.command
-                        : "本地文件操作审批：" + req.command;
+                        ? "⚠ 永久删除审批 · " + acctTag + req.command
+                        : "本地文件操作审批 · " + acctTag + req.command;
                 String detail = req.actionSummary + "\n\n参数：\n"
                         + (req.detail.length() > 400 ? req.detail.substring(0, 400) + "…" : req.detail);
 
@@ -410,51 +755,54 @@ public final class LocalFilesNodeController {
                             latch.countDown();
                         });
                 if (!req.destructive) {
-                    b.setNeutralButton("本次任务放行(5分钟)", (d, w) -> {
+                    b.setNeutralButton("该账号本次任务放行(5分钟)", (d, w) -> {
                         choice.set(LocalFilesPolicy.ApprovalDecision.ALLOW_FOR_TASK);
                         latch.countDown();
                     });
                 }
                 AlertDialog dlg = b.create();
                 dlg.setOnDismissListener(d -> {
-                    activeApprovalDialog.compareAndSet(dlg, null);
+                    activeApprovalRef.compareAndSet(ap, null);
                     latch.countDown();
                 });
-                dlgRef.set(dlg);
-                activeApprovalDialog.set(dlg);
+                ap.dialog = dlg;
+                if (ap.cancelled.get()) {
+                    activeApprovalRef.compareAndSet(ap, null);
+                    latch.countDown();
+                    return;
+                }
                 try {
                     dlg.show();
                 } catch (Throwable ignored) {
-                    activeApprovalDialog.compareAndSet(dlg, null);
+                    activeApprovalRef.compareAndSet(ap, null);
                     latch.countDown();
                 }
             });
 
-            boolean answered = latch.await(Math.max(15_000L, timeoutMs), TimeUnit.MILLISECONDS);
+            long waitNow = Math.max(1L, deadlineMs - System.currentTimeMillis());
+            boolean answered = latch.await(waitNow, TimeUnit.MILLISECONDS);
             if (!answered) {
-                mainHandler.post(() -> {
-                    AlertDialog d = dlgRef.get();
-                    if (d != null) {
-                        activeApprovalDialog.compareAndSet(d, null);
-                        if (d.isShowing()) {
-                            try { d.dismiss(); } catch (Throwable ignored) {}
-                        }
-                    }
-                });
+                ap.cancelled.set(true);
+                activeApprovalRef.compareAndSet(ap, null);
+                dismissApprovalInstance(ap);
                 return LocalFilesPolicy.ApprovalDecision.DENY;
             }
             return choice.get();
         } catch (InterruptedException ie) {
+            ap.cancelled.set(true);
+            activeApprovalRef.compareAndSet(ap, null);
+            dismissApprovalInstance(ap);
             Thread.currentThread().interrupt();
             return LocalFilesPolicy.ApprovalDecision.DENY;
         } finally {
+            activeApprovalRef.compareAndSet(ap, null);
             approvalDialogLock.release();
         }
     }
 
-    /** 弹出原生本地文件节点管理弹窗（连接控制、范围/审批策略、目录管理、13项指令试运行、审计日志）。 */
-    public void showManagerDialog(Activity activity, Context themedCtx, Account account) {
-        if (!isAlive(activity) || account == null) return;
+    /** 弹出原生本地文件节点管理弹窗（支持多账号并行连接管理、范围/审批策略、目录管理、13项指令试运行、聚合审计日志）。 */
+    public void showManagerDialog(Activity activity, Context themedCtx, Account triggerAccount) {
+        if (!isAlive(activity) || triggerAccount == null) return;
         this.hostActivity = activity;
         Context tc = themedCtx != null ? themedCtx : activity;
         int pad = dp(tc, 14);
@@ -468,7 +816,7 @@ public final class LocalFilesNodeController {
         scroll.addView(root);
 
         TextView tvStatus = new TextView(tc);
-        tvStatus.setTextSize(13f);
+        tvStatus.setTextSize(13.5f);
         tvStatus.setTypeface(null, Typeface.BOLD);
         tvStatus.setTextColor(textPrimary);
         root.addView(tvStatus);
@@ -476,41 +824,96 @@ public final class LocalFilesNodeController {
         TextView tvHome = new TextView(tc);
         tvHome.setTextSize(11.5f);
         tvHome.setTextColor(textMuted);
-        tvHome.setPadding(0, dp(tc, 4), 0, dp(tc, 10));
-        tvHome.setText("当前账号：" + account.name + "\n默认隔离工作区 ~ = " + policy.getWorkspaceHome());
+        tvHome.setPadding(0, dp(tc, 4), 0, dp(tc, 8));
+        tvHome.setText("默认隔离工作区 ~ = " + policy.getWorkspaceHome() + "\n支持多账号同时在线，每账号独立代理与隔离隧道，切号不断连。");
         root.addView(tvHome);
 
-        Button btnToggle = new Button(tc);
-        root.addView(btnToggle);
+        // 批量连接 / 全部断开
+        LinearLayout batchRow = new LinearLayout(tc);
+        batchRow.setOrientation(LinearLayout.HORIZONTAL);
+        Button btnConnectAll = new Button(tc);
+        btnConnectAll.setText("⚡ 连接全部就绪");
+        btnConnectAll.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        btnConnectAll.setOnClickListener(v -> connectAllReadyAccountsAsync());
+        batchRow.addView(btnConnectAll);
 
-        Runnable syncHeader = () -> {
-            MuseFilesNodeClient.ConnectionState st = nodeClient.getState();
-            tvStatus.setText("节点状态：" + stateLabel(st) + " — " + nodeClient.getStatusMessage());
-            boolean active = st == MuseFilesNodeClient.ConnectionState.REGISTERED
-                    || st == MuseFilesNodeClient.ConnectionState.CONNECTING
-                    || st == MuseFilesNodeClient.ConnectionState.RECONNECTING;
-            btnToggle.setText(active ? "⏹ 断开本地文件节点" : "▶ 连接并注册 13 项 files.* 工具");
-        };
-        syncHeader.run();
+        Button btnDisconnectAll = new Button(tc);
+        btnDisconnectAll.setText("⏹ 全部断开");
+        btnDisconnectAll.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        btnDisconnectAll.setOnClickListener(v -> disconnectAllAccounts(true));
+        batchRow.addView(btnDisconnectAll);
+        root.addView(batchRow);
 
-        btnToggle.setOnClickListener(v -> {
-            MuseFilesNodeClient.ConnectionState st = nodeClient.getState();
-            if (st == MuseFilesNodeClient.ConnectionState.REGISTERED
-                    || st == MuseFilesNodeClient.ConnectionState.CONNECTING
-                    || st == MuseFilesNodeClient.ConnectionState.RECONNECTING) {
-                synchronized (connectGate) {
-                    manuallyDisconnectedAccountId = account.id;
-                    connectEpoch.incrementAndGet();
-                    inFlightAccountId = -1L;
-                    inFlightProxy = "";
-                    dismissActiveApprovalDialog();
-                    nodeClient.stop();
-                }
-            } else {
-                connectForAccountAsync(account, false, true);
+        // 多账号独立连接列表
+        TextView lblAccounts = new TextView(tc);
+        lblAccounts.setText("多账号并行连接管理：");
+        lblAccounts.setTypeface(null, Typeface.BOLD);
+        lblAccounts.setTextColor(textPrimary);
+        lblAccounts.setPadding(0, dp(tc, 10), 0, dp(tc, 4));
+        root.addView(lblAccounts);
+
+        LinearLayout accountListBox = new LinearLayout(tc);
+        accountListBox.setOrientation(LinearLayout.VERTICAL);
+        root.addView(accountListBox);
+
+        Runnable syncUi = () -> {
+            AccountSupplier sup = accountSupplier;
+            List<Account> all = (sup != null && !sup.getAllAccounts().isEmpty())
+                    ? sup.getAllAccounts()
+                    : Collections.singletonList(triggerAccount);
+            int regCount = getRegisteredCount();
+            int actCount = getActiveCount();
+            tvStatus.setText("在线文件节点：" + regCount + " / " + all.size() + " 个账号"
+                    + (actCount > regCount ? "（另有 " + (actCount - regCount) + " 个连接中）" : ""));
+            btnDisconnectAll.setEnabled(actCount > 0);
+
+            accountListBox.removeAllViews();
+            for (Account a : all) {
+                if (a == null) continue;
+                MuseFilesNodeClient.ConnectionState st = getAccountState(a.id);
+                String msg = getAccountStatusMessage(a.id);
+                boolean active = isActiveState(st);
+
+                LinearLayout row = new LinearLayout(tc);
+                row.setOrientation(LinearLayout.HORIZONTAL);
+                row.setGravity(Gravity.CENTER_VERTICAL);
+                row.setPadding(0, dp(tc, 4), 0, dp(tc, 4));
+
+                LinearLayout left = new LinearLayout(tc);
+                left.setOrientation(LinearLayout.VERTICAL);
+                left.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+                TextView tvName = new TextView(tc);
+                tvName.setTextSize(12.5f);
+                tvName.setTypeface(null, Typeface.BOLD);
+                tvName.setTextColor(textPrimary);
+                long highlightId = currentAccountId > 0 ? currentAccountId : triggerAccount.id;
+                String curTag = (a.id == highlightId) ? " [当前]" : "";
+                tvName.setText(a.name + curTag + " · " + stateLabel(st));
+                left.addView(tvName);
+
+                TextView tvDetail = new TextView(tc);
+                tvDetail.setTextSize(11f);
+                tvDetail.setTextColor(textMuted);
+                String proxyTag = (a.proxy == null || a.proxy.trim().isEmpty()) ? "直连" : "独立代理";
+                tvDetail.setText(proxyTag + " · " + msg);
+                left.addView(tvDetail);
+                row.addView(left);
+
+                Button btnAcc = new Button(tc);
+                btnAcc.setText(active ? "断开" : "连接");
+                btnAcc.setOnClickListener(v -> {
+                    if (isActiveState(getAccountState(a.id))) {
+                        disconnectAccount(a.id, true);
+                    } else {
+                        connectForAccountAsync(a, false, true);
+                    }
+                });
+                row.addView(btnAcc);
+                accountListBox.addView(row);
             }
-            syncHeader.run();
-        });
+        };
+        syncUi.run();
 
         // 范围模式
         TextView lblScope = new TextView(tc);
@@ -545,7 +948,7 @@ public final class LocalFilesNodeController {
         root.addView(spApprove);
 
         CheckBox cbAuto = new CheckBox(tc);
-        cbAuto.setText("捕获到 VM 凭据后自动连接文件节点");
+        cbAuto.setText("各账号捕获到 VM 凭据后自动并行连接文件节点");
         cbAuto.setTextColor(textPrimary);
         cbAuto.setChecked(config.autoConnect);
         root.addView(cbAuto);
@@ -577,8 +980,9 @@ public final class LocalFilesNodeController {
                 config = next;
                 LocalFilesPolicy.ConfigStore.save(appCtx, next);
             }
-            if (shouldRevoke) nodeClient.revokeTaskGrant();
-            toast("已保存本地文件节点策略");
+            if (shouldRevoke) revokeAllTaskGrants();
+            reregisterAllCapabilitiesAsync();
+            toast("已保存策略并同步至全部在线账号");
         });
         root.addView(btnSavePolicy);
 
@@ -613,7 +1017,7 @@ public final class LocalFilesNodeController {
         row2.addView(btnTest);
 
         Button btnAudit = new Button(tc);
-        btnAudit.setText("📋 审计日志 (" + nodeClient.getAuditLog().size() + ")");
+        btnAudit.setText("📋 审计日志 (" + getAggregatedAuditLog().size() + ")");
         btnAudit.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         btnAudit.setOnClickListener(v -> showAuditLogDialog(activity, tc));
         row2.addView(btnAudit);
@@ -626,16 +1030,19 @@ public final class LocalFilesNodeController {
         tvNote.setText("内置强制黑名单：自动隔离 App 私有数据（WebView Cookie/账号库/Keystore）、系统目录（/proc /sys /system）、凭证与 .env 文件，并拒绝从 VM 下载 APK/脚本。");
         root.addView(tvNote);
 
-        MuseFilesNodeClient.StateListener listener = (st, msg) -> mainHandler.post(syncHeader);
-        nodeClient.addStateListener(listener);
-
+        PoolStateListener listener = (aid, st, msg) -> mainHandler.post(syncUi);
         AlertDialog dlg = new AlertDialog.Builder(activity)
-                .setTitle("本地文件节点（Muse 6.20 原生协议）")
+                .setTitle("本地文件节点（支持多账号并行）")
                 .setView(scroll)
                 .setPositiveButton("关闭", null)
                 .create();
-        dlg.setOnDismissListener(d -> nodeClient.removeStateListener(listener));
-        dlg.show();
+        dlg.setOnDismissListener(d -> poolStateListeners.remove(listener));
+        try {
+            dlg.show();
+            poolStateListeners.add(listener);
+        } catch (Throwable ignored) {
+            poolStateListeners.remove(listener);
+        }
     }
 
     private void showFolderListDialog(Activity act, Context tc, boolean isAllowList, Runnable onChanged) {
@@ -696,6 +1103,7 @@ public final class LocalFilesNodeController {
                     if (added) {
                         refresh.run();
                         onChanged.run();
+                        reregisterAllCapabilitiesAsync();
                     }
                     toast("已挂载：" + cp);
                 });
@@ -730,6 +1138,7 @@ public final class LocalFilesNodeController {
                         }
                         if (added) {
                             onChanged.run();
+                            if (isAllowList) reregisterAllCapabilitiesAsync();
                             toast("已添加：" + norm);
                         }
                     }
@@ -742,6 +1151,7 @@ public final class LocalFilesNodeController {
                         LocalFilesPolicy.ConfigStore.save(appCtx, next);
                     }
                     onChanged.run();
+                    if (isAllowList) reregisterAllCapabilitiesAsync();
                     toast("已清空");
                 })
                 .setNegativeButton("取消", null)
@@ -760,7 +1170,14 @@ public final class LocalFilesNodeController {
         box.addView(spCmd);
 
         EditText etArgs = new EditText(tc);
-        etArgs.setText("{\"path\":\"~\",\"limit\":10}");
+        LocalFilesPolicy.Config testerCfg;
+        synchronized (configLock) {
+            testerCfg = config.copy();
+        }
+        String defaultTestPath = (testerCfg.scopeMode == LocalFilesPolicy.ScopeMode.ALLOWLIST_ONLY
+                && !testerCfg.allowedFolders.isEmpty())
+                ? testerCfg.allowedFolders.get(0) : "~";
+        etArgs.setText("{\"path\":" + JSONObject.quote(defaultTestPath) + ",\"limit\":10}");
         etArgs.setTypeface(Typeface.MONOSPACE);
         etArgs.setTextSize(12f);
         box.addView(etArgs);
@@ -804,7 +1221,7 @@ public final class LocalFilesNodeController {
 
     private void showAuditLogDialog(Activity act, Context tc) {
         if (!isAlive(act)) return;
-        List<LocalFilesPolicy.AuditEntry> entries = nodeClient.getAuditLog();
+        List<LocalFilesPolicy.AuditEntry> entries = getAggregatedAuditLog();
         SimpleDateFormat fmt = new SimpleDateFormat("HH:mm:ss", Locale.US);
         StringBuilder sb = new StringBuilder();
         if (entries.isEmpty()) {
@@ -812,9 +1229,10 @@ public final class LocalFilesNodeController {
         } else {
             for (int i = entries.size() - 1; i >= 0; i--) {
                 LocalFilesPolicy.AuditEntry e = entries.get(i);
+                String acctTag = (e.accountName != null && !e.accountName.isEmpty()) ? ("[" + e.accountName + "] ") : "";
                 sb.append('[').append(fmt.format(new Date(e.timestampMs))).append("] ")
                         .append(e.ok ? "[OK] " : "[ERR] ")
-                        .append(e.command).append(" (").append(e.durationMs).append("ms)\n")
+                        .append(acctTag).append(e.command).append(" (").append(e.durationMs).append("ms)\n")
                         .append("  ").append(e.targetPath).append(" — ").append(e.summary).append("\n\n");
             }
         }
@@ -828,7 +1246,7 @@ public final class LocalFilesNodeController {
                     toast("已复制审计日志");
                 })
                 .setNeutralButton("清空", (d, w) -> {
-                    nodeClient.clearAuditLog();
+                    clearAggregatedAuditLog();
                     toast("已清空审计日志");
                 })
                 .setNegativeButton("关闭", null)

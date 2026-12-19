@@ -119,6 +119,11 @@ public class JarvisSessionStoreTest {
         assertTrue(js.contains("openClientChatUpload"));
         assertTrue(js.contains("__muse_chat_upload_bar"));
         assertTrue(js.contains("openSystemFilesUpload"));
+        // 悬浮上传条默认隐藏，仅按需或存在待发附件时展示
+        assertTrue(js.contains("barOpen:false"));
+        assertTrue(js.contains("window.__museJarvisToggleUploadBar"));
+        assertTrue(js.contains("window.__museJarvisSetUploadBarOpen"));
+        assertFalse(js.contains("hiddenChatUi:false"));
         // VM 网关过滤与 /hatch/fetch_vms 探测
         assertTrue(js.contains("isDisallowedBaseHost"));
         assertTrue(js.contains("vm_auth_token"));

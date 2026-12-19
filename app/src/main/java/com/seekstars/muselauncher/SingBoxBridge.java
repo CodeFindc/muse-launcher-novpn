@@ -28,9 +28,22 @@ public final class SingBoxBridge {
         void onResult(String localProxyUrl, String error);
     }
 
+    /** 原子启动结果：消除并发多账号读写静态 lastErrorPermanentConfig 产生的跨号 TOCTOU 竞态。 */
+    public static final class StartResult {
+        public final String localProxyUrl;
+        public final String error;
+        public final boolean permanentConfigError;
+
+        public StartResult(String localProxyUrl, String error, boolean permanentConfigError) {
+            this.localProxyUrl = localProxyUrl;
+            this.error = error == null ? "" : error;
+            this.permanentConfigError = permanentConfigError;
+        }
+    }
+
     private static final String TAG = "MuseSingBoxBridge";
     private static final long WORKER_STACK_BYTES = 2L * 1024 * 1024;
-    private static final int MAX_CONCURRENT_NODES = 16;
+    public static final int MAX_CONCURRENT_NODES = 16;
     private static final AtomicInteger GENERATION = new AtomicInteger(0);
     private static final ExecutorService WORKER = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(null, r, "singbox-worker", WORKER_STACK_BYTES);
@@ -49,6 +62,7 @@ public final class SingBoxBridge {
     private static String activeNodeUri = "";
     private static int activeLocalPort = -1;
     private static String lastError = "";
+    private static boolean lastErrorPermanentConfig = false;
 
     private SingBoxBridge() {
     }
@@ -78,6 +92,10 @@ public final class SingBoxBridge {
 
     public static synchronized String getLastError() {
         return lastError == null ? "" : lastError;
+    }
+
+    public static synchronized boolean isLastErrorPermanentConfig() {
+        return lastErrorPermanentConfig;
     }
 
     public static synchronized String getActiveLocalProxyUrl() {
@@ -127,9 +145,13 @@ public final class SingBoxBridge {
      * 若节点已在并行端口池中运行，0ms 直接返回；否则将其加入并行端口池并热重载一次。
      */
     public static synchronized String ensureStarted(String proxyUri) {
+        return ensureStartedDetailed(proxyUri).localProxyUrl;
+    }
+
+    public static synchronized StartResult ensureStartedDetailed(String proxyUri) {
         if (proxyUri == null || proxyUri.trim().isEmpty()) {
             stop();
-            return null;
+            return new StartResult(null, "empty proxy uri", true);
         }
         String normalized = proxyUri.trim();
         if (engine != null && engine.isRunning()) {
@@ -137,24 +159,40 @@ public final class SingBoxBridge {
             if (existingPort != null && existingPort > 0) {
                 activeNodeUri = normalized;
                 activeLocalPort = existingPort;
-                return "http://127.0.0.1:" + existingPort;
+                return new StartResult("http://127.0.0.1:" + existingPort, "", false);
             }
         } else {
             ACTIVE_NODE_PORTS.clear();
         }
         if (engine == null || !engine.isAvailable()) {
             lastError = "sing-box kernel (libbox.aar) not installed";
+            lastErrorPermanentConfig = true;
             Log.w(TAG, lastError);
-            return null;
+            return new StartResult(null, lastError, true);
         }
 
         int port = allocateFreeLocalPort();
         if (port <= 0) {
             lastError = "Failed to allocate local loopback port";
-            return null;
+            lastErrorPermanentConfig = false;
+            return new StartResult(null, lastError, false);
         }
 
-        LinkedHashMap<String, Integer> nextMap = new LinkedHashMap<>(ACTIVE_NODE_PORTS);
+        LinkedHashMap<String, Integer> prevMap = new LinkedHashMap<>(ACTIVE_NODE_PORTS);
+        boolean hadRunningHealthy = engine.isRunning() && !prevMap.isEmpty();
+
+        // 先独立校验新节点 URI 能否构造合法 sing-box 配置，失败直接返回且绝不破坏已在线健康节点
+        try {
+            SingBoxConfigBuilder.buildMultiNodeJson(java.util.Collections.singletonMap(normalized, port));
+        } catch (Throwable t) {
+            Throwable cause = t.getCause() != null ? t.getCause() : t;
+            lastError = cause.getMessage() != null ? cause.getMessage() : cause.getClass().getSimpleName();
+            lastErrorPermanentConfig = true;
+            Log.w(TAG, "Rejected invalid bridge URI without disrupting healthy nodes: " + lastError);
+            return new StartResult(null, lastError, true);
+        }
+
+        LinkedHashMap<String, Integer> nextMap = new LinkedHashMap<>(prevMap);
         nextMap.put(normalized, port);
         while (nextMap.size() > MAX_CONCURRENT_NODES) {
             Iterator<String> it = nextMap.keySet().iterator();
@@ -166,20 +204,45 @@ public final class SingBoxBridge {
             }
         }
 
+        String configJson;
         try {
-            String configJson = SingBoxConfigBuilder.buildMultiNodeJson(nextMap);
+            configJson = SingBoxConfigBuilder.buildMultiNodeJson(nextMap);
+        } catch (Throwable t) {
+            Throwable cause = t.getCause() != null ? t.getCause() : t;
+            lastError = cause.getMessage() != null ? cause.getMessage() : cause.getClass().getSimpleName();
+            lastErrorPermanentConfig = true;
+            Log.e(TAG, "Failed to build multi-node sing-box config: " + lastError);
+            return new StartResult(null, lastError, true);
+        }
+
+        try {
             engine.start(baseDir, workDir, tempDir, configJson);
             ACTIVE_NODE_PORTS.clear();
             ACTIVE_NODE_PORTS.putAll(nextMap);
             activeNodeUri = normalized;
             activeLocalPort = port;
             lastError = "";
-            return "http://127.0.0.1:" + port;
+            lastErrorPermanentConfig = false;
+            return new StartResult("http://127.0.0.1:" + port, "", false);
         } catch (Throwable t) {
             Throwable cause = t.getCause() != null ? t.getCause() : t;
             lastError = cause.getMessage() != null ? cause.getMessage() : cause.getClass().getSimpleName();
             Log.e(TAG, "Failed to start sing-box bridge: " + lastError);
-            // 若旧节点存在但新节点配置异常，尝试回退仅启动单节点失败时清理状态
+            // 优先回滚至原有健康节点集合：若回滚成功，证明引擎健康且是新节点配置被内核拒收，直接标记永久配置错防止每 30s 反复重启健康节点
+            if (hadRunningHealthy) {
+                try {
+                    String rollbackJson = SingBoxConfigBuilder.buildMultiNodeJson(prevMap);
+                    engine.start(baseDir, workDir, tempDir, rollbackJson);
+                    ACTIVE_NODE_PORTS.clear();
+                    ACTIVE_NODE_PORTS.putAll(prevMap);
+                    lastErrorPermanentConfig = true;
+                    return new StartResult(null, lastError, true);
+                } catch (Throwable rollbackErr) {
+                    Log.e(TAG, "Rollback to healthy sing-box nodes failed: " + rollbackErr.getMessage());
+                }
+            }
+            boolean looksPermanent = isPermanentConfigFailureMessage(lastError);
+            lastErrorPermanentConfig = looksPermanent;
             ACTIVE_NODE_PORTS.clear();
             activeNodeUri = "";
             activeLocalPort = -1;
@@ -187,12 +250,21 @@ public final class SingBoxBridge {
                 engine.stop();
             } catch (Throwable ignored) {
             }
-            return null;
+            return new StartResult(null, lastError, looksPermanent);
         }
     }
 
-    /** 停止本地桥接并释放全部端口。 */
+    private static boolean isPermanentConfigFailureMessage(String msg) {
+        if (msg == null || msg.isEmpty()) return false;
+        String lower = msg.toLowerCase(java.util.Locale.ROOT);
+        return lower.contains("invalid") || lower.contains("parse") || lower.contains("decode")
+                || lower.contains("missing") || lower.contains("unsupported") || lower.contains("unknown")
+                || lower.contains("uuid") || lower.contains("cipher") || lower.contains("json");
+    }
+
+    /** 停止本地桥接并释放全部端口（同步递增代次，作废在途异步启动回调）。 */
     public static synchronized void stop() {
+        GENERATION.incrementAndGet();
         ACTIVE_NODE_PORTS.clear();
         activeNodeUri = "";
         activeLocalPort = -1;

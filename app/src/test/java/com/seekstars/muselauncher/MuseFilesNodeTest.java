@@ -451,5 +451,104 @@ public class MuseFilesNodeTest {
         } finally {
             node.shutdown();
         }
+
+        // 9. 严格白名单模式拒错与注册 capabilities 必须列明当前授权目录
+        File extraAllow = new File(tempRoot, "allow_only_dir");
+        assertTrue(extraAllow.mkdirs());
+        String extraCanon = LocalFilesPolicy.normalizeCanonical(extraAllow);
+        config.scopeMode = LocalFilesPolicy.ScopeMode.ALLOWLIST_ONLY;
+        config.allowedFolders.clear();
+        config.allowedFolders.add(extraCanon);
+        LocalFilesPolicy.PathValidation outside = policy.validatePath("~");
+        assertFalse(outside.ok());
+        assertEquals("permission_denied", outside.errorCode);
+        assertTrue(outside.errorMessage.contains(extraCanon));
+        JSONObject allowCaps = MuseFilesNodeClient.Protocol.buildRegisterCapabilitiesPayload(
+                "cid-allow", "Android", MuseFilesNodeClient.PLATFORM_ANDROID, MuseFilesNodeClient.CLIENT_VERSION,
+                workspaceHome.getCanonicalPath(), true, config.allowedFolders);
+        String listDesc = allowCaps.getJSONObject("capabilities").getJSONObject("device_commands")
+                .getJSONObject("files.list").getJSONObject("required").getJSONObject("path").getString("description");
+        assertTrue(listDesc.contains("Allowlist mode is active"));
+        assertTrue(listDesc.contains(extraCanon));
+
+        // 10. 多账号独立 MuseFilesNodeClient 并发隔离、OkHttp 并发槽位、SOCKS5 线程凭据隔离与全 13 工具白名单回归
+        assertTrue("OkHttp shared dispatcher must allow >= 64 concurrent Noise sockets per host",
+                NativeNoiseClient.sharedMaxRequestsPerHostForTests() >= 64);
+
+        // P0-#2 & P1-#5 & P2: 模拟 SocksSocketImpl 真实 6 参调用（RequestorType.SERVER + "SOCKS5"）与 IPv6 方括号剥离
+        ProxyAuthenticatorRegistry.clearForTests();
+        ProxyAuthenticatorRegistry.register("gate.res.example", 1080, "global-fallback", "p0");
+        ProxyAuthenticatorRegistry.setThreadCredential("gate.res.example", 1080, "acctA-session", "pA");
+        java.net.PasswordAuthentication socksAuth = java.net.Authenticator.requestPasswordAuthentication(
+                "gate.res.example", java.net.InetAddress.getLoopbackAddress(), 1080,
+                "SOCKS5", "SOCKS authentication", null);
+        assertNotNull("SocksSocketImpl 6-arg Authenticator call must resolve thread credential", socksAuth);
+        assertEquals("acctA-session", socksAuth.getUserName());
+        ProxyAuthenticatorRegistry.clearThreadCredential();
+        java.net.PasswordAuthentication socksFallback = java.net.Authenticator.requestPasswordAuthentication(
+                "gate.res.example", java.net.InetAddress.getLoopbackAddress(), 1080,
+                "SOCKS5", "SOCKS authentication", null);
+        assertNotNull(socksFallback);
+        assertEquals("global-fallback", socksFallback.getUserName());
+        ProxyAuthenticatorRegistry.register("[::1]", 1088, "ipv6-user", "p6");
+        assertEquals("ipv6-user", ProxyAuthenticatorRegistry.lookup("::1", 1088).getUserName());
+
+        // P1-#6: formatAcceptLanguage 幂等，二次调用绝不产生重复权重
+        String langOnce = FingerprintProfile.formatAcceptLanguage("en-US");
+        assertEquals("en-US,en;q=0.9", langOnce);
+        assertEquals(langOnce, FingerprintProfile.formatAcceptLanguage(langOnce));
+
+        // P1-#3 & P2: 白名单模式全部 13 项工具均不泄露私有工作区路径，超 8 目录显示 (+N more)，支持 ~/ 展开
+        List<String> tenDirs = new ArrayList<>();
+        for (int i = 1; i <= 10; i++) tenDirs.add("/storage/emulated/0/Dir" + i + "/");
+        JSONObject allowAll13 = LocalFilesCommandEngine.buildOfficialDeviceCommandsJson("/private/secret_ws", true, tenDirs);
+        String all13Str = allowAll13.toString();
+        assertFalse(all13Str.contains("secret_ws"));
+        assertTrue(all13Str.contains("(+2 more)"));
+        for (String cmd : LocalFilesCommandEngine.ALL_COMMANDS) {
+            assertTrue("Missing allowlist hint in " + cmd, allowAll13.getJSONObject(cmd).toString().contains("Allowlist mode is active"));
+        }
+        JSONObject expandedTilde = LocalFilesCommandEngine.buildOfficialDeviceCommandsJson(
+                "/ws_root", true, java.util.Collections.singletonList("~/docs"));
+        assertTrue(expandedTilde.getJSONObject("files.list").toString().contains("/ws_root/docs"));
+
+        // P2: allowedFolders 含 ~/ 前缀条目必须正确展开
+        File subInWs = new File(workspaceHome, "sub_allow");
+        assertTrue(subInWs.mkdirs());
+        config.scopeMode = LocalFilesPolicy.ScopeMode.ALLOWLIST_ONLY;
+        config.allowedFolders.clear();
+        config.allowedFolders.add("~/sub_allow");
+        assertTrue(policy.validatePath(new File(subInWs, "a.txt").getAbsolutePath()).ok());
+
+        MuseFilesNodeClient nodeA = new MuseFilesNodeClient(() -> config, engine);
+        MuseFilesNodeClient nodeB = new MuseFilesNodeClient(() -> config, engine);
+        try {
+            nodeA.start(new MuseFilesNodeClient.EndpointConfig(101L, "Acct-US", "cid-101",
+                    "https://127.0.0.1:1/", "vm-101", "jwt-101", "", "ua1", "socks5://127.0.0.1:1", "en-US", "Pixel 9"));
+            nodeB.start(new MuseFilesNodeClient.EndpointConfig(202L, "Acct-JP", "cid-202",
+                    "https://127.0.0.1:1/", "vm-202", "jwt-202", "", "ua2", "socks5://127.0.0.1:2", "ja-JP", "SM-S928B"));
+            assertEquals(101L, nodeA.getActiveAccountId());
+            assertEquals(202L, nodeB.getActiveAccountId());
+            assertEquals("socks5://127.0.0.1:1", nodeA.getActiveProxy());
+            assertEquals("socks5://127.0.0.1:2", nodeB.getActiveProxy());
+
+            // 停止账号 A 绝不影响账号 B
+            nodeA.stop();
+            assertEquals(MuseFilesNodeClient.ConnectionState.STOPPED, nodeA.getState());
+            assertEquals(202L, nodeB.getActiveAccountId());
+            assertEquals("socks5://127.0.0.1:2", nodeB.getActiveProxy());
+
+            LocalFilesPolicy.ApprovalRequest req = new LocalFilesPolicy.ApprovalRequest(
+                    "inv-1", "files.write", "write file", "{}", false, 202L, "Acct-JP");
+            assertEquals(202L, req.accountId);
+            assertEquals("Acct-JP", req.accountName);
+            LocalFilesPolicy.AuditEntry ae = new LocalFilesPolicy.AuditEntry(
+                    1234L, "files.list", "~", true, "ok", 5L, 202L, "Acct-JP");
+            assertEquals(202L, ae.accountId);
+            assertEquals("Acct-JP", ae.accountName);
+        } finally {
+            nodeA.shutdown();
+            nodeB.shutdown();
+        }
     }
 }

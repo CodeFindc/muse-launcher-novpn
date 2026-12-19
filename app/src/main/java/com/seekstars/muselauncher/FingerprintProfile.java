@@ -431,6 +431,10 @@ public final class FingerprintProfile {
         if (lang == null) return "";
         String trimmed = lang.trim();
         if (trimmed.isEmpty()) return "";
+        // 幂等保护：若已格式化（含逗号或分号权重），直接原样返回防止二次调用产生重复 q=0.9
+        if (trimmed.indexOf(',') >= 0 || trimmed.indexOf(';') >= 0) {
+            return trimmed;
+        }
         int dash = trimmed.indexOf('-');
         if (dash > 0) {
             return trimmed + "," + trimmed.substring(0, dash) + ";q=0.9";
