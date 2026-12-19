@@ -47,7 +47,25 @@ public final class NativeNoiseClient {
     private static final int FS_WRITE_CHUNK_BYTES = 512 * 1024; // 524288，与网页 web-uploader.js 一致
     private static final long MAX_WS_QUEUE_BYTES = 4L * 1024L * 1024L; // 低于 OkHttp 16MiB 队列硬上限
     private static final int SERVICE_DAEMON = 0;
-    private static final String APP_ID = "hatch-web";
+    private static final String DEFAULT_APP_ID = "hatch-web";
+    private static final String DEFAULT_APP_VERSION = "2";
+    public static final String OFFICIAL_NODE_APP_ID = "1831149514895559";
+    public static final String OFFICIAL_NODE_APP_VERSION = "6.20.0.0";
+
+    public interface EventStreamListener {
+        void onChunk(byte[] data);
+        void onEnded(String reason);
+    }
+
+    public static final class SubscribeResult {
+        public final HttpResult response;
+        public final long streamId;
+
+        public SubscribeResult(HttpResult response, long streamId) {
+            this.response = response;
+            this.streamId = streamId;
+        }
+    }
 
     private static final long ASSEMBLY_TTL_MS = 60_000L;
     private static final int MAX_ASSEMBLIES = 64;
@@ -79,6 +97,8 @@ public final class NativeNoiseClient {
     private final String rawProxy;
     private final String acceptLanguage;
     private final int timeoutMs;
+    private final String appId;
+    private final String appVersion;
     private OkHttpClient http;
     private volatile WebSocket ws;
     private CountDownLatch opened;
@@ -107,6 +127,8 @@ public final class NativeNoiseClient {
         final ByteArrayOutputStream body = new ByteArrayOutputStream();
         final OutputStream streamOut;
         final JarvisFsClient.ProgressCallback progressCallback;
+        final EventStreamListener eventListener;
+        volatile boolean eventEnded;
         volatile long expectedTotal;
         volatile long writtenBytes;
         volatile long lastActivityAt = System.currentTimeMillis();
@@ -114,13 +136,23 @@ public final class NativeNoiseClient {
         volatile int status;
 
         Pending() {
-            this(null, -1L, null);
+            this(null, -1L, null, null);
         }
 
         Pending(OutputStream streamOut, long expectedTotal, JarvisFsClient.ProgressCallback progressCallback) {
+            this(streamOut, expectedTotal, progressCallback, null);
+        }
+
+        Pending(OutputStream streamOut, long expectedTotal, JarvisFsClient.ProgressCallback progressCallback,
+                EventStreamListener eventListener) {
             this.streamOut = streamOut;
             this.expectedTotal = expectedTotal;
             this.progressCallback = progressCallback;
+            this.eventListener = eventListener;
+        }
+
+        boolean isEventStream() {
+            return eventListener != null;
         }
     }
 
@@ -141,6 +173,13 @@ public final class NativeNoiseClient {
 
     public NativeNoiseClient(String edgeBaseUrl, String vmId, String jwt, String notaryToken,
                              String userAgent, String rawProxy, String acceptLanguage) {
+        this(edgeBaseUrl, vmId, jwt, notaryToken, userAgent, rawProxy, acceptLanguage,
+                DEFAULT_APP_ID, DEFAULT_APP_VERSION);
+    }
+
+    public NativeNoiseClient(String edgeBaseUrl, String vmId, String jwt, String notaryToken,
+                             String userAgent, String rawProxy, String acceptLanguage,
+                             String appId, String appVersion) {
         this.edgeBaseUrl = (edgeBaseUrl == null || edgeBaseUrl.trim().isEmpty())
                 ? "https://hatch.metaaivm.com/" : edgeBaseUrl.trim();
         this.vmId = vmId == null ? "" : vmId.trim();
@@ -152,6 +191,8 @@ public final class NativeNoiseClient {
         String fmtLang = FingerprintProfile.formatAcceptLanguage(acceptLanguage);
         this.acceptLanguage = (fmtLang != null && !fmtLang.isEmpty()) ? fmtLang : "en-US,en;q=0.9";
         this.timeoutMs = 120_000;
+        this.appId = (appId == null || appId.trim().isEmpty()) ? DEFAULT_APP_ID : appId.trim();
+        this.appVersion = (appVersion == null || appVersion.trim().isEmpty()) ? DEFAULT_APP_VERSION : appVersion.trim();
     }
 
     public String proxyMode() {
@@ -174,8 +215,8 @@ public final class NativeNoiseClient {
         sb.append("?vm_id=").append(enc(vmId));
         sb.append("&auth_token=").append(enc(jwt));
         if (!notaryToken.isEmpty()) sb.append("&notary_token=").append(enc(notaryToken));
-        sb.append("&app_id=").append(enc(APP_ID));
-        sb.append("&app_version=2");
+        sb.append("&app_id=").append(enc(appId));
+        sb.append("&app_version=").append(enc(appVersion));
         sb.append("&request_id=").append(enc(UUID.randomUUID().toString()));
         return sb.toString();
     }
@@ -234,18 +275,31 @@ public final class NativeNoiseClient {
         if (o != null) o.countDown();
         CountDownLatch h = handshakeDone;
         if (h != null) h.countDown();
-        for (Pending p : pending.values()) {
+        List<Runnable> endNotifications = new ArrayList<>();
+        for (Map.Entry<Long, Pending> e : new ArrayList<>(pending.entrySet())) {
+            Pending p = e.getValue();
             synchronized (p) {
+                String msg = "Noise 通道失败 [" + stage + " proxy=" + proxyMode + "] "
+                        + (t == null ? "unknown" : (t.getClass().getName() + ": " + (t.getMessage() == null ? "(no message)" : t.getMessage())));
+                if (p.isEventStream() && !p.eventEnded) {
+                    p.eventEnded = true;
+                    pending.remove(e.getKey());
+                    final EventStreamListener listener = p.eventListener;
+                    final String reason = msg;
+                    endNotifications.add(() -> listener.onEnded(reason));
+                }
                 if (p.result == null) {
                     HttpResult r = new HttpResult();
                     r.status = p.status;
                     r.bytesTransferred = p.writtenBytes;
-                    r.error = "Noise 通道失败 [" + stage + " proxy=" + proxyMode + "] "
-                            + (t == null ? "unknown" : (t.getClass().getName() + ": " + (t.getMessage() == null ? "(no message)" : t.getMessage())));
+                    r.error = msg;
                     p.result = r;
                 }
             }
             p.done.countDown();
+        }
+        for (Runnable r : endNotifications) {
+            try { r.run(); } catch (Throwable ignored) {}
         }
     }
 
@@ -430,41 +484,119 @@ public final class NativeNoiseClient {
         Proto.ServiceFrameData sf = Proto.readServiceFrame(sr.payload);
         Pending p = pending.get(sf.streamId);
         if (p == null) return;
+        byte[] eventChunkToDeliver = null;
+        String eventEndReason = null;
+        EventStreamListener listener = p.eventListener;
         synchronized (p) {
-            if (p.result != null) return;
-            if (sf.response != null) {
-                Proto.ApplicationResponseData ar = Proto.readApplicationResponse(sf.response);
-                p.gotResponse = true;
-                p.status = ar.status;
-                p.lastActivityAt = System.currentTimeMillis();
-                if (ar.contentLength > 0) {
-                    p.expectedTotal = ar.contentLength;
+            if (p.isEventStream()) {
+                if (p.eventEnded) return;
+                if (sf.response != null) {
+                    Proto.ApplicationResponseData ar = Proto.readApplicationResponse(sf.response);
+                    p.gotResponse = true;
+                    p.status = ar.status;
+                    p.lastActivityAt = System.currentTimeMillis();
+                    if (ar.status >= 200 && ar.status < 300) {
+                        if (p.result == null) {
+                            HttpResult open = new HttpResult();
+                            open.status = ar.status;
+                            p.result = open;
+                            p.done.countDown();
+                        }
+                        if (ar.body != null && ar.body.length > 0) {
+                            eventChunkToDeliver = ar.body;
+                        }
+                        if (ar.endBody) {
+                            p.eventEnded = true;
+                            pending.remove(sf.streamId);
+                            eventEndReason = "eof";
+                        }
+                    } else {
+                        if (ar.body != null && ar.body.length > 0) p.body.write(ar.body, 0, ar.body.length);
+                        if (ar.endBody) {
+                            p.eventEnded = true;
+                            pending.remove(sf.streamId);
+                            finishPendingSuccess(p);
+                            eventEndReason = "http_" + ar.status;
+                        }
+                    }
+                } else if (sf.bodyChunk != null) {
+                    Proto.BodyChunkData bc = Proto.readBodyChunk(sf.bodyChunk);
+                    p.lastActivityAt = System.currentTimeMillis();
+                    if (p.status >= 200 && p.status < 300) {
+                        if (bc.data != null && bc.data.length > 0) {
+                            eventChunkToDeliver = bc.data;
+                        }
+                        if (bc.endBody) {
+                            p.eventEnded = true;
+                            pending.remove(sf.streamId);
+                            eventEndReason = "eof";
+                        }
+                    } else {
+                        if (bc.data != null && bc.data.length > 0) p.body.write(bc.data, 0, bc.data.length);
+                        if (bc.endBody) {
+                            p.eventEnded = true;
+                            pending.remove(sf.streamId);
+                            finishPendingSuccess(p);
+                            eventEndReason = "http_" + p.status;
+                        }
+                    }
+                } else if (sf.reset != null) {
+                    Proto.ResetData rd = Proto.readReset(sf.reset);
+                    p.eventEnded = true;
+                    pending.remove(sf.streamId);
+                    HttpResult r = new HttpResult();
+                    r.streamReset = true;
+                    r.resetCode = rd.code;
+                    r.error = "Noise stream reset code=" + rd.code
+                            + (rd.reason.isEmpty() ? "" : (" reason=" + rd.reason));
+                    if (p.result == null) {
+                        p.result = r;
+                        p.done.countDown();
+                    }
+                    eventEndReason = r.error;
                 }
-                if (!appendResponseBytes(p, ar.body)) {
-                    return;
+            } else {
+                if (p.result != null) return;
+                if (sf.response != null) {
+                    Proto.ApplicationResponseData ar = Proto.readApplicationResponse(sf.response);
+                    p.gotResponse = true;
+                    p.status = ar.status;
+                    p.lastActivityAt = System.currentTimeMillis();
+                    if (ar.contentLength > 0) {
+                        p.expectedTotal = ar.contentLength;
+                    }
+                    if (!appendResponseBytes(p, ar.body)) {
+                        return;
+                    }
+                    if (ar.endBody) {
+                        finishPendingSuccess(p);
+                    }
+                } else if (sf.bodyChunk != null) {
+                    Proto.BodyChunkData bc = Proto.readBodyChunk(sf.bodyChunk);
+                    p.lastActivityAt = System.currentTimeMillis();
+                    if (!appendResponseBytes(p, bc.data)) {
+                        return;
+                    }
+                    if (bc.endBody) {
+                        finishPendingSuccess(p);
+                    }
+                } else if (sf.reset != null) {
+                    Proto.ResetData rd = Proto.readReset(sf.reset);
+                    HttpResult r = new HttpResult();
+                    r.streamReset = true;
+                    r.resetCode = rd.code;
+                    r.error = "Noise stream reset code=" + rd.code
+                            + (rd.reason.isEmpty() ? "" : (" reason=" + rd.reason));
+                    p.result = r;
+                    p.done.countDown();
                 }
-                if (ar.endBody) {
-                    finishPendingSuccess(p);
-                }
-            } else if (sf.bodyChunk != null) {
-                Proto.BodyChunkData bc = Proto.readBodyChunk(sf.bodyChunk);
-                p.lastActivityAt = System.currentTimeMillis();
-                if (!appendResponseBytes(p, bc.data)) {
-                    return;
-                }
-                if (bc.endBody) {
-                    finishPendingSuccess(p);
-                }
-            } else if (sf.reset != null) {
-                Proto.ResetData rd = Proto.readReset(sf.reset);
-                HttpResult r = new HttpResult();
-                r.streamReset = true;
-                r.resetCode = rd.code;
-                r.error = "Noise stream reset code=" + rd.code
-                        + (rd.reason.isEmpty() ? "" : (" reason=" + rd.reason));
-                p.result = r;
-                p.done.countDown();
             }
+        }
+        if (eventChunkToDeliver != null && listener != null) {
+            try { listener.onChunk(eventChunkToDeliver); } catch (Throwable ignored) {}
+        }
+        if (eventEndReason != null && listener != null) {
+            try { listener.onEnded(eventEndReason); } catch (Throwable ignored) {}
         }
     }
 
@@ -629,24 +761,76 @@ public final class NativeNoiseClient {
     }
 
     private List<String[]> buildBaseHeaders(String contentType) {
+        return buildBaseHeaders(contentType, null);
+    }
+
+    private List<String[]> buildBaseHeaders(String contentType, List<String[]> extraHeaders) {
         List<String[]> headers = new ArrayList<>();
         if (contentType != null && !contentType.isEmpty()) {
             headers.add(new String[]{"Content-Type", contentType});
         }
         headers.add(new String[]{"x-request-id", UUID.randomUUID().toString()});
-        headers.add(new String[]{"x-app-id", APP_ID});
+        headers.add(new String[]{"x-app-id", appId});
         headers.add(new String[]{"Accept-Language", acceptLanguage});
         headers.add(new String[]{"Accept", "application/json, */*"});
+        if (extraHeaders != null) {
+            headers.addAll(extraHeaders);
+        }
         return headers;
     }
 
     /** 在已建立的 Noise 连接上发送普通请求（不关闭连接，供复用）。 */
     public HttpResult requestOnOpen(String verb, String path, String contentType, byte[] body) throws Exception {
+        return requestOnOpenWithHeaders(verb, path, contentType, body, null);
+    }
+
+    public HttpResult requestOnOpenWithHeaders(String verb, String path, String contentType,
+                                               byte[] body, List<String[]> extraHeaders) throws Exception {
         if (!isConnected()) connect();
         stage = "request:" + path;
         Pending p = new Pending();
-        long streamId = startRequest(verb, path, buildBaseHeaders(contentType), body, true, p);
+        long streamId = startRequest(verb, path, buildBaseHeaders(contentType, extraHeaders), body, true, p);
         return await(p, streamId);
+    }
+
+    /**
+     * 订阅长连接事件流（对应官方 GatewayRpc.SubscribeAsync("/chat/subscribe")）：
+     * 收到 2xx ResponseHead 后立即返回 SubscribeResult，后续 BodyChunk 持续回调 listener。
+     */
+    public SubscribeResult subscribeStream(String path, byte[] body, EventStreamListener listener,
+                                           long openTimeoutMs) throws Exception {
+        if (listener == null) throw new IllegalArgumentException("listener is null");
+        if (!isConnected()) connect();
+        stage = "subscribe:" + path;
+        Pending p = new Pending(null, -1L, null, listener);
+        byte[] payload = (body == null || body.length == 0) ? "{}".getBytes(StandardCharsets.UTF_8) : body;
+        long streamId = startRequest("POST", path, buildBaseHeaders("application/json"), payload, true, p);
+        long waitMs = Math.max(3_000L, openTimeoutMs);
+        if (!p.done.await(waitMs, TimeUnit.MILLISECONDS)) {
+            pending.remove(streamId);
+            HttpResult timeout = new HttpResult();
+            timeout.error = "订阅打开超时 [" + path + "]";
+            return new SubscribeResult(timeout, streamId);
+        }
+        HttpResult res = p.result != null ? p.result : new HttpResult();
+        if (!res.ok()) {
+            pending.remove(streamId);
+        }
+        return new SubscribeResult(res, streamId);
+    }
+
+    public void unsubscribeStream(long streamId) {
+        if (streamId <= 0) return;
+        Pending removed = pending.remove(streamId);
+        if (removed != null) {
+            synchronized (removed) { removed.eventEnded = true; }
+        }
+        if (isConnected()) {
+            try {
+                byte[] reset = Proto.writeReset(0, "client_unsubscribe");
+                sendServiceFrame(streamId, Proto.writeServiceFrameReset(streamId, reset));
+            } catch (Throwable ignored) {}
+        }
     }
 
     /**
@@ -1196,6 +1380,13 @@ public final class NativeNoiseClient {
             return b;
         }
 
+        static byte[] writeReset(int code, String reason) {
+            Writer w = new Writer();
+            w.varintField(1, code);
+            if (reason != null && !reason.isEmpty()) w.string(2, reason);
+            return w.toByteArray();
+        }
+
         static ResetData readReset(byte[] data) {
             ResetData rd = new ResetData();
             Reader r = new Reader(data);
@@ -1221,6 +1412,13 @@ public final class NativeNoiseClient {
             Writer w = new Writer();
             w.varintField(1, streamId);
             w.bytes(4, bodyChunk);
+            return w.toByteArray();
+        }
+
+        static byte[] writeServiceFrameReset(long streamId, byte[] reset) {
+            Writer w = new Writer();
+            w.varintField(1, streamId);
+            w.bytes(5, reset);
             return w.toByteArray();
         }
 

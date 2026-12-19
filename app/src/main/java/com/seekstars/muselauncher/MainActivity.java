@@ -562,6 +562,8 @@ public class MainActivity extends AppCompatActivity {
         globalSettingsTitle = findViewById(R.id.globalSettingsTitle);
         globalSettingsBadge = findViewById(R.id.globalSettingsBadge);
         autoApproveLevel = store.getAutoApproveLevel();
+        localFilesNodeController = new LocalFilesNodeController(getApplicationContext());
+        localFilesNodeController.attachActivity(this);
         bgKeepAliveEnabled = store.isBgKeepAliveEnabled();
         if (bgKeepAliveEnabled) {
             KeepAliveService.start(this, Math.max(1, webViews.size()));
@@ -2164,6 +2166,7 @@ public class MainActivity extends AppCompatActivity {
                 if (request != null && request.getUrl() != null) {
                     JarvisSessionStore.captureFromNativeRequest(
                             captureAppCtx, captureAccountId, request.getUrl().toString(), request.getRequestHeaders());
+                    notifyLocalFilesNodeCredentialsCaptured(captureAccountId);
                 }
                 return super.shouldInterceptRequest(view, request);
             }
@@ -2475,6 +2478,7 @@ public class MainActivity extends AppCompatActivity {
             case "captured":
                 JarvisSessionStore.captureFromJsHook(appCtx, accountId,
                         msg.optString("url", ""), msg.optString("auth", ""), msg.optString("dir", ""));
+                notifyLocalFilesNodeCredentialsCaptured(accountId);
                 break;
             case "trace":
                 JarvisSessionStore.recordTrace(accountId,
@@ -2763,6 +2767,7 @@ public class MainActivity extends AppCompatActivity {
                 if (request != null && request.getUrl() != null) {
                     JarvisSessionStore.captureFromNativeRequest(
                             getApplicationContext(), accountId, request.getUrl().toString(), request.getRequestHeaders());
+                    notifyLocalFilesNodeCredentialsCaptured(accountId);
                 }
                 return super.shouldInterceptRequest(view, request);
             }
@@ -4001,6 +4006,10 @@ public class MainActivity extends AppCompatActivity {
         webInjectWatchdogs.clear();
         AttachmentStagingHelper.wipeAllStagingFiles(getCacheDir());
         HatchNativeChannel.evictIdleConnectionsAsync(true);
+        if (localFilesNodeController != null) {
+            localFilesNodeController.shutdown();
+            localFilesNodeController = null;
+        }
         LocalTurnProxyServer.getInstance().stop();
         bridgeExecutor.shutdownNow();
         uploadStageExecutor.shutdownNow();
@@ -5611,6 +5620,9 @@ public class MainActivity extends AppCompatActivity {
         target.setVisibility(View.VISIBLE);
         target.bringToFront();
         currentWebView = target;
+        if (localFilesNodeController != null) {
+            localFilesNodeController.onAccountSwitched(a);
+        }
 
         if (!isNewWebView && (reloadingAfterError || proxyChanged)) {
             // 严格等待目标代理真正生效后再 onResume/reload，杜绝跨代理异步竞态串 IP
@@ -6652,7 +6664,24 @@ public class MainActivity extends AppCompatActivity {
                 }
                 ProxyHelper.applyForAccount(account.id, account.proxy, callback);
             }
+
+            @Override
+            public void openLocalFilesNode(Account account) {
+                if (localFilesNodeController != null && account != null) {
+                    localFilesNodeController.showManagerDialog(MainActivity.this, themedContext(), account);
+                }
+            }
         });
+    }
+
+    private LocalFilesNodeController localFilesNodeController;
+
+    private void notifyLocalFilesNodeCredentialsCaptured(long accountId) {
+        LocalFilesNodeController ctrl = localFilesNodeController;
+        AccountsStore st = store;
+        if (ctrl == null || st == null || accountId <= 0) return;
+        Account acct = st.findById(accountId);
+        if (acct != null) ctrl.onCredentialsCaptured(acct);
     }
 
     /** 抽屉账号列表的拖动落点处理（跳过非独立账号行，兼容联合工作组卡片）。 */

@@ -71,6 +71,7 @@ public final class AccountToolboxHelper {
         /** 配置隔离 WebView；当系统不支持 DOCUMENT_START_SCRIPT 时返回兜底指纹注入脚本，否则返回空串。 */
         String configureIsolatedWebView(WebView webView, Account account);
         void ensureAccountProxy(Account account, ProxyHelper.ApplyCallback callback);
+        default void openLocalFilesNode(Account account) {}
     }
 
     private static final String PREF_TOOLBOX = "account_toolbox_prefs";
@@ -186,6 +187,13 @@ public final class AccountToolboxHelper {
         TextView tvSub = root.findViewById(R.id.tbAccountSubtitle);
         tvSub.setText("当前触发账号：" + account.name + "（数据区全账号共享）");
         root.findViewById(R.id.tbBtnClose).setOnClickListener(v -> dialog.dismiss());
+        View btnLocalNode = root.findViewById(R.id.tbBtnLocalFilesNode);
+        if (btnLocalNode != null) {
+            btnLocalNode.setOnClickListener(v -> {
+                dialog.dismiss();
+                if (bridge != null) bridge.openLocalFilesNode(account);
+            });
+        }
         root.findViewById(R.id.tbBtnFiles).setOnClickListener(v -> {
             dialog.dismiss();
             Intent intent = new Intent(activityCtx, FileManagerActivity.class);

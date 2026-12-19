@@ -74,6 +74,20 @@
         </LinearLayout>
 
         <TextView
+            android:id="@+id/tbBtnLocalFilesNode"
+            android:layout_width="wrap_content"
+            android:layout_height="32dp"
+            android:layout_marginEnd="6dp"
+            android:background="@drawable/bg_pill_btn_muted"
+            android:gravity="center"
+            android:paddingStart="10dp"
+            android:paddingEnd="10dp"
+            android:text="文件节点"
+            android:textColor="@color/blue"
+            android:textSize="12sp"
+            android:textStyle="bold" />
+
+        <TextView
             android:id="@+id/tbBtnFiles"
             android:layout_width="wrap_content"
             android:layout_height="32dp"
