@@ -14,10 +14,8 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
-import java.net.Authenticator;
 import java.net.HttpURLConnection;
 import java.net.InetSocketAddress;
-import java.net.PasswordAuthentication;
 import java.net.Proxy;
 import java.net.URI;
 import java.net.URL;
@@ -30,8 +28,6 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
@@ -52,8 +48,6 @@ public final class JarvisFsClient {
     public static final int DEFAULT_UPLOAD_ATTEMPTS = 3;
     private static final AtomicLong SEQ = new AtomicLong(0);
     private static final SecureRandom RAND = new SecureRandom();
-    private static final ConcurrentHashMap<String, PasswordAuthentication> PROXY_AUTH_TABLE = new ConcurrentHashMap<>();
-    private static final AtomicBoolean PROXY_AUTH_INSTALLED = new AtomicBoolean(false);
 
     public static final String DEFAULT_USER_AGENT =
             "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36";
@@ -63,26 +57,32 @@ public final class JarvisFsClient {
     private final String rawProxy;
     private final String cookieHeader;
     private final String userAgent;
+    private final String acceptLanguage;
     private final int defaultTimeoutMs;
 
     public JarvisFsClient(String baseUrl, String jwt) {
-        this(baseUrl, jwt, null, null, null, 600_000);
+        this(baseUrl, jwt, null, null, null, null, 600_000);
     }
 
     public JarvisFsClient(String baseUrl, String jwt, String rawProxy) {
-        this(baseUrl, jwt, rawProxy, null, null, 600_000);
+        this(baseUrl, jwt, rawProxy, null, null, null, 600_000);
     }
 
     public JarvisFsClient(String baseUrl, String jwt, String rawProxy, String cookieHeader) {
-        this(baseUrl, jwt, rawProxy, cookieHeader, null, 600_000);
+        this(baseUrl, jwt, rawProxy, cookieHeader, null, null, 600_000);
     }
 
     public JarvisFsClient(String baseUrl, String jwt, String rawProxy, String cookieHeader, int defaultTimeoutMs) {
-        this(baseUrl, jwt, rawProxy, cookieHeader, null, defaultTimeoutMs);
+        this(baseUrl, jwt, rawProxy, cookieHeader, null, null, defaultTimeoutMs);
     }
 
     public JarvisFsClient(String baseUrl, String jwt, String rawProxy, String cookieHeader,
                           String userAgent, int defaultTimeoutMs) {
+        this(baseUrl, jwt, rawProxy, cookieHeader, userAgent, null, defaultTimeoutMs);
+    }
+
+    public JarvisFsClient(String baseUrl, String jwt, String rawProxy, String cookieHeader,
+                          String userAgent, String acceptLanguage, int defaultTimeoutMs) {
         if (baseUrl == null || !baseUrl.startsWith("https://")) {
             throw new IllegalArgumentException("baseUrl must start with https:// (cleartext traffic is disabled)");
         }
@@ -91,15 +91,15 @@ public final class JarvisFsClient {
         this.rawProxy = rawProxy == null ? "" : rawProxy.trim();
         this.cookieHeader = cookieHeader == null ? "" : cookieHeader.trim();
         this.userAgent = (userAgent != null && !userAgent.trim().isEmpty()) ? userAgent.trim() : DEFAULT_USER_AGENT;
+        String fmtLang = FingerprintProfile.formatAcceptLanguage(acceptLanguage);
+        this.acceptLanguage = (fmtLang != null && !fmtLang.isEmpty()) ? fmtLang : "en-US,en;q=0.9";
         this.defaultTimeoutMs = defaultTimeoutMs;
     }
 
     private void applyAuthHeaders(HttpURLConnection conn) {
         conn.setRequestProperty("User-Agent", userAgent);
         conn.setRequestProperty("Accept", "application/json, */*");
-        String lang = Locale.getDefault().toLanguageTag();
-        if (lang == null || lang.isEmpty()) lang = "zh-CN";
-        conn.setRequestProperty("Accept-Language", lang);
+        conn.setRequestProperty("Accept-Language", acceptLanguage);
         conn.setRequestProperty("Origin", "https://muse.ai");
         conn.setRequestProperty("Referer", "https://muse.ai/");
         if (!jwt.isEmpty()) {
@@ -354,21 +354,7 @@ public final class JarvisFsClient {
             throw new IOException("账号代理地址无效，已阻止直连");
         }
         if (spec.user != null) {
-            System.setProperty("jdk.http.auth.tunneling.disabledSchemes", "");
-            String authKey = spec.host.toLowerCase(Locale.ROOT) + ":" + spec.port;
-            PROXY_AUTH_TABLE.put(authKey, new PasswordAuthentication(spec.user, spec.pass.toCharArray()));
-            if (PROXY_AUTH_INSTALLED.compareAndSet(false, true)) {
-                Authenticator.setDefault(new Authenticator() {
-                    @Override
-                    protected PasswordAuthentication getPasswordAuthentication() {
-                        if (getRequestorType() == RequestorType.PROXY && getRequestingHost() != null) {
-                            String k = getRequestingHost().toLowerCase(Locale.ROOT) + ":" + getRequestingPort();
-                            return PROXY_AUTH_TABLE.get(k);
-                        }
-                        return null;
-                    }
-                });
-            }
+            ProxyAuthenticatorRegistry.register(spec.host, spec.port, spec.user, spec.pass);
         }
         Proxy proxy = new Proxy(spec.type, InetSocketAddress.createUnresolved(spec.host, spec.port));
         HttpURLConnection conn = (HttpURLConnection) url.openConnection(proxy);

@@ -44,8 +44,11 @@ public final class JarvisSessionStore {
     public static final String KEY_VM_HOST_PREFIX = "vm_host_";
     public static final String KEY_VM_ID_PREFIX = "vm_id_";
     public static final String KEY_NOTARY_PREFIX = "notary_";
+    public static final String KEY_NOTARY_ENC_PREFIX = "notary_enc_";
     public static final String KEY_NOISE_TOKEN_PREFIX = "noise_token_";
+    public static final String KEY_NOISE_TOKEN_ENC_PREFIX = "noise_token_enc_";
     public static final String KEY_JWT_ENC_PREFIX = "vm_jwt_enc_";
+    public static final String VIRTUAL_WEB_UPLOAD_PREFIX = "/__muse_web_upload__/";
     private static final int MAX_TRACE_ENTRIES = 80;
 
     public static final class Credentials {
@@ -161,8 +164,32 @@ public final class JarvisSessionStore {
         String t = NOISE_TOKEN_CACHE.get(accountId);
         if ((t == null || t.isEmpty()) && ctx != null) {
             SharedPreferences sp = ctx.getApplicationContext().getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE);
-            t = sp.getString(KEY_NOISE_TOKEN_PREFIX + accountId, "");
-            if (t != null && !t.isEmpty()) NOISE_TOKEN_CACHE.put(accountId, t);
+            String enc = sp.getString(KEY_NOISE_TOKEN_ENC_PREFIX + accountId, "");
+            if (enc != null && !enc.isEmpty()) {
+                String dec = CRYPTO.decrypt(enc);
+                if (dec != null && !dec.isEmpty()) {
+                    t = dec;
+                    NOISE_TOKEN_CACHE.put(accountId, dec);
+                }
+            }
+            // 自动迁移旧版明文存储到 AndroidKeyStore 密文并删除明文键
+            if (t == null || t.isEmpty()) {
+                String legacy = sp.getString(KEY_NOISE_TOKEN_PREFIX + accountId, "");
+                if (legacy != null && !legacy.isEmpty()) {
+                    t = legacy;
+                    NOISE_TOKEN_CACHE.put(accountId, legacy);
+                    final String migrateVal = legacy;
+                    IO_EXEC.execute(() -> {
+                        String migrated = CRYPTO.encrypt(migrateVal);
+                        if (migrated != null && !migrated.isEmpty()) {
+                            sp.edit()
+                                    .putString(KEY_NOISE_TOKEN_ENC_PREFIX + accountId, migrated)
+                                    .remove(KEY_NOISE_TOKEN_PREFIX + accountId)
+                                    .apply();
+                        }
+                    });
+                }
+            }
         }
         return t == null ? "" : t;
     }
@@ -172,8 +199,31 @@ public final class JarvisSessionStore {
         String t = NOTARY_CACHE.get(accountId);
         if ((t == null || t.isEmpty()) && ctx != null) {
             SharedPreferences sp = ctx.getApplicationContext().getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE);
-            t = sp.getString(KEY_NOTARY_PREFIX + accountId, "");
-            if (t != null && !t.isEmpty()) NOTARY_CACHE.put(accountId, t);
+            String enc = sp.getString(KEY_NOTARY_ENC_PREFIX + accountId, "");
+            if (enc != null && !enc.isEmpty()) {
+                String dec = CRYPTO.decrypt(enc);
+                if (dec != null && !dec.isEmpty()) {
+                    t = dec;
+                    NOTARY_CACHE.put(accountId, dec);
+                }
+            }
+            if (t == null || t.isEmpty()) {
+                String legacy = sp.getString(KEY_NOTARY_PREFIX + accountId, "");
+                if (legacy != null && !legacy.isEmpty()) {
+                    t = legacy;
+                    NOTARY_CACHE.put(accountId, legacy);
+                    final String migrateVal = legacy;
+                    IO_EXEC.execute(() -> {
+                        String migrated = CRYPTO.encrypt(migrateVal);
+                        if (migrated != null && !migrated.isEmpty()) {
+                            sp.edit()
+                                    .putString(KEY_NOTARY_ENC_PREFIX + accountId, migrated)
+                                    .remove(KEY_NOTARY_PREFIX + accountId)
+                                    .apply();
+                        }
+                    });
+                }
+            }
         }
         return t == null ? "" : t;
     }
@@ -192,6 +242,19 @@ public final class JarvisSessionStore {
     private static final java.util.regex.Pattern DEV_VM_HOST = java.util.regex.Pattern.compile(
             "^(?:[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}|[0-9a-fA-F]{32})\\.(?:test-only\\.)?metaaivm\\.com$");
 
+    /** 自动捕获允许的受信任主机白名单（防第三方域名投毒 baseUrl / vm_id / auth_token / notary_token）。 */
+    static boolean isAllowedAutoCaptureHost(String host) {
+        if (host == null) return false;
+        String h = host.trim().toLowerCase(Locale.ROOT);
+        while (h.endsWith(".")) h = h.substring(0, h.length() - 1);
+        if (h.isEmpty()) return false;
+        return h.equals("muse.ai") || h.endsWith(".muse.ai")
+                || h.equals("meta.ai") || h.endsWith(".meta.ai")
+                || h.equals("metaaivm.com") || h.endsWith(".metaaivm.com")
+                || h.equals("metaaiusercontent.com") || h.endsWith(".metaaiusercontent.com")
+                || h.equals("ecto1usercontent.com") || h.endsWith(".ecto1usercontent.com");
+    }
+
     private static void captureVmIdentity(Context ctx, long accountId, String url) {
         if (ctx == null || accountId <= 0 || url == null || url.isEmpty()) return;
         String vmHost = null;
@@ -209,13 +272,14 @@ public final class JarvisSessionStore {
             else if (base.startsWith("ws://")) base = "http://" + base.substring(5);
             URI u = URI.create(base);
             String host = u.getHost();
-            if (host != null) {
-                host = host.toLowerCase(Locale.ROOT);
-                if (DEV_VM_HOST.matcher(host).matches()) {
-                    vmHost = host;
-                    int dot = host.indexOf('.');
-                    if (dot > 0) vmId = host.substring(0, dot);
-                }
+            if (host == null || !isAllowedAutoCaptureHost(host)) {
+                return;
+            }
+            host = host.toLowerCase(Locale.ROOT);
+            if (DEV_VM_HOST.matcher(host).matches()) {
+                vmHost = host;
+                int dot = host.indexOf('.');
+                if (dot > 0) vmId = host.substring(0, dot);
             }
             if (query != null && !query.isEmpty()) {
                 for (String part : query.split("&")) {
@@ -235,40 +299,61 @@ public final class JarvisSessionStore {
                 }
             }
         } catch (Exception ignored) {
+            return;
         }
-        boolean dirty = false;
-        if (vmHost != null && !vmHost.isEmpty() && !vmHost.equals(VM_HOST_CACHE.get(accountId))) {
-            VM_HOST_CACHE.put(accountId, vmHost);
-            dirty = true;
-            ctx.getApplicationContext().getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
-                    .edit().putString(KEY_VM_HOST_PREFIX + accountId, vmHost).apply();
+        final String fVmHost = (vmHost != null && !vmHost.isEmpty() && !vmHost.equals(VM_HOST_CACHE.get(accountId))) ? vmHost : null;
+        final String fVmId = (vmId != null && !vmId.isEmpty() && !vmId.equals(VM_ID_CACHE.get(accountId))) ? vmId : null;
+        final String fDerivedHost = (fVmId != null && (vmHost == null || vmHost.isEmpty()))
+                ? (fVmId.toLowerCase(Locale.ROOT) + ".metaaivm.com") : null;
+        final String fNotary = (notary != null && !notary.isEmpty() && !notary.equals(NOTARY_CACHE.get(accountId))) ? notary : null;
+        final String fNoiseAuth = (noiseAuth != null && !noiseAuth.isEmpty() && !noiseAuth.equals(NOISE_TOKEN_CACHE.get(accountId))) ? noiseAuth : null;
+
+        if (fVmHost == null && fVmId == null && fNotary == null && fNoiseAuth == null) return;
+
+        if (fVmHost != null) VM_HOST_CACHE.put(accountId, fVmHost);
+        if (fVmId != null) {
+            VM_ID_CACHE.put(accountId, fVmId);
+            if (fDerivedHost != null) VM_HOST_CACHE.put(accountId, fDerivedHost);
         }
-        if (vmId != null && !vmId.isEmpty() && !vmId.equals(VM_ID_CACHE.get(accountId))) {
-            VM_ID_CACHE.put(accountId, vmId);
-            dirty = true;
-            ctx.getApplicationContext().getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
-                    .edit().putString(KEY_VM_ID_PREFIX + accountId, vmId).apply();
-            if (vmHost == null || vmHost.isEmpty()) {
-                String derived = vmId.toLowerCase(Locale.ROOT) + ".metaaivm.com";
-                VM_HOST_CACHE.put(accountId, derived);
-                ctx.getApplicationContext().getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
-                        .edit().putString(KEY_VM_HOST_PREFIX + accountId, derived).apply();
+        if (fNotary != null) NOTARY_CACHE.put(accountId, fNotary);
+        if (fNoiseAuth != null) NOISE_TOKEN_CACHE.put(accountId, fNoiseAuth);
+
+        final Context appCtx = ctx.getApplicationContext();
+        IO_EXEC.execute(() -> {
+            SharedPreferences sp = appCtx.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE);
+            SharedPreferences.Editor ed = sp.edit();
+            boolean any = false;
+            if (fVmHost != null) {
+                ed.putString(KEY_VM_HOST_PREFIX + accountId, fVmHost);
+                any = true;
             }
-        }
-        if (notary != null && !notary.isEmpty() && !notary.equals(NOTARY_CACHE.get(accountId))) {
-            NOTARY_CACHE.put(accountId, notary);
-            ctx.getApplicationContext().getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
-                    .edit().putString(KEY_NOTARY_PREFIX + accountId, notary).apply();
-            dirty = true;
-        }
-        if (noiseAuth != null && !noiseAuth.isEmpty() && !noiseAuth.equals(NOISE_TOKEN_CACHE.get(accountId))) {
-            NOISE_TOKEN_CACHE.put(accountId, noiseAuth);
-            ctx.getApplicationContext().getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
-                    .edit().putString(KEY_NOISE_TOKEN_PREFIX + accountId, noiseAuth).apply();
-            dirty = true;
-        }
-        if (dirty) recordTrace(accountId, "VM_ID", "vmHost=" + (vmHost != null ? vmHost : getVmHost(ctx, accountId))
-                + " vmId=" + (vmId != null ? vmId : getVmId(ctx, accountId)));
+            if (fVmId != null) {
+                ed.putString(KEY_VM_ID_PREFIX + accountId, fVmId);
+                any = true;
+                if (fDerivedHost != null) {
+                    ed.putString(KEY_VM_HOST_PREFIX + accountId, fDerivedHost);
+                }
+            }
+            if (fNotary != null) {
+                String enc = CRYPTO.encrypt(fNotary);
+                if (enc != null && !enc.isEmpty()) {
+                    ed.putString(KEY_NOTARY_ENC_PREFIX + accountId, enc);
+                    ed.remove(KEY_NOTARY_PREFIX + accountId);
+                    any = true;
+                }
+            }
+            if (fNoiseAuth != null) {
+                String enc = CRYPTO.encrypt(fNoiseAuth);
+                if (enc != null && !enc.isEmpty()) {
+                    ed.putString(KEY_NOISE_TOKEN_ENC_PREFIX + accountId, enc);
+                    ed.remove(KEY_NOISE_TOKEN_PREFIX + accountId);
+                    any = true;
+                }
+            }
+            if (any) ed.apply();
+        });
+        recordTrace(accountId, "VM_ID", "vmHost=" + (fVmHost != null ? fVmHost : (fDerivedHost != null ? fDerivedHost : VM_HOST_CACHE.getOrDefault(accountId, "")))
+                + " vmId=" + (fVmId != null ? fVmId : VM_ID_CACHE.getOrDefault(accountId, "")));
     }
 
     /** 清除指定账号的缓存与持久化凭据（用于重置旧的错误配置）。 */
@@ -288,7 +373,9 @@ public final class JarvisSessionStore {
                     .remove(KEY_VM_HOST_PREFIX + accountId)
                     .remove(KEY_VM_ID_PREFIX + accountId)
                     .remove(KEY_NOTARY_PREFIX + accountId)
+                    .remove(KEY_NOTARY_ENC_PREFIX + accountId)
                     .remove(KEY_NOISE_TOKEN_PREFIX + accountId)
+                    .remove(KEY_NOISE_TOKEN_ENC_PREFIX + accountId)
                     .remove(KEY_JWT_ENC_PREFIX + accountId)
                     .apply();
         }
@@ -352,7 +439,7 @@ public final class JarvisSessionStore {
         return sb.toString().trim();
     }
 
-    /** 获取账号独立 WebView Profile 对应 URL 的 Cookie（用于无 JWT 但走 Cookie 鉴权的接口）。 */
+    /** 获取账号独立 WebView Profile 对应 URL 的 Cookie（支持 MULTI_PROFILE 时绝不回退全局 CookieManager，防串号）。 */
     public static String getAccountCookie(long accountId, String targetUrl) {
         if (targetUrl == null || targetUrl.isEmpty()) return "";
         try {
@@ -360,8 +447,9 @@ public final class JarvisSessionStore {
                 Profile p = ProfileStore.getInstance().getProfile("acct_" + accountId);
                 if (p != null && p.getCookieManager() != null) {
                     String c = p.getCookieManager().getCookie(targetUrl);
-                    if (c != null && !c.isEmpty()) return c;
+                    return c != null ? c : "";
                 }
+                return "";
             }
             String fallback = CookieManager.getInstance().getCookie(targetUrl);
             return fallback != null ? fallback : "";
@@ -405,11 +493,13 @@ public final class JarvisSessionStore {
         return true;
     }
 
-    /** 自动捕获通道 A：从原生 WebResourceRequest 中提取 baseUrl / Bearer JWT / 自定义头 / Query Token。 */
+    /** 自动捕获通道 A：从原生 WebResourceRequest 中提取 baseUrl / Bearer JWT（仅允许受信任域名，防第三方投毒）。 */
     public static void captureFromNativeRequest(Context ctx, long accountId, String url, Map<String, String> headers) {
-        if (ctx == null || accountId <= 0) return;
+        if (ctx == null || accountId <= 0 || url == null || url.isEmpty()) return;
+        String reqHost = extractHost(url);
+        if (!isAllowedAutoCaptureHost(reqHost)) return;
         captureVmIdentity(ctx, accountId, url);
-        String detectedBase = extractBaseUrl(url);
+        String detectedBase = extractAutoCaptureBaseUrl(url);
         String detectedJwt = null;
         StringBuilder hdrNames = null;
         if (headers != null && !headers.isEmpty()) {
@@ -456,11 +546,14 @@ public final class JarvisSessionStore {
         }
     }
 
-    /** 自动捕获通道 B：从 JS Hook 回传的 URL / Auth / 当前目录中提取。 */
+    /** 自动捕获通道 B：从受信任 muse.ai 主框架 JS Hook 回传的 URL / Auth / 当前目录中提取（强制校验目标 URL 白名单）。 */
     public static void captureFromJsHook(Context ctx, long accountId, String url, String authHeader, String dirPath) {
         if (ctx == null || accountId <= 0) return;
+        if (url != null && !url.trim().isEmpty() && !isAllowedAutoCaptureHost(extractHost(url))) {
+            return;
+        }
         captureVmIdentity(ctx, accountId, url);
-        String detectedBase = extractBaseUrl(url);
+        String detectedBase = extractAutoCaptureBaseUrl(url);
         String detectedJwt = extractBearerJwt(authHeader);
         if (detectedJwt == null && authHeader != null) {
             String raw = authHeader.trim();
@@ -591,6 +684,26 @@ public final class JarvisSessionStore {
         }
     }
 
+    static String extractHost(String rawUrl) {
+        if (rawUrl == null) return null;
+        try {
+            String u = rawUrl.trim();
+            if (u.startsWith("wss://")) u = "https://" + u.substring(6);
+            else if (u.startsWith("ws://")) u = "http://" + u.substring(5);
+            URI uri = URI.create(u);
+            String h = uri.getHost();
+            return h == null ? null : h.toLowerCase(Locale.ROOT);
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    static String extractAutoCaptureBaseUrl(String rawUrl) {
+        String base = extractBaseUrl(rawUrl);
+        if (base == null) return null;
+        return isAllowedAutoCaptureHost(extractHost(base)) ? base : null;
+    }
+
     static String extractBaseUrl(String rawUrl) {
         if (rawUrl == null) return null;
         String u = rawUrl.trim();
@@ -657,18 +770,41 @@ public final class JarvisSessionStore {
      */
     public static String buildAutoCaptureScript() {
         return "(function(){"
+                + "try{"
+                + "  var h=(location.hostname||'').toLowerCase();"
+                + "  if(h!=='muse.ai'&&!h.endsWith('.muse.ai'))return;"
+                + "  if(window.self!==window.top)return;"
+                + "}catch(e){return;}"
                 + "if(window.__museJarvisHooked){if(window.__museJarvisRescan)window.__museJarvisRescan();return;}"
                 + "window.__museJarvisHooked=true;"
                 + "var state={base:'',jwt:'',jwtScore:0,dir:'workspace/user/files',lastFsAt:0,hiddenByUser:false,hiddenChatUi:false};"
                 + "var pendingChatAttachments=[];"
                 + "var vmProbeAt=0;"
                 + "var lastKey='';var scannedResCount=0;var scannedScriptCount=0;var scannedNextFCount=0;var seenTraces={};"
+                + "var hydratedFromNative=false;"
+                + "function postNative(fn,extra){"
+                + "  try{"
+                + "    if(!window.__museNative||typeof window.__museNative.postMessage!=='function')return false;"
+                + "    var msg=extra||{};msg.ch='jarvis';msg.fn=fn;"
+                + "    window.__museNative.postMessage(JSON.stringify(msg));"
+                + "    return true;"
+                + "  }catch(e){return false;}"
+                + "}"
+                + "window.__museJarvisApplySavedState=function(raw){"
+                + "  try{"
+                + "    if(!raw||raw==='{}')return;"
+                + "    var o=(typeof raw==='string')?JSON.parse(raw):raw;"
+                + "    if(o&&o.baseUrl&&!state.base&&!isDisallowedBaseHost(o.baseUrl))state.base=o.baseUrl;"
+                + "    if(o&&o.jwt&&!state.jwt){state.jwt=o.jwt;state.jwtScore=Math.max(state.jwtScore,3);}"
+                + "    if(o&&o.lastDir&&(!state.dir||state.dir==='workspace/user/files'))state.dir=o.lastDir;"
+                + "    hydratedFromNative=true;"
+                + "  }catch(e){}"
+                + "};"
                 + "function trace(tag,msg){"
                 + "  try{"
-                + "    if(!window.__museJarvisBridge||!window.__museJarvisBridge.onTrace)return;"
                 + "    var s=String(msg||'').slice(0,240);var tk=tag+'|'+s;"
                 + "    if(seenTraces[tk])return;seenTraces[tk]=1;"
-                + "    window.__museJarvisBridge.onTrace(String(tag||'JS'),s);"
+                + "    postNative('trace',{tag:String(tag||'JS'),detail:s});"
                 + "  }catch(e){}"
                 + "}"
                 + "function redactUrl(u){"
@@ -808,28 +944,22 @@ public final class JarvisSessionStore {
                 + "      if(sc>0&&sc>=state.jwtScore){state.jwt=tok;state.jwtScore=sc;}else if(sc===0){tok='';}"
                 + "    }"
                 + "    if(d&&typeof d==='string'&&d.trim())state.dir=d.trim();"
-                + "    if(!window.__museJarvisBridge||!window.__museJarvisBridge.onCaptured)return;"
                 + "    var uu=String(ru||'');var aa=tok?('Bearer '+tok):'';var dd=String(d||'');"
                 + "    if(!aa&&!dd&&!b&&uu.indexOf('/fs/')<0&&uu.indexOf('/gateway')<0)return;"
                 + "    var k=uu+'|'+aa+'|'+dd;"
                 + "    if(k===lastKey)return;lastKey=k;"
-                + "    window.__museJarvisBridge.onCaptured(uu,aa,dd);"
+                + "    postNative('captured',{url:uu,auth:aa,dir:dd});"
                 + "  }catch(e){}"
                 + "}"
                 + "function hydrateFromNative(){"
                 + "  try{"
-                + "    if(!window.__museJarvisBridge||!window.__museJarvisBridge.getSavedStateJson)return;"
-                + "    var raw=window.__museJarvisBridge.getSavedStateJson();"
-                + "    if(!raw||raw==='{}')return;"
-                + "    var o=JSON.parse(raw);"
-                + "    if(o&&o.baseUrl&&!state.base&&!isDisallowedBaseHost(o.baseUrl))state.base=o.baseUrl;"
-                + "    if(o&&o.jwt&&!state.jwt){state.jwt=o.jwt;state.jwtScore=Math.max(state.jwtScore,3);}"
-                + "    if(o&&o.lastDir&&(!state.dir||state.dir==='workspace/user/files'))state.dir=o.lastDir;"
+                + "    if(hydratedFromNative&&(state.base||state.jwt))return;"
+                + "    postNative('getSavedStateJson',{});"
                 + "  }catch(e){}"
                 + "}"
                 + "function scanText(txt,srcTag){"
                 + "  if(!txt||typeof txt!=='string'||txt.length>1200000)return;"
-                + "  if(txt.indexOf('gateway')<0&&txt.indexOf('/fs/')<0&&txt.indexOf('eyJ')<0&&txt.indexOf('ecto1usercontent')<0&&txt.indexOf('metaaiusercontent')<0&&txt.indexOf('meta aivm')<0&&txt.indexOf('vm_jwt')<0&&txt.indexOf('vmJwt')<0&&txt.indexOf('jarvis_jwt')<0&&txt.indexOf('vm_auth_token')<0&&txt.indexOf('vm_ws_url')<0)return;"
+                + "  if(txt.indexOf('gateway')<0&&txt.indexOf('/fs/')<0&&txt.indexOf('eyJ')<0&&txt.indexOf('ecto1usercontent')<0&&txt.indexOf('metaaiusercontent')<0&&txt.indexOf('metaaivm')<0&&txt.indexOf('vm_jwt')<0&&txt.indexOf('vmJwt')<0&&txt.indexOf('jarvis_jwt')<0&&txt.indexOf('vm_auth_token')<0&&txt.indexOf('vm_ws_url')<0)return;"
                 + "  try{"
                 + "    var norm=(txt.indexOf('\\\\/')>=0||txt.indexOf('\\\\\"')>=0)?txt.replace(/\\\\\\//g,'/').replace(/\\\\\"/g,'\"'):txt;"
                 + "    var pairUrl='';"
@@ -951,6 +1081,9 @@ public final class JarvisSessionStore {
                 + "            if(resp&&resp.url)emit(resp.url,'','',3);"
                 + "            if(!isTrustedAuthUrl(effUrl))return;"
                 + "            var ct=(resp&&resp.headers&&resp.headers.get)?(resp.headers.get('content-type')||'').toLowerCase():'';"
+                + "            if(ct.indexOf('event-stream')>=0)return;"
+                + "            var cl=parseInt((resp&&resp.headers&&resp.headers.get)?(resp.headers.get('content-length')||'0'):'0',10)||0;"
+                + "            if(cl>1048576)return;"
                 + "            if(resp&&resp.clone&&(ct.indexOf('json')>=0||ct.indexOf('text/')>=0||ct.indexOf('javascript')>=0||ct==='')){"
                 + "              resp.clone().text().then(function(t){scanText(t,'FETCH');}).catch(function(){});"
                 + "            }"
@@ -1029,42 +1162,38 @@ public final class JarvisSessionStore {
                 + "    return true;"
                 + "  }catch(e){trace('WEB_PICK','error '+String(e));return false;}"
                 + "}"
-                + "window.__museJarvisInjectNativeFiles=function(){"
+                + "window.__museJarvisInjectVirtualFiles=function(token,metaArr){"
+                + "  var fin=function(res){postNative('webUploadDone',{token:String(token||''),result:String(res||'')});};"
                 + "  try{"
-                + "    var bridge=window.__museJarvisBridge;"
-                + "    if(!bridge||!bridge.getPendingWebUploadInfo)return 'no_bridge';"
-                + "    var info=JSON.parse(bridge.getPendingWebUploadInfo()||'[]');"
-                + "    if(!info.length)return 'no_files';"
+                + "    var info=Array.isArray(metaArr)?metaArr:JSON.parse(String(metaArr||'[]'));"
+                + "    if(!token||!info||!info.length){fin('no_files');return 'started';}"
                 + "    var inp=window.__museJarvisPreparedInput;"
                 + "    if(!inp||inp.isConnected===false)inp=findWebFileInput();"
-                + "    if(!inp)return 'no_input';"
+                + "    if(!inp){fin('no_input');return 'started';}"
                 + "    var dt=new DataTransfer();"
-                + "    var CH=262144;"
-                + "    for(var i=0;i<info.length;i++){"
-                + "      var meta=info[i];"
-                + "      var size=Number(meta.size)||0;"
-                + "      var parts=[];"
-                + "      var off=0;"
-                + "      while(off<size){"
-                + "        var b64=bridge.readPendingWebUploadChunk(i,off,CH);"
-                + "        if(!b64)break;"
-                + "        var bin=atob(b64);"
-                + "        var n=bin.length;"
-                + "        var arr=new Uint8Array(n);"
-                + "        for(var j=0;j<n;j++)arr[j]=bin.charCodeAt(j);"
-                + "        parts.push(new Blob([arr]));"
-                + "        off+=n;"
+                + "    var idx=0;"
+                + "    function nextFile(){"
+                + "      if(idx>=info.length){"
+                + "        try{inp.files=dt.files;}catch(e){fin('set_files_fail:'+String(e));return;}"
+                + "        inp.dispatchEvent(new Event('change',{bubbles:true}));"
+                + "        trace('WEB_INJECT','injected '+info.length+' files');"
+                + "        fin('ok:'+info.length);"
+                + "        return;"
                 + "      }"
-                + "      if(off!==size){try{bridge.finishPendingWebUpload();}catch(e){}return 'read_fail';}"
-                + "      var file=new File(parts, meta.name||('file-'+i), {type:meta.mime||'application/octet-stream'});"
-                + "      dt.items.add(file);"
+                + "      var meta=info[idx];var cur=idx++;"
+                + "      var url='" + VIRTUAL_WEB_UPLOAD_PREFIX + "'+encodeURIComponent(token)+'/'+cur;"
+                + "      (typeof origFetch==='function'?origFetch:window.fetch).call(window,url,{credentials:'omit',cache:'no-store'})"
+                + "        .then(function(r){if(!r||!r.ok)throw new Error('http_'+(r?r.status:0));return r.blob();})"
+                + "        .then(function(blob){"
+                + "          var file=new File([blob], meta.name||('file-'+cur), {type:meta.mime||blob.type||'application/octet-stream'});"
+                + "          dt.items.add(file);"
+                + "          nextFile();"
+                + "        })"
+                + "        .catch(function(err){trace('WEB_INJECT','error '+String(err));fin('error:'+String(err));});"
                 + "    }"
-                + "    try{inp.files=dt.files;}catch(e){return 'set_files_fail:'+String(e);}"
-                + "    inp.dispatchEvent(new Event('change',{bubbles:true}));"
-                + "    try{bridge.finishPendingWebUpload();}catch(e){}"
-                + "    trace('WEB_INJECT','injected '+info.length+' files');"
-                + "    return 'ok:'+info.length;"
-                + "  }catch(e){trace('WEB_INJECT','error '+String(e));return 'error:'+String(e);}"
+                + "    nextFile();"
+                + "    return 'started';"
+                + "  }catch(e){trace('WEB_INJECT','error '+String(e));fin('error:'+String(e));return 'error:'+String(e);}"
                 + "};"
                 + "window.__museJarvisRememberWebFileInput=rememberWebFileInput;"
                 + "function isChatUploadPage(){"
@@ -1282,12 +1411,20 @@ public final class JarvisSessionStore {
                 + "  }catch(e){}"
                 + "  return true;"
                 + "}"
-                + "function applyGlassBarStyle(bar,defaultBottom){"
-                + "  if(!bar)return;"
-                + "  var dark=isDarkPage();"
+                + "var cachedFabBottom=null;var lastGlassDark=null;"
+                + "function getSavedFabBottom(defaultBottom){"
+                + "  if(cachedFabBottom!==null)return cachedFabBottom;"
                 + "  var savedB=defaultBottom;"
                 + "  try{var v=parseInt(localStorage.getItem('__muse_fab_bottom')||'',10);if(!isNaN(v)&&v>=36&&v<=window.innerHeight-90)savedB=v;}catch(e){}"
-                + "  bar.style.bottom=savedB+'px';"
+                + "  cachedFabBottom=savedB;"
+                + "  return savedB;"
+                + "}"
+                + "function applyGlassBarStyle(bar,defaultBottom,force){"
+                + "  if(!bar)return;"
+                + "  var dark=isDarkPage();"
+                + "  if(!force&&bar.__mjStyledDark===dark)return;"
+                + "  bar.__mjStyledDark=dark;"
+                + "  bar.style.bottom=getSavedFabBottom(defaultBottom)+'px';"
                 + "  bar.style.background=dark?'rgba(24,28,38,0.86)':'rgba(255,255,255,0.92)';"
                 + "  bar.style.color=dark?'#F1F5F9':'#17191E';"
                 + "  bar.style.border=dark?'1px solid rgba(255,255,255,0.14)':'1px solid rgba(15,23,42,0.12)';"
@@ -1313,7 +1450,7 @@ public final class JarvisSessionStore {
                 + "    }"
                 + "  },{passive:false});"
                 + "  bar.addEventListener('touchend',function(){"
-                + "    if(moved){bar.__mjDraggedAt=Date.now();try{localStorage.setItem('__muse_fab_bottom',String(parseInt(bar.style.bottom||'84',10)||84));}catch(e){}}"
+                + "    if(moved){bar.__mjDraggedAt=Date.now();var b=parseInt(bar.style.bottom||'84',10)||84;cachedFabBottom=b;try{localStorage.setItem('__muse_fab_bottom',String(b));}catch(e){}}"
                 + "  },{passive:true});"
                 + "}"
                 + "function isSystemFilesView(){"
@@ -1351,7 +1488,7 @@ public final class JarvisSessionStore {
                 + "      btnNative.onclick=function(){"
                 + "        if(Date.now()-(bar.__mjDraggedAt||0)<250)return;"
                 + "        rescanNow();rememberWebFileInput();"
-                + "        if(window.__museJarvisBridge&&window.__museJarvisBridge.openNativeFilesUpload){window.__museJarvisBridge.openNativeFilesUpload(state.dir);return;}"
+                + "        if(postNative('openNativeFilesUpload',{dir:state.dir}))return;"
                 + "        trace('NATIVE','no openNativeFilesUpload bridge');"
                 + "      };"
                 + "      var btnHide=document.createElement('span');"
@@ -1361,14 +1498,14 @@ public final class JarvisSessionStore {
                 + "      btnUp.onclick=function(){"
                 + "        if(Date.now()-(bar.__mjDraggedAt||0)<250)return;"
                 + "        rescanNow();rememberWebFileInput();"
-                + "        if(window.__museJarvisBridge&&window.__museJarvisBridge.openSystemFilesUpload){window.__museJarvisBridge.openSystemFilesUpload(state.dir);return;}"
+                + "        if(postNative('openSystemFilesUpload',{dir:state.dir}))return;"
                 + "        if(clickWebFileInput())return;"
                 + "      };"
                 + "      bar.appendChild(btnUp);bar.appendChild(btnNative);bar.appendChild(btnHide);"
                 + "      attachVerticalDrag(bar);"
                 + "      document.body.appendChild(bar);"
-                + "    }else{bar.style.display='flex';}"
-                + "    applyGlassBarStyle(bar,84);"
+                + "      applyGlassBarStyle(bar,84,true);"
+                + "    }else{bar.style.display='flex';applyGlassBarStyle(bar,84,false);}"
                 + "  }catch(e){}"
                 + "}"
                 + "function ensureChatUploadUi(){"
@@ -1398,7 +1535,7 @@ public final class JarvisSessionStore {
                 + "      btnNative.onclick=function(){"
                 + "        if(Date.now()-(bar.__mjDraggedAt||0)<250)return;"
                 + "        rescanNow();rememberWebFileInput();"
-                + "        if(window.__museJarvisBridge&&window.__museJarvisBridge.openNativeChatUpload){window.__museJarvisBridge.openNativeChatUpload();return;}"
+                + "        if(postNative('openNativeChatUpload',{}))return;"
                 + "        trace('NATIVE','no openNativeChatUpload bridge');"
                 + "      };"
                 + "      var hide=document.createElement('span');"
@@ -1408,14 +1545,14 @@ public final class JarvisSessionStore {
                 + "      btn.onclick=function(){"
                 + "        if(Date.now()-(bar.__mjDraggedAt||0)<250)return;"
                 + "        rescanNow();rememberWebFileInput();"
-                + "        if(window.__museJarvisBridge&&window.__museJarvisBridge.openClientChatUpload){window.__museJarvisBridge.openClientChatUpload();return;}"
+                + "        if(postNative('openClientChatUpload',{}))return;"
                 + "        if(clickWebFileInput())return;"
                 + "      };"
                 + "      bar.appendChild(btn);bar.appendChild(btnNative);bar.appendChild(sendBtn);bar.appendChild(hide);"
                 + "      attachVerticalDrag(bar);"
                 + "      document.body.appendChild(bar);"
-                + "    }else{bar.style.display='flex';}"
-                + "    applyGlassBarStyle(bar,84);"
+                + "      applyGlassBarStyle(bar,84,true);"
+                + "    }else{bar.style.display='flex';applyGlassBarStyle(bar,84,false);}"
                 + "    updateChatUploadButton();"
                 + "  }catch(e){}"
                 + "}"

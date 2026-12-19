@@ -283,7 +283,7 @@ public class FileManagerActivity extends AppCompatActivity {
         });
 
         btnUpload.setOnClickListener(v -> {
-            if (buildClient() == null && buildNativeClient() == null) {
+            if (!credentialsConnected && buildClient(etBaseUrl.getText().toString().trim(), etJwt.getText().toString().trim()) == null) {
                 layoutConfig.setVisibility(View.VISIBLE);
                 Toast.makeText(this, "请先保存账号凭据或返回主页面自动捕获", Toast.LENGTH_SHORT).show();
                 return;
@@ -513,19 +513,19 @@ public class FileManagerActivity extends AppCompatActivity {
         }
     }
 
-    private JarvisFsClient buildClient() {
-        String rawBase = etBaseUrl.getText().toString().trim();
-        String jwt = etJwt.getText().toString().trim();
+    private JarvisFsClient buildClient(String rawBase, String jwt) {
         String resolved = JarvisFsClient.jarvisHttpBaseUrl(rawBase);
         if (resolved == null || !JarvisFsClient.isValidFsBaseUrl(resolved)) return null;
         String cookie = JarvisSessionStore.getAccountCookie(accountId, resolved);
-        if (jwt.isEmpty() && cookie.isEmpty()) return null;
+        if ((jwt == null || jwt.isEmpty()) && cookie.isEmpty()) return null;
         String rawProxy = currentAccount != null ? currentAccount.proxy : null;
         String ua = resolveAccountUserAgent();
-        return new JarvisFsClient(resolved, jwt, rawProxy, cookie, ua, 600_000);
+        String lang = currentAccount != null ? currentAccount.fpLanguage : "";
+        return new JarvisFsClient(resolved, jwt == null ? "" : jwt, rawProxy, cookie, ua, lang, 600_000);
     }
 
-    private HatchNativeChannel buildNativeClient() {
+    /** 必须在后台线程调用（含 SharedPreferences + Keystore 解密）。 */
+    private HatchNativeChannel buildNativeClientBg() {
         try {
             JarvisSessionStore.Credentials creds = JarvisSessionStore.loadBlocking(getApplicationContext(), accountId);
             String noiseAuth = JarvisSessionStore.getNoiseAuthToken(getApplicationContext(), accountId);
@@ -534,11 +534,12 @@ public class FileManagerActivity extends AppCompatActivity {
             String base = creds.hasValidBaseUrl() ? creds.baseUrl : "https://hatch.metaaivm.com/";
             String cookie = JarvisSessionStore.getAccountCookie(accountId, base);
             String rawProxy = (currentAccount != null && currentAccount.proxy != null) ? currentAccount.proxy.trim() : "";
+            String lang = currentAccount != null ? currentAccount.fpLanguage : "";
             HatchNativeChannel nc = new HatchNativeChannel(
                     base, creds.vmHost, noiseAuth, cookie, resolveAccountUserAgent(),
                     JarvisSessionStore.getVmId(getApplicationContext(), accountId),
                     JarvisSessionStore.getNotaryToken(getApplicationContext(), accountId),
-                    rawProxy);
+                    rawProxy, lang);
             return nc.isConfigured() ? nc : null;
         } catch (Throwable ignored) {
             return null;
@@ -547,32 +548,49 @@ public class FileManagerActivity extends AppCompatActivity {
 
     private String resolveAccountUserAgent() {
         try {
-            if (currentAccount != null) {
+            String baseUa = android.webkit.WebSettings.getDefaultUserAgent(this);
+            if (baseUa != null) {
+                baseUa = baseUa.replace("; wv", "").replaceAll("\\s*Version/[\\d.]+", "");
+            }
+            boolean fpOn = accountsStore != null && accountsStore.isFingerprintIsolationEnabled();
+            if (currentAccount != null && fpOn) {
+                String hostGpu = FingerprintProfile.detectHostGpuFamily(
+                        android.os.Build.HARDWARE + " " + android.os.Build.BOARD);
                 FingerprintProfile fp = FingerprintProfile.resolve(
                         currentAccount.id,
                         currentAccount.fpSeed,
-                        "",
+                        baseUa,
                         currentAccount.fpTimezone,
                         currentAccount.fpLanguage,
                         true,
-                        "",
+                        hostGpu,
                         currentAccount.fpDeviceModel);
                 if (fp != null && fp.userAgent != null && !fp.userAgent.isEmpty()) {
                     return fp.userAgent;
                 }
+            }
+            if (baseUa != null && !baseUa.trim().isEmpty()) {
+                return baseUa.trim();
             }
         } catch (Throwable ignored) {
         }
         return JarvisFsClient.DEFAULT_USER_AGENT;
     }
 
+    /** 允许中文等 Unicode 重命名，拒绝路径分隔符、路径穿越、控制字符与非法名称。 */
+    static String sanitizeRenameFilename(String rawName) {
+        if (rawName == null) return "";
+        String trimmed = rawName.trim();
+        if (trimmed.contains("/") || trimmed.contains("\\")) return "";
+        String s = trimmed.replaceAll("[\\p{Cntrl}]", "");
+        if (s.isEmpty() || ".".equals(s) || "..".equals(s) || s.contains("..")) return "";
+        if (s.length() > 160) s = s.substring(0, 160);
+        return s;
+    }
+
     private void refreshDirectory() {
-        JarvisFsClient client = buildClient();
-        HatchNativeChannel nativeClient = buildNativeClient();
-        if (client == null && nativeClient == null) {
-            tvStatus.setText("未配置有效凭据");
-            return;
-        }
+        final String rawBase = etBaseUrl.getText().toString().trim();
+        final String jwt = etJwt.getText().toString().trim();
         String path = etPath.getText().toString().trim();
         if (path.isEmpty()) path = JarvisFsClient.UPLOAD_PATH_PREFIX;
         final String targetPath = path;
@@ -581,6 +599,12 @@ public class FileManagerActivity extends AppCompatActivity {
         tvStatus.setText("正在加载: " + targetPath);
 
         executor.execute(() -> {
+            JarvisFsClient client = buildClient(rawBase, jwt);
+            HatchNativeChannel nativeClient = buildNativeClientBg();
+            if (client == null && nativeClient == null) {
+                runUiSafe(() -> tvStatus.setText("未配置有效凭据"));
+                return;
+            }
             JarvisFsClient.ListResult res = null;
             String usedChannel = "";
             if (nativeClient != null) {
@@ -633,18 +657,27 @@ public class FileManagerActivity extends AppCompatActivity {
     }
 
     private void uploadUris(List<Uri> uris) {
-        JarvisFsClient client = buildClient();
-        HatchNativeChannel nativeClient = buildNativeClient();
-        if (client == null && nativeClient == null) return;
+        final String rawBase = etBaseUrl.getText().toString().trim();
+        final String jwt = etJwt.getText().toString().trim();
         String currentDir = etPath.getText().toString().trim();
         if (currentDir.isEmpty()) currentDir = JarvisFsClient.UPLOAD_PATH_PREFIX;
         if (!currentDir.endsWith("/")) currentDir += "/";
         final String dirPrefix = currentDir;
 
         pbProgress.setVisibility(View.VISIBLE);
+        pbProgress.setIndeterminate(false);
         pbProgress.setProgress(0);
 
         executor.execute(() -> {
+            JarvisFsClient client = buildClient(rawBase, jwt);
+            HatchNativeChannel nativeClient = buildNativeClientBg();
+            if (client == null && nativeClient == null) {
+                runUiSafe(() -> {
+                    pbProgress.setVisibility(View.GONE);
+                    tvStatus.setText("未配置有效凭据");
+                });
+                return;
+            }
             int okCount = 0;
             int total = uris.size();
             long maxBytes = AttachmentStagingHelper.DEFAULT_MAX_FILE_BYTES;
@@ -658,10 +691,10 @@ public class FileManagerActivity extends AppCompatActivity {
                 final long startMs = SystemClock.uptimeMillis();
                 try {
                     if (meta.size > maxBytes) {
-                        throw new IOException("文件超过上限 (" + formatSize(maxBytes) + ")");
+                        throw new AttachmentStagingHelper.AttachmentTooLargeException(maxBytes);
                     }
                     if (meta.size == 0) {
-                        throw new IOException("空文件跳过");
+                        throw new AttachmentStagingHelper.EmptyAttachmentException();
                     }
                     String remotePath = dirPrefix + safeName;
                     final long[] lastUpdateMs = {0L};
@@ -696,6 +729,9 @@ public class FileManagerActivity extends AppCompatActivity {
                             JarvisSessionStore.recordTrace(accountId, wr.ok ? "NATIVE_UP_OK" : "NATIVE_UP_ERR",
                                     (wr.ok ? "ok " : "fail ") + remotePath + " "
                                             + (wr.message == null ? "" : wr.message));
+                        } catch (AttachmentStagingHelper.AttachmentTooLargeException | AttachmentStagingHelper.EmptyAttachmentException fatal) {
+                            // 超限/空文件直接抛出，绝不吞异常回退 HTTP 重复暂存
+                            throw fatal;
                         } catch (Exception ne) {
                             JarvisSessionStore.recordTrace(accountId, "NATIVE_UP_ERR",
                                     "exception " + (ne.getMessage() == null ? ne.toString() : ne.getMessage()));
@@ -738,6 +774,10 @@ public class FileManagerActivity extends AppCompatActivity {
                         String errMsg = wr != null ? wr.message : "上传失败";
                         runUiSafe(() -> Toast.makeText(this, "上传失败: " + errMsg, Toast.LENGTH_SHORT).show());
                     }
+                } catch (AttachmentStagingHelper.AttachmentTooLargeException e) {
+                    runUiSafe(() -> Toast.makeText(this, "文件超过上限 (" + formatSize(maxBytes) + ")，已跳过", Toast.LENGTH_SHORT).show());
+                } catch (AttachmentStagingHelper.EmptyAttachmentException e) {
+                    runUiSafe(() -> Toast.makeText(this, "空文件已跳过", Toast.LENGTH_SHORT).show());
                 } catch (Exception e) {
                     String errMsg = e.getMessage();
                     runUiSafe(() -> Toast.makeText(this, "上传异常: " + errMsg, Toast.LENGTH_SHORT).show());
@@ -807,18 +847,31 @@ public class FileManagerActivity extends AppCompatActivity {
 
         Dialog dlg = createBottomSheetDialog(sheet);
         sheet.addView(buildSheetFooter(dlg, "确认重命名", true, () -> {
-            String newName = JarvisFsClient.sanitizeFilename(input.getText().toString().trim());
-            if (newName.isEmpty()) return;
+            String newName = sanitizeRenameFilename(input.getText().toString());
+            if (newName.isEmpty()) {
+                Toast.makeText(this, "文件名无效，不能包含路径分隔符或 ..", Toast.LENGTH_SHORT).show();
+                return;
+            }
             int slash = entry.path.lastIndexOf('/');
             String destPath = (slash >= 0 ? entry.path.substring(0, slash + 1) : "") + newName;
-            JarvisFsClient client = buildClient();
-            if (client == null) return;
+            final String rawBase = etBaseUrl.getText().toString().trim();
+            final String jwt = etJwt.getText().toString().trim();
             dlg.dismiss();
             executor.execute(() -> {
-                JarvisFsClient.WriteResult r = client.rename(entry.path, destPath, false);
+                HatchNativeChannel nativeClient = buildNativeClientBg();
+                JarvisFsClient client = buildClient(rawBase, jwt);
+                JarvisFsClient.WriteResult r = null;
+                if (nativeClient != null) {
+                    r = nativeClient.rename(entry.path, destPath, false);
+                }
+                if ((r == null || !r.ok) && client != null) {
+                    r = client.rename(entry.path, destPath, false);
+                }
+                final JarvisFsClient.WriteResult finalR = r != null ? r
+                        : new JarvisFsClient.WriteResult(false, null, 0, "无可用通道", "no_channel", 0);
                 runUiSafe(() -> {
-                    tvStatus.setText(r.ok ? "重命名成功" : ("重命名失败: " + r.message));
-                    if (r.ok) refreshDirectory();
+                    tvStatus.setText(finalR.ok ? "重命名成功" : ("重命名失败: " + finalR.message));
+                    if (finalR.ok) refreshDirectory();
                 });
             });
         }));
@@ -830,14 +883,24 @@ public class FileManagerActivity extends AppCompatActivity {
         LinearLayout sheet = buildBottomSheetContainer("确认删除", "删除后不可恢复：" + entry.path);
         Dialog dlg = createBottomSheetDialog(sheet);
         sheet.addView(buildSheetFooter(dlg, "确认删除", false, () -> {
-            JarvisFsClient client = buildClient();
-            if (client == null) return;
+            final String rawBase = etBaseUrl.getText().toString().trim();
+            final String jwt = etJwt.getText().toString().trim();
             dlg.dismiss();
             executor.execute(() -> {
-                JarvisFsClient.WriteResult r = client.deleteFile(entry.path, false);
+                HatchNativeChannel nativeClient = buildNativeClientBg();
+                JarvisFsClient client = buildClient(rawBase, jwt);
+                JarvisFsClient.WriteResult r = null;
+                if (nativeClient != null) {
+                    r = nativeClient.deleteFile(entry.path, false);
+                }
+                if ((r == null || !r.ok) && client != null) {
+                    r = client.deleteFile(entry.path, false);
+                }
+                final JarvisFsClient.WriteResult finalR = r != null ? r
+                        : new JarvisFsClient.WriteResult(false, null, 0, "无可用通道", "no_channel", 0);
                 runUiSafe(() -> {
-                    tvStatus.setText(r.ok ? "已删除" : ("删除失败: " + r.message));
-                    if (r.ok) refreshDirectory();
+                    tvStatus.setText(finalR.ok ? "已删除" : ("删除失败: " + finalR.message));
+                    if (finalR.ok) refreshDirectory();
                 });
             });
         }));
@@ -988,44 +1051,80 @@ public class FileManagerActivity extends AppCompatActivity {
     }
 
     private void downloadEntry(JarvisFsClient.FsEntry entry) {
-        JarvisFsClient client = buildClient();
-        if (client == null) {
-            Toast.makeText(this, "当前未配置 HTTP 下载网关", Toast.LENGTH_SHORT).show();
-            return;
-        }
-        String safeFileName = JarvisFsClient.sanitizeFilename(entry.name);
+        final String rawBase = etBaseUrl.getText().toString().trim();
+        final String jwt = etJwt.getText().toString().trim();
+        String safeFileName = sanitizeRenameFilename(entry.name);
+        if (safeFileName.isEmpty()) safeFileName = JarvisFsClient.sanitizeFilename(entry.name);
+        final String finalFileName = safeFileName;
         String customTreeUri = accountsStore != null ? accountsStore.getDownloadTreeUri() : "";
 
         pbProgress.setVisibility(View.VISIBLE);
+        pbProgress.setIndeterminate(false);
         pbProgress.setProgress(0);
-        tvStatus.setText("准备下载: " + safeFileName);
+        tvStatus.setText("准备下载: " + finalFileName);
 
         executor.execute(() -> {
+            HatchNativeChannel nativeClient = buildNativeClientBg();
+            JarvisFsClient client = buildClient(rawBase, jwt);
+            if (nativeClient == null && client == null) {
+                runUiSafe(() -> {
+                    pbProgress.setVisibility(View.GONE);
+                    Toast.makeText(this, "当前未配置可用的下载通道", Toast.LENGTH_SHORT).show();
+                });
+                return;
+            }
             MediaDownloadHelper.PendingMedia pending = null;
             try {
                 MediaDownloadHelper.Destination dest = MediaDownloadHelper.resolveDestination(
-                        "https://jarvis.local/" + safeFileName, null, "application/octet-stream", safeFileName);
+                        "https://jarvis.local/" + finalFileName, null, "application/octet-stream", finalFileName);
                 pending = MediaDownloadHelper.openPendingDownload(getApplicationContext(), dest, customTreeUri);
 
                 final long[] lastUpdateMs = {0L};
                 final int[] lastPct = {-1};
-                boolean ok = client.downloadToStream(entry.path, pending.out, (recv, total) -> {
-                    int pct = total > 0 ? (int) ((recv * 100L) / total) : 0;
+                JarvisFsClient.ProgressCallback dlProgress = (recv, total) -> {
                     long now = SystemClock.uptimeMillis();
-                    if (pct != lastPct[0] && (now - lastUpdateMs[0] >= PROGRESS_THROTTLE_MS || pct == 100)) {
+                    if (total > 0) {
+                        int pct = (int) ((recv * 100L) / total);
+                        if (pct != lastPct[0] && (now - lastUpdateMs[0] >= PROGRESS_THROTTLE_MS || pct == 100)) {
+                            lastUpdateMs[0] = now;
+                            lastPct[0] = pct;
+                            runUiSafe(() -> {
+                                pbProgress.setIndeterminate(false);
+                                pbProgress.setProgress(pct);
+                                tvStatus.setText("下载中: " + finalFileName + " (" + pct + "%)");
+                            });
+                        }
+                    } else if (now - lastUpdateMs[0] >= PROGRESS_THROTTLE_MS) {
+                        // 无 Content-Length 时展示不确定进度条与已接收字节数
                         lastUpdateMs[0] = now;
-                        lastPct[0] = pct;
                         runUiSafe(() -> {
-                            pbProgress.setProgress(pct);
-                            tvStatus.setText("下载中: " + safeFileName + " (" + pct + "%)");
+                            pbProgress.setIndeterminate(true);
+                            tvStatus.setText("下载中: " + finalFileName + " (" + formatSize(recv) + ")");
                         });
                     }
-                });
+                };
+
+                boolean ok = false;
+                if (nativeClient != null) {
+                    try {
+                        ok = nativeClient.downloadToStream(entry.path, pending.out, dlProgress);
+                    } catch (Exception ignored) {
+                        ok = false;
+                    }
+                }
+                if (!ok && client != null) {
+                    // Noise 失败时放弃旧 pending 再重新创建 MediaStore 条目走 HTTP，防止半截脏数据
+                    pending.abort();
+                    pending = MediaDownloadHelper.openPendingDownload(getApplicationContext(), dest, customTreeUri);
+                    lastPct[0] = -1;
+                    ok = client.downloadToStream(entry.path, pending.out, dlProgress);
+                }
                 if (ok) {
                     MediaDownloadHelper.SavedMedia saved = pending.commit();
                     pending = null;
                     String savedDesc = saved.destination.relativePath + "/" + saved.destination.fileName;
                     runUiSafe(() -> {
+                        pbProgress.setIndeterminate(false);
                         pbProgress.setVisibility(View.GONE);
                         tvStatus.setText("已保存到: " + savedDesc);
                         Toast.makeText(this, "下载完成: " + saved.destination.fileName, Toast.LENGTH_SHORT).show();
@@ -1034,6 +1133,7 @@ public class FileManagerActivity extends AppCompatActivity {
                     pending.abort();
                     pending = null;
                     runUiSafe(() -> {
+                        pbProgress.setIndeterminate(false);
                         pbProgress.setVisibility(View.GONE);
                         tvStatus.setText("下载失败");
                     });
@@ -1042,6 +1142,7 @@ public class FileManagerActivity extends AppCompatActivity {
                 if (pending != null) pending.abort();
                 String errMsg = e.getMessage();
                 runUiSafe(() -> {
+                    pbProgress.setIndeterminate(false);
                     pbProgress.setVisibility(View.GONE);
                     tvStatus.setText("下载异常: " + errMsg);
                 });

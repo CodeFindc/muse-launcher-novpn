@@ -54,20 +54,24 @@ public final class NoiseXX {
 
         byte[] encryptWithAd(byte[] ad, byte[] plaintext) throws Exception {
             if (!hasKey) return plaintext;
-            fillNonceBytes(nonce++, ivBuf);
+            fillNonceBytes(nonce, ivBuf);
             Cipher c = ensureCipher();
             c.init(Cipher.ENCRYPT_MODE, keySpec, new GCMParameterSpec(128, ivBuf));
             if (ad != null && ad.length > 0) c.updateAAD(ad);
-            return c.doFinal(plaintext);
+            byte[] out = c.doFinal(plaintext);
+            nonce++;
+            return out;
         }
 
         byte[] decryptWithAd(byte[] ad, byte[] ciphertext) throws Exception {
             if (!hasKey) return ciphertext;
-            fillNonceBytes(nonce++, ivBuf);
+            fillNonceBytes(nonce, ivBuf);
             Cipher c = ensureCipher();
             c.init(Cipher.DECRYPT_MODE, keySpec, new GCMParameterSpec(128, ivBuf));
             if (ad != null && ad.length > 0) c.updateAAD(ad);
-            return c.doFinal(ciphertext);
+            byte[] out = c.doFinal(ciphertext);
+            nonce++;
+            return out;
         }
     }
 

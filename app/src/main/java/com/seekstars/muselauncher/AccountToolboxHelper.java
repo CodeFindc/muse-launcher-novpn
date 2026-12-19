@@ -7,8 +7,10 @@ import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.graphics.drawable.ColorDrawable;
+import android.net.Uri;
 import android.os.Handler;
 import android.os.Looper;
 import android.text.Editable;
@@ -51,6 +53,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * 全账号共用工具箱（视觉与主应用日夜主题完全统一）：
@@ -65,7 +68,8 @@ public final class AccountToolboxHelper {
         WebView getWebView(long accountId);
         List<Account> getAllAccounts();
         void switchToAccount(long accountId);
-        void configureIsolatedWebView(WebView webView, Account account);
+        /** 配置隔离 WebView；当系统不支持 DOCUMENT_START_SCRIPT 时返回兜底指纹注入脚本，否则返回空串。 */
+        String configureIsolatedWebView(WebView webView, Account account);
         void ensureAccountProxy(Account account, ProxyHelper.ApplyCallback callback);
     }
 
@@ -81,8 +85,17 @@ public final class AccountToolboxHelper {
     /** 闲置 30 秒自动回收加密工作线程，避免后台常驻 */
     private static final ExecutorService CRYPTO_EXECUTOR = new ThreadPoolExecutor(
             0, 1, 30L, TimeUnit.SECONDS, new LinkedBlockingQueue<>());
-    private static final Handler MAIN_HANDLER = new Handler(Looper.getMainLooper());
+    private static volatile Handler mainHandlerInstance;
     private static final ProxyCrypto PROXY_CRYPTO = new ProxyCrypto();
+
+    private static Handler mainHandler() {
+        Handler h = mainHandlerInstance;
+        if (h == null) {
+            h = new Handler(Looper.getMainLooper());
+            mainHandlerInstance = h;
+        }
+        return h;
+    }
 
     private AccountToolboxHelper() {}
 
@@ -198,9 +211,10 @@ public final class AccountToolboxHelper {
         final List<CaptureItem> captureLogs = new ArrayList<>();
         final boolean[] captureEnabled = {true};
         final boolean[] handoffAutoLoaded = {false};
+        final boolean[] dialogDismissed = {false};
 
         // 初始化各子面板
-        setupBrowserPane(activityCtx, tc, root, account, bridge, miniWebHolder, captureLogs, captureEnabled);
+        setupBrowserPane(activityCtx, tc, root, account, bridge, miniWebHolder, captureLogs, captureEnabled, dialogDismissed);
         setupNotesPane(activityCtx, tc, root, account, bridge, dialog);
         setupPromptsPane(activityCtx, tc, root, account, bridge, dialog);
         Runnable triggerInitialHandoff = setupHandoffPane(activityCtx, tc, root, account, bridge, dialog);
@@ -233,12 +247,18 @@ public final class AccountToolboxHelper {
         selectTab.accept(savedTab);
 
         dialog.setOnDismissListener(d -> {
+            dialogDismissed[0] = true;
             WebView wv = miniWebHolder[0];
             if (wv != null) {
                 miniWebHolder[0] = null;
                 try {
                     wv.stopLoading();
+                    wv.setWebChromeClient(null);
+                    wv.setWebViewClient(new WebViewClient());
                     wv.loadUrl("about:blank");
+                    if (wv.getParent() instanceof ViewGroup) {
+                        ((ViewGroup) wv.getParent()).removeView(wv);
+                    }
                     wv.removeAllViews();
                     wv.destroy();
                 } catch (Throwable ignored) {
@@ -264,7 +284,8 @@ public final class AccountToolboxHelper {
     // ----------------------------------------------------------------------- //
     private static void setupBrowserPane(Context activityCtx, Context tc, View root, Account account,
                                          HostBridge bridge, WebView[] miniWebHolder,
-                                         List<CaptureItem> captureLogs, boolean[] captureEnabled) {
+                                         List<CaptureItem> captureLogs, boolean[] captureEnabled,
+                                         boolean[] dialogDismissed) {
         EditText etUrl = root.findViewById(R.id.tbEtUrl);
         TextView btnGo = root.findViewById(R.id.tbBtnGo);
         TextView btnBack = root.findViewById(R.id.tbBtnBack);
@@ -284,7 +305,9 @@ public final class AccountToolboxHelper {
         webContainer.addView(placeholder, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
-        SimpleDateFormat timeFmt = new SimpleDateFormat("HH:mm:ss", Locale.US);
+        // 仅在 synchronized(captureLogs) 锁内访问，避免 WebView 多线程并发调用 SimpleDateFormat 崩坏
+        final SimpleDateFormat timeFmt = new SimpleDateFormat("HH:mm:ss", Locale.US);
+        final AtomicBoolean sniffUiPending = new AtomicBoolean(false);
 
         Runnable ensureMiniWeb = () -> {
             if (miniWebHolder[0] != null) return;
@@ -292,40 +315,79 @@ public final class AccountToolboxHelper {
             WebSettings ws = wv.getSettings();
             ws.setJavaScriptEnabled(true);
             ws.setDomStorageEnabled(true);
-            bridge.configureIsolatedWebView(wv, account);
+            ws.setAllowFileAccess(false);
+            ws.setAllowContentAccess(false);
+            String fpFallback = bridge.configureIsolatedWebView(wv, account);
+            final String fallbackFpScript = fpFallback == null ? "" : fpFallback;
             wv.setWebChromeClient(new WebChromeClient() {
                 @Override
                 public void onProgressChanged(WebView view, int newProgress) {
-                    if (!isAlive(activityCtx)) return;
+                    if (!isAlive(activityCtx) || dialogDismissed[0]) return;
                     webProgress.setVisibility(newProgress < 100 ? View.VISIBLE : View.GONE);
                     webProgress.setProgress(newProgress);
                 }
             });
             wv.setWebViewClient(new WebViewClient() {
                 @Override
+                public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+                    Uri u = request != null ? request.getUrl() : null;
+                    if (u == null) return true;
+                    String scheme = u.getScheme() == null ? "" : u.getScheme().toLowerCase(Locale.ROOT);
+                    if ("http".equals(scheme) || "https".equals(scheme)) {
+                        return false;
+                    }
+                    if ("about".equals(scheme) && "about:blank".equalsIgnoreCase(u.toString())) {
+                        return false;
+                    }
+                    // 拦截 file://、content://、intent://、javascript: 等非 http(s) 跳转
+                    return true;
+                }
+
+                @Override
+                public void onPageStarted(WebView view, String url, Bitmap favicon) {
+                    super.onPageStarted(view, url, favicon);
+                    if (!fallbackFpScript.isEmpty() && url != null
+                            && (url.startsWith("http://") || url.startsWith("https://"))) {
+                        try {
+                            view.evaluateJavascript(fallbackFpScript, null);
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                }
+
+                @Override
                 public void onPageFinished(WebView view, String url) {
-                    if (isAlive(activityCtx) && url != null && !url.equals("about:blank")) {
+                    if (isAlive(activityCtx) && !dialogDismissed[0]
+                            && url != null && !url.equals("about:blank")) {
                         etUrl.setText(url);
                     }
                 }
 
                 @Override
                 public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
-                    if (captureEnabled[0] && request != null && request.getUrl() != null) {
+                    if (captureEnabled[0] && !dialogDismissed[0]
+                            && request != null && request.getUrl() != null) {
                         Map<String, String> hdrs = request.getRequestHeaders() != null
                                 ? new HashMap<>(request.getRequestHeaders()) : new HashMap<>();
-                        CaptureItem item = new CaptureItem(
-                                request.getMethod() == null ? "GET" : request.getMethod(),
-                                request.getUrl().toString(), hdrs, timeFmt.format(new Date()));
-                        int count;
+                        String method = request.getMethod() == null ? "GET" : request.getMethod();
+                        String urlStr = request.getUrl().toString();
                         synchronized (captureLogs) {
+                            String ts = timeFmt.format(new Date());
+                            CaptureItem item = new CaptureItem(method, urlStr, hdrs, ts);
                             if (captureLogs.size() >= 300) captureLogs.remove(0);
                             captureLogs.add(item);
-                            count = captureLogs.size();
                         }
-                        MAIN_HANDLER.post(() -> {
-                            if (isAlive(activityCtx)) btnSniff.setText("抓包 (" + count + ")");
-                        });
+                        if (sniffUiPending.compareAndSet(false, true)) {
+                            mainHandler().postDelayed(() -> {
+                                sniffUiPending.set(false);
+                                if (!isAlive(activityCtx) || dialogDismissed[0]) return;
+                                int latest;
+                                synchronized (captureLogs) {
+                                    latest = captureLogs.size();
+                                }
+                                btnSniff.setText("抓包 (" + latest + ")");
+                            }, 150L);
+                        }
                     }
                     return super.shouldInterceptRequest(view, request);
                 }
@@ -339,13 +401,23 @@ public final class AccountToolboxHelper {
         Runnable loadCurrentUrl = () -> {
             String raw = etUrl.getText().toString().trim();
             if (raw.isEmpty()) return;
-            final String targetUrl = (!raw.startsWith("http://") && !raw.startsWith("https://"))
-                    ? ("https://" + raw) : raw;
+            String lower = raw.toLowerCase(Locale.ROOT);
+            final String targetUrl;
+            if (lower.startsWith("http://") || lower.startsWith("https://")) {
+                targetUrl = raw;
+            } else if (raw.contains("://") || lower.startsWith("javascript:")
+                    || lower.startsWith("file:") || lower.startsWith("content:")
+                    || lower.startsWith("data:") || lower.startsWith("intent:")) {
+                Toast.makeText(activityCtx, "内置浏览器仅支持 http(s) 网址", Toast.LENGTH_SHORT).show();
+                return;
+            } else {
+                targetUrl = "https://" + raw;
+            }
             // 严格防串 IP：复用 MainActivity.switchTo 的跨代理暂停纪律
             bridge.switchToAccount(account.id);
             ensureMiniWeb.run();
             bridge.ensureAccountProxy(account, (ok, err) -> {
-                if (!isAlive(activityCtx) || miniWebHolder[0] == null) return;
+                if (!isAlive(activityCtx) || dialogDismissed[0] || miniWebHolder[0] == null) return;
                 if (!ok) {
                     Toast.makeText(activityCtx, "代理未就绪，已阻止加载: " + err, Toast.LENGTH_LONG).show();
                     return;
@@ -466,13 +538,24 @@ public final class AccountToolboxHelper {
         btnClose.setOnClickListener(v -> dlg.dismiss());
     }
 
+    /** POSIX 单引号安全转义：将内部单引号替换为 '\'' 并用单引号包裹。 */
+    static String shellSingleQuote(String s) {
+        if (s == null) return "''";
+        return "'" + s.replace("'", "'\\''") + "'";
+    }
+
     private static void showCaptureDetail(Context activityCtx, Context tc, CaptureItem item) {
         if (!isAlive(activityCtx)) return;
-        StringBuilder curl = new StringBuilder("curl -X ").append(item.method).append(" '").append(item.url).append("'");
+        String safeMethod = (item.method != null && item.method.matches("[A-Za-z]+"))
+                ? item.method : shellSingleQuote(item.method);
+        StringBuilder curl = new StringBuilder("curl -X ").append(safeMethod)
+                .append(" ").append(shellSingleQuote(item.url));
         StringBuilder detail = new StringBuilder(item.method).append(" ").append(item.url).append("\n\nHeaders:\n");
         for (Map.Entry<String, String> e : item.headers.entrySet()) {
-            detail.append(e.getKey()).append(": ").append(e.getValue()).append("\n");
-            curl.append(" -H '").append(e.getKey()).append(": ").append(e.getValue().replace("'", "\\'")).append("'");
+            String k = e.getKey() == null ? "" : e.getKey();
+            String v = e.getValue() == null ? "" : e.getValue();
+            detail.append(k).append(": ").append(v).append("\n");
+            curl.append(" -H ").append(shellSingleQuote(k + ": " + v));
         }
         LinearLayout root = buildThemedDialogRoot(tc, "请求详情");
         ScrollView sv = new ScrollView(tc);
@@ -704,7 +787,7 @@ public final class AccountToolboxHelper {
         SimpleDateFormat dateFmt = new SimpleDateFormat("MM-dd HH:mm", Locale.US);
 
         Runnable[] renderRef = new Runnable[1];
-        Runnable saveAllNotes = () -> {
+        java.util.function.Consumer<String> saveAllNotes = successToast -> {
             if (decryptBlocked[0]) {
                 Toast.makeText(activityCtx, "旧密文解密异常，为防数据丢失已阻止覆盖", Toast.LENGTH_LONG).show();
                 return;
@@ -713,14 +796,22 @@ public final class AccountToolboxHelper {
             CRYPTO_EXECUTOR.execute(() -> {
                 String enc = PROXY_CRYPTO.encrypt(serialized);
                 if (enc == null || enc.isEmpty()) {
-                    MAIN_HANDLER.post(() -> {
+                    mainHandler().post(() -> {
                         if (isAlive(activityCtx)) {
                             Toast.makeText(activityCtx, "Keystore 加密失败，已保留原笔记", Toast.LENGTH_LONG).show();
                         }
                     });
                     return;
                 }
-                sp.edit().putString(KEY_SHARED_NOTES_ENC, enc).apply();
+                boolean committed = sp.edit().putString(KEY_SHARED_NOTES_ENC, enc).commit();
+                mainHandler().post(() -> {
+                    if (!isAlive(activityCtx)) return;
+                    if (!committed) {
+                        Toast.makeText(activityCtx, "加密笔记写入磁盘失败", Toast.LENGTH_LONG).show();
+                    } else if (successToast != null && !successToast.isEmpty()) {
+                        Toast.makeText(activityCtx, successToast, Toast.LENGTH_SHORT).show();
+                    }
+                });
             });
         };
 
@@ -780,7 +871,7 @@ public final class AccountToolboxHelper {
                 });
                 btnEdit.setOnClickListener(v -> showNoteEditor(activityCtx, tc, n, () -> {
                     n.updatedAt = System.currentTimeMillis();
-                    saveAllNotes.run();
+                    saveAllNotes.accept("已加密保存（全账号共享）");
                     renderRef[0].run();
                 }));
                 btnCopy.setOnClickListener(v -> {
@@ -790,7 +881,7 @@ public final class AccountToolboxHelper {
                 btnDel.setOnClickListener(v -> showConfirmDeleteDialog(activityCtx, tc, "删除加密笔记",
                         "确定删除笔记「" + (n.title.isEmpty() ? "未命名笔记" : n.title) + "」吗？", () -> {
                             notes.remove(n);
-                            saveAllNotes.run();
+                            saveAllNotes.accept(null);
                             renderRef[0].run();
                         }));
                 card.setOnClickListener(v -> btnEdit.performClick());
@@ -810,7 +901,7 @@ public final class AccountToolboxHelper {
             NoteItem fresh = new NoteItem(UUID.randomUUID().toString(), "", "", System.currentTimeMillis());
             showNoteEditor(activityCtx, tc, fresh, () -> {
                 notes.add(0, fresh);
-                saveAllNotes.run();
+                saveAllNotes.accept("已加密保存（全账号共享）");
                 renderRef[0].run();
             });
         });
@@ -842,7 +933,7 @@ public final class AccountToolboxHelper {
                 }
             }
             final boolean fErr = err;
-            MAIN_HANDLER.post(() -> {
+            mainHandler().post(() -> {
                 if (!isAlive(activityCtx)) return;
                 decryptBlocked[0] = fErr;
                 if (fErr) {
@@ -893,7 +984,6 @@ public final class AccountToolboxHelper {
             note.content = c;
             onSaved.run();
             dlg.dismiss();
-            Toast.makeText(activityCtx, "已加密保存（全账号共享）", Toast.LENGTH_SHORT).show();
         });
     }
 
@@ -1157,7 +1247,7 @@ public final class AccountToolboxHelper {
                 return;
             }
             bridge.switchToAccount(target.id);
-            MAIN_HANDLER.postDelayed(() -> {
+            mainHandler().postDelayed(() -> {
                 if (!isAlive(activityCtx)) return;
                 insertTextIntoAccountWebView(activityCtx, bridge.getWebView(target.id), handoffText, 5, false);
             }, 600);
@@ -1430,8 +1520,8 @@ public final class AccountToolboxHelper {
             @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
             @Override public void onTextChanged(CharSequence s, int start, int before, int count) {}
             @Override public void afterTextChanged(Editable s) {
-                MAIN_HANDLER.removeCallbacks(debounced);
-                MAIN_HANDLER.postDelayed(debounced, 120L);
+                mainHandler().removeCallbacks(debounced);
+                mainHandler().postDelayed(debounced, 120L);
             }
         };
     }
@@ -1477,7 +1567,7 @@ public final class AccountToolboxHelper {
             if ("ok".equals(val)) {
                 Toast.makeText(ctx, "已插入输入框（并已复制到剪贴板）", Toast.LENGTH_SHORT).show();
             } else if (remainingAttempts > 1) {
-                MAIN_HANDLER.postDelayed(() ->
+                mainHandler().postDelayed(() ->
                         insertTextIntoAccountWebView(ctx, wv, text, remainingAttempts - 1, false), 600);
             } else {
                 Toast.makeText(ctx, "目标页输入框尚未就绪，内容已复制到剪贴板，请手动粘贴", Toast.LENGTH_LONG).show();

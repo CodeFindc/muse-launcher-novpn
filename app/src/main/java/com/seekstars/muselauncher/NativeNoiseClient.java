@@ -7,9 +7,7 @@ import java.io.File;
 import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.InputStream;
-import java.net.Authenticator;
 import java.net.InetSocketAddress;
-import java.net.PasswordAuthentication;
 import java.net.Proxy;
 import java.net.URI;
 import java.net.URLEncoder;
@@ -18,6 +16,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.HashMap;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -25,7 +24,6 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
 
 import okhttp3.Credentials;
 import okhttp3.OkHttpClient;
@@ -50,8 +48,8 @@ public final class NativeNoiseClient {
     private static final int SERVICE_DAEMON = 0;
     private static final String APP_ID = "hatch-web";
 
-    private static final ConcurrentHashMap<String, PasswordAuthentication> SOCKS_AUTH_TABLE = new ConcurrentHashMap<>();
-    private static final AtomicBoolean SOCKS_AUTH_INSTALLED = new AtomicBoolean(false);
+    private static final long ASSEMBLY_TTL_MS = 60_000L;
+    private static final int MAX_ASSEMBLIES = 64;
     /** 共享基础 OkHttpClient（复用 Dispatcher 线程池，避免每次 Noise 请求新建并销毁整个线程池） */
     private static final OkHttpClient SHARED_HTTP_BASE = new OkHttpClient.Builder()
             .connectTimeout(25, TimeUnit.SECONDS)
@@ -77,9 +75,10 @@ public final class NativeNoiseClient {
     private final String notaryToken;
     private final String userAgent;
     private final String rawProxy;
+    private final String acceptLanguage;
     private final int timeoutMs;
     private OkHttpClient http;
-    private WebSocket ws;
+    private volatile WebSocket ws;
     private CountDownLatch opened;
     private CountDownLatch handshakeDone;
     private final Object stateLock = new Object();
@@ -106,14 +105,20 @@ public final class NativeNoiseClient {
     private static final class Assembly {
         int total;
         int totalBytes;
+        final long createdAt = System.currentTimeMillis();
         final Map<Integer, byte[]> chunks = new HashMap<>();
     }
 
     public NativeNoiseClient(String edgeBaseUrl, String vmId, String jwt, String notaryToken, String userAgent) {
-        this(edgeBaseUrl, vmId, jwt, notaryToken, userAgent, "");
+        this(edgeBaseUrl, vmId, jwt, notaryToken, userAgent, "", "");
     }
 
     public NativeNoiseClient(String edgeBaseUrl, String vmId, String jwt, String notaryToken, String userAgent, String rawProxy) {
+        this(edgeBaseUrl, vmId, jwt, notaryToken, userAgent, rawProxy, "");
+    }
+
+    public NativeNoiseClient(String edgeBaseUrl, String vmId, String jwt, String notaryToken,
+                             String userAgent, String rawProxy, String acceptLanguage) {
         this.edgeBaseUrl = (edgeBaseUrl == null || edgeBaseUrl.trim().isEmpty())
                 ? "https://hatch.metaaivm.com/" : edgeBaseUrl.trim();
         this.vmId = vmId == null ? "" : vmId.trim();
@@ -122,6 +127,8 @@ public final class NativeNoiseClient {
         this.userAgent = (userAgent == null || userAgent.trim().isEmpty())
                 ? JarvisFsClient.DEFAULT_USER_AGENT : userAgent.trim();
         this.rawProxy = rawProxy == null ? "" : rawProxy.trim();
+        String fmtLang = FingerprintProfile.formatAcceptLanguage(acceptLanguage);
+        this.acceptLanguage = (fmtLang != null && !fmtLang.isEmpty()) ? fmtLang : "en-US,en;q=0.9";
         this.timeoutMs = 120_000;
     }
 
@@ -177,7 +184,7 @@ public final class NativeNoiseClient {
         }
 
         proxyMode = spec.type == Proxy.Type.SOCKS ? "socks" : "http";
-        Proxy proxy = new Proxy(spec.type, new InetSocketAddress(spec.host, spec.port));
+        Proxy proxy = new Proxy(spec.type, InetSocketAddress.createUnresolved(spec.host, spec.port));
         // 从共享基础客户端派生：复用 Dispatcher 线程池，仅覆盖独立 proxy / connectionPool，避免多代理串池
         OkHttpClient.Builder builder = SHARED_HTTP_BASE.newBuilder()
                 .connectionPool(new okhttp3.ConnectionPool(2, 60, TimeUnit.SECONDS))
@@ -193,21 +200,7 @@ public final class NativeNoiseClient {
                             .build();
                 });
             } else if (spec.type == Proxy.Type.SOCKS) {
-                String authKey = spec.host.toLowerCase(Locale.ROOT) + ":" + spec.port;
-                SOCKS_AUTH_TABLE.put(authKey, new PasswordAuthentication(
-                        spec.user, (spec.pass == null ? "" : spec.pass).toCharArray()));
-                if (SOCKS_AUTH_INSTALLED.compareAndSet(false, true)) {
-                    Authenticator.setDefault(new Authenticator() {
-                        @Override
-                        protected PasswordAuthentication getPasswordAuthentication() {
-                            if (getRequestorType() == RequestorType.PROXY && getRequestingHost() != null) {
-                                String k = getRequestingHost().toLowerCase(Locale.ROOT) + ":" + getRequestingPort();
-                                return SOCKS_AUTH_TABLE.get(k);
-                            }
-                            return null;
-                        }
-                    });
-                }
+                ProxyAuthenticatorRegistry.register(spec.host, spec.port, spec.user, spec.pass);
             }
         }
         return builder.build();
@@ -260,16 +253,19 @@ public final class NativeNoiseClient {
         Request request = new Request.Builder()
                 .url(url)
                 .header("User-Agent", userAgent)
+                .header("Accept-Language", acceptLanguage)
                 .header("Origin", "https://muse.ai")
                 .build();
         stage = "wait-open";
         ws = http.newWebSocket(request, new WebSocketListener() {
             @Override public void onOpen(WebSocket webSocket, Response response) {
+                if (webSocket != NativeNoiseClient.this.ws) return;
                 CountDownLatch o = opened;
                 if (o != null) o.countDown();
             }
 
             @Override public void onMessage(WebSocket webSocket, ByteString bytes) {
+                if (webSocket != NativeNoiseClient.this.ws) return;
                 try {
                     handleIncoming(bytes.toByteArray());
                 } catch (Throwable t) {
@@ -284,6 +280,7 @@ public final class NativeNoiseClient {
             }
 
             @Override public void onFailure(WebSocket webSocket, Throwable t, Response response) {
+                if (webSocket != NativeNoiseClient.this.ws) return;
                 String httpDetail = "";
                 if (response != null) {
                     String bodyHint = "";
@@ -305,6 +302,7 @@ public final class NativeNoiseClient {
             }
 
             @Override public void onClosed(WebSocket webSocket, int code, String reason) {
+                if (webSocket != NativeNoiseClient.this.ws) return;
                 fail(new IOException("Noise WebSocket 已关闭 [" + stage + "] code=" + code + " reason=" + reason));
             }
         });
@@ -360,6 +358,18 @@ public final class NativeNoiseClient {
         Proto.NoiseFrameData frame = Proto.readNoiseFrame(plain);
         byte[] assembled = null;
         synchronized (assemblies) {
+            long now = System.currentTimeMillis();
+            if (assemblies.size() >= MAX_ASSEMBLIES) {
+                Iterator<Map.Entry<Long, Assembly>> it = assemblies.entrySet().iterator();
+                while (it.hasNext()) {
+                    if (now - it.next().getValue().createdAt > ASSEMBLY_TTL_MS) {
+                        it.remove();
+                    }
+                }
+                if (assemblies.size() >= MAX_ASSEMBLIES) {
+                    assemblies.clear();
+                }
+            }
             Assembly a = assemblies.get(frame.chunkId);
             if (a == null) {
                 a = new Assembly();
@@ -474,10 +484,15 @@ public final class NativeNoiseClient {
         long streamId;
         synchronized (stateLock) { streamId = nextStreamId++; }
         pending.put(streamId, p);
-        byte[] appReq = Proto.writeApplicationRequest(verb, path, headers, body == null ? new byte[0] : body, endBody);
-        byte[] sf = Proto.writeServiceFrameRequest(streamId, appReq);
-        sendServiceFrame(streamId, sf);
-        return streamId;
+        try {
+            byte[] appReq = Proto.writeApplicationRequest(verb, path, headers, body == null ? new byte[0] : body, endBody);
+            byte[] sf = Proto.writeServiceFrameRequest(streamId, appReq);
+            sendServiceFrame(streamId, sf);
+            return streamId;
+        } catch (Throwable t) {
+            pending.remove(streamId);
+            throw t;
+        }
     }
 
     private HttpResult await(Pending p, long streamId) {
@@ -505,8 +520,7 @@ public final class NativeNoiseClient {
         }
         headers.add(new String[]{"x-request-id", UUID.randomUUID().toString()});
         headers.add(new String[]{"x-app-id", APP_ID});
-        String lang = Locale.getDefault().toLanguageTag();
-        headers.add(new String[]{"Accept-Language", (lang == null || lang.isEmpty()) ? "en-US" : lang});
+        headers.add(new String[]{"Accept-Language", acceptLanguage});
         headers.add(new String[]{"Accept", "application/json, */*"});
         return headers;
     }
@@ -569,7 +583,11 @@ public final class NativeNoiseClient {
             sb.append("--").append(boundary).append("\r\n")
                     .append("Content-Disposition: form-data; name=\"optimistic_upload_for_send\"\r\n\r\ntrue\r\n");
         }
-        String safeName = file.getName().replaceAll("[\"\\r\\n]", "_");
+        int slashIdx = targetPath == null ? -1 : targetPath.lastIndexOf('/');
+        String rawName = (targetPath != null && slashIdx >= 0 && slashIdx < targetPath.length() - 1)
+                ? targetPath.substring(slashIdx + 1)
+                : ((targetPath != null && !targetPath.isEmpty()) ? targetPath : file.getName());
+        String safeName = rawName.replaceAll("[\"\\r\\n]", "_");
         sb.append("--").append(boundary).append("\r\n")
                 .append("Content-Disposition: form-data; name=\"file\"; filename=\"").append(safeName).append("\"\r\n")
                 .append("Content-Type: application/octet-stream\r\n\r\n");
@@ -585,41 +603,46 @@ public final class NativeNoiseClient {
         long streamId;
         synchronized (stateLock) { streamId = nextStreamId++; }
         pending.put(streamId, p);
-        // 首帧：请求头，body 留空，end_body=false，后续走 body_chunk
-        byte[] appReq = Proto.writeApplicationRequest("POST", path, headers, new byte[0], false);
-        sendServiceFrame(streamId, Proto.writeServiceFrameRequest(streamId, appReq));
+        try {
+            // 首帧：请求头，body 留空，end_body=false，后续走 body_chunk
+            byte[] appReq = Proto.writeApplicationRequest("POST", path, headers, new byte[0], false);
+            sendServiceFrame(streamId, Proto.writeServiceFrameRequest(streamId, appReq));
 
-        boolean abortedEarly = false;
-        long sentFileBytes = 0L;
-        ByteArrayOutputStream pendingBuf = new ByteArrayOutputStream(BODY_CHUNK_BYTES + prefix.length);
-        pendingBuf.write(prefix);
-        try (InputStream in = new FileInputStream(file)) {
-            byte[] buf = new byte[BODY_CHUNK_BYTES];
-            int n;
-            while ((n = in.read(buf)) != -1) {
-                if (p.done.getCount() == 0 || failure != null) {
-                    abortedEarly = true;
-                    break;
-                }
-                pendingBuf.write(buf, 0, n);
-                sentFileBytes += n;
-                if (pendingBuf.size() >= BODY_CHUNK_BYTES) {
-                    sendBodyChunk(streamId, pendingBuf.toByteArray(), false);
-                    pendingBuf.reset();
-                    if (progressCallback != null) {
-                        progressCallback.onProgress(sentFileBytes, fileLen);
+            boolean abortedEarly = false;
+            long sentFileBytes = 0L;
+            ByteArrayOutputStream pendingBuf = new ByteArrayOutputStream(BODY_CHUNK_BYTES + prefix.length);
+            pendingBuf.write(prefix);
+            try (InputStream in = new FileInputStream(file)) {
+                byte[] buf = new byte[BODY_CHUNK_BYTES];
+                int n;
+                while ((n = in.read(buf)) != -1) {
+                    if (p.done.getCount() == 0 || failure != null) {
+                        abortedEarly = true;
+                        break;
+                    }
+                    pendingBuf.write(buf, 0, n);
+                    sentFileBytes += n;
+                    if (pendingBuf.size() >= BODY_CHUNK_BYTES) {
+                        sendBodyChunk(streamId, pendingBuf.toByteArray(), false);
+                        pendingBuf.reset();
+                        if (progressCallback != null) {
+                            progressCallback.onProgress(sentFileBytes, fileLen);
+                        }
                     }
                 }
             }
-        }
-        if (!abortedEarly && p.done.getCount() > 0 && failure == null) {
-            pendingBuf.write(suffix);
-            sendBodyChunk(streamId, pendingBuf.toByteArray(), true);
-            if (progressCallback != null) {
-                progressCallback.onProgress(fileLen, fileLen);
+            if (!abortedEarly && p.done.getCount() > 0 && failure == null) {
+                pendingBuf.write(suffix);
+                sendBodyChunk(streamId, pendingBuf.toByteArray(), true);
+                if (progressCallback != null) {
+                    progressCallback.onProgress(fileLen, fileLen);
+                }
             }
+            return await(p, streamId);
+        } catch (Throwable t) {
+            pending.remove(streamId);
+            throw t;
         }
-        return await(p, streamId);
     }
 
     /**

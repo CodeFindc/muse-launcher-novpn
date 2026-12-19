@@ -17,10 +17,8 @@ import android.webkit.CookieManager;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
-import java.net.Authenticator;
 import java.net.HttpURLConnection;
 import java.net.InetSocketAddress;
-import java.net.PasswordAuthentication;
 import java.net.Proxy;
 import java.net.URI;
 import java.net.URL;
@@ -801,16 +799,7 @@ public final class MediaDownloadHelper {
         }
         ProxySpec proxySpec = parseProxy(proxyUrl);
         if (proxySpec != null && proxySpec.user != null) {
-            System.setProperty("jdk.http.auth.tunneling.disabledSchemes", "");
-            Authenticator.setDefault(new Authenticator() {
-                @Override
-                protected PasswordAuthentication getPasswordAuthentication() {
-                    if (getRequestorType() == RequestorType.PROXY) {
-                        return new PasswordAuthentication(proxySpec.user, proxySpec.pass.toCharArray());
-                    }
-                    return null;
-                }
-            });
+            ProxyAuthenticatorRegistry.register(proxySpec.host, proxySpec.port, proxySpec.user, proxySpec.pass);
         }
 
         String currentUrl = urlStr;

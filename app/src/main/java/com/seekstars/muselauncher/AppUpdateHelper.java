@@ -10,10 +10,8 @@ import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
-import java.net.Authenticator;
 import java.net.HttpURLConnection;
 import java.net.InetSocketAddress;
-import java.net.PasswordAuthentication;
 import java.net.Proxy;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
@@ -457,16 +455,7 @@ public final class AppUpdateHelper {
             int connectTimeoutMs, int readTimeoutMs) throws IOException {
         MediaDownloadHelper.ProxySpec proxySpec = MediaDownloadHelper.parseProxy(proxyUrl);
         if (proxySpec != null && proxySpec.user != null) {
-            System.setProperty("jdk.http.auth.tunneling.disabledSchemes", "");
-            Authenticator.setDefault(new Authenticator() {
-                @Override
-                protected PasswordAuthentication getPasswordAuthentication() {
-                    if (getRequestorType() == RequestorType.PROXY) {
-                        return new PasswordAuthentication(proxySpec.user, proxySpec.pass.toCharArray());
-                    }
-                    return null;
-                }
-            });
+            ProxyAuthenticatorRegistry.register(proxySpec.host, proxySpec.port, proxySpec.user, proxySpec.pass);
         }
 
         String currentUrl = urlStr;
