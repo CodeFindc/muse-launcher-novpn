@@ -33,34 +33,49 @@ public final class NoiseXX {
         byte[] key;
         long nonce;
         boolean hasKey;
+        private SecretKeySpec keySpec;
+        private Cipher cipher;
+        private final byte[] ivBuf = new byte[12];
 
         void initializeKey(byte[] k) {
             this.key = k == null ? null : Arrays.copyOf(k, k.length);
             this.nonce = 0;
             this.hasKey = this.key != null && this.key.length == 32;
+            this.keySpec = this.hasKey ? new SecretKeySpec(this.key, "AES") : null;
+            this.cipher = null;
+        }
+
+        private Cipher ensureCipher() throws Exception {
+            if (cipher == null) {
+                cipher = Cipher.getInstance("AES/GCM/NoPadding");
+            }
+            return cipher;
         }
 
         byte[] encryptWithAd(byte[] ad, byte[] plaintext) throws Exception {
             if (!hasKey) return plaintext;
-            byte[] iv = nonceBytes(nonce++);
-            Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
-            cipher.init(Cipher.ENCRYPT_MODE, new SecretKeySpec(key, "AES"), new GCMParameterSpec(128, iv));
-            if (ad != null && ad.length > 0) cipher.updateAAD(ad);
-            return cipher.doFinal(plaintext);
+            fillNonceBytes(nonce++, ivBuf);
+            Cipher c = ensureCipher();
+            c.init(Cipher.ENCRYPT_MODE, keySpec, new GCMParameterSpec(128, ivBuf));
+            if (ad != null && ad.length > 0) c.updateAAD(ad);
+            return c.doFinal(plaintext);
         }
 
         byte[] decryptWithAd(byte[] ad, byte[] ciphertext) throws Exception {
             if (!hasKey) return ciphertext;
-            byte[] iv = nonceBytes(nonce++);
-            Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
-            cipher.init(Cipher.DECRYPT_MODE, new SecretKeySpec(key, "AES"), new GCMParameterSpec(128, iv));
-            if (ad != null && ad.length > 0) cipher.updateAAD(ad);
-            return cipher.doFinal(ciphertext);
+            fillNonceBytes(nonce++, ivBuf);
+            Cipher c = ensureCipher();
+            c.init(Cipher.DECRYPT_MODE, keySpec, new GCMParameterSpec(128, ivBuf));
+            if (ad != null && ad.length > 0) c.updateAAD(ad);
+            return c.doFinal(ciphertext);
         }
     }
 
-    private static byte[] nonceBytes(long n) {
-        byte[] iv = new byte[12];
+    private static void fillNonceBytes(long n, byte[] iv) {
+        iv[0] = 0;
+        iv[1] = 0;
+        iv[2] = 0;
+        iv[3] = 0;
         long high = n >>> 32;
         long low = n & 0xffffffffL;
         iv[4] = (byte) (high >>> 24);
@@ -71,7 +86,6 @@ public final class NoiseXX {
         iv[9] = (byte) (low >>> 16);
         iv[10] = (byte) (low >>> 8);
         iv[11] = (byte) low;
-        return iv;
     }
 
     private static byte[] hmac(byte[] key, byte[] data) throws Exception {

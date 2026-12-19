@@ -1,7 +1,6 @@
 package com.seekstars.muselauncher;
 
 import android.app.Activity;
-import android.app.AlertDialog;
 import android.app.Dialog;
 import android.content.ClipData;
 import android.content.ClipboardManager;
@@ -49,7 +48,9 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 
 /**
  * 全账号共用工具箱（视觉与主应用日夜主题完全统一）：
@@ -73,10 +74,13 @@ public final class AccountToolboxHelper {
     private static final String KEY_LEGACY_NOTES_PREFIX = "ks_notes_v2_";
     private static final String KEY_SHARED_PROMPTS = "shared_prompts_v2";
     private static final String KEY_SHARED_SCRIPTS = "shared_scripts_v1";
+    private static final String KEY_LAST_TAB = "last_active_tab_v1";
 
     private static final String[] PROMPT_CATEGORIES = {"全部", "总结", "代码", "翻译", "写作", "通用"};
 
-    private static final ExecutorService CRYPTO_EXECUTOR = Executors.newSingleThreadExecutor();
+    /** 闲置 30 秒自动回收加密工作线程，避免后台常驻 */
+    private static final ExecutorService CRYPTO_EXECUTOR = new ThreadPoolExecutor(
+            0, 1, 30L, TimeUnit.SECONDS, new LinkedBlockingQueue<>());
     private static final Handler MAIN_HANDLER = new Handler(Looper.getMainLooper());
     private static final ProxyCrypto PROXY_CRYPTO = new ProxyCrypto();
 
@@ -201,12 +205,15 @@ public final class AccountToolboxHelper {
         setupPromptsPane(activityCtx, tc, root, account, bridge, dialog);
         Runnable triggerInitialHandoff = setupHandoffPane(activityCtx, tc, root, account, bridge, dialog);
 
+        SharedPreferences tbPrefs = activityCtx.getSharedPreferences(PREF_TOOLBOX, Context.MODE_PRIVATE);
         int colorMuted = ContextCompat.getColor(tc, R.color.text_muted);
-        Runnable[] selectTabRef = new Runnable[1];
-        final int[] activeIdx = {1}; // 默认打开「加密记事本」或「提示词库」更轻量，不触发切换代理
+        int savedTab = tbPrefs.getInt(KEY_LAST_TAB, 1);
+        if (savedTab < 0 || savedTab >= tabs.length) savedTab = 1;
+        final int[] activeIdx = {savedTab};
 
         java.util.function.IntConsumer selectTab = idx -> {
             activeIdx[0] = idx;
+            tbPrefs.edit().putInt(KEY_LAST_TAB, idx).apply();
             for (int i = 0; i < tabs.length; i++) {
                 boolean selected = (i == idx);
                 panes[i].setVisibility(selected ? View.VISIBLE : View.GONE);
@@ -223,7 +230,7 @@ public final class AccountToolboxHelper {
         tabNotes.setOnClickListener(v -> selectTab.accept(1));
         tabPrompts.setOnClickListener(v -> selectTab.accept(2));
         tabHandoff.setOnClickListener(v -> selectTab.accept(3));
-        selectTab.accept(1); // 默认落在「记事本」（全账号共用、秒开不切代理）
+        selectTab.accept(savedTab);
 
         dialog.setOnDismissListener(d -> {
             WebView wv = miniWebHolder[0];
@@ -467,19 +474,42 @@ public final class AccountToolboxHelper {
             detail.append(e.getKey()).append(": ").append(e.getValue()).append("\n");
             curl.append(" -H '").append(e.getKey()).append(": ").append(e.getValue().replace("'", "\\'")).append("'");
         }
-        new AlertDialog.Builder(activityCtx)
-                .setTitle("请求详情")
-                .setMessage(detail.toString())
-                .setPositiveButton("复制 cURL", (d, w) -> {
-                    copyText(activityCtx, curl.toString());
-                    Toast.makeText(activityCtx, "已复制 cURL", Toast.LENGTH_SHORT).show();
-                })
-                .setNeutralButton("复制 URL", (d, w) -> {
-                    copyText(activityCtx, item.url);
-                    Toast.makeText(activityCtx, "已复制 URL", Toast.LENGTH_SHORT).show();
-                })
-                .setNegativeButton("关闭", null)
-                .show();
+        LinearLayout root = buildThemedDialogRoot(tc, "请求详情");
+        ScrollView sv = new ScrollView(tc);
+        sv.setBackground(ContextCompat.getDrawable(tc, R.drawable.bg_card));
+        TextView tv = new TextView(tc);
+        tv.setText(detail.toString());
+        tv.setTextColor(ContextCompat.getColor(tc, R.color.text_primary));
+        tv.setTextSize(12f);
+        tv.setTextIsSelectable(true);
+        tv.setPadding(dp(tc, 12), dp(tc, 10), dp(tc, 12), dp(tc, 10));
+        sv.addView(tv);
+        root.addView(sv, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(tc, 280)));
+
+        LinearLayout footer = new LinearLayout(tc);
+        footer.setOrientation(LinearLayout.HORIZONTAL);
+        footer.setGravity(Gravity.END);
+        footer.setPadding(0, dp(tc, 10), 0, 0);
+        TextView btnCopyUrl = buildPillBtn(tc, "复制 URL", false);
+        TextView btnCopyCurl = buildPillBtn(tc, "复制 cURL", true);
+        TextView btnClose = buildPillBtn(tc, "关闭", false);
+        LinearLayout.LayoutParams flp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(tc, 34));
+        flp.leftMargin = dp(tc, 6);
+        footer.addView(btnCopyUrl, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(tc, 34)));
+        footer.addView(btnCopyCurl, flp);
+        footer.addView(btnClose, flp);
+        root.addView(footer);
+
+        Dialog dlg = showStyledDialog(activityCtx, root);
+        btnCopyUrl.setOnClickListener(v -> {
+            copyText(activityCtx, item.url);
+            Toast.makeText(activityCtx, "已复制 URL", Toast.LENGTH_SHORT).show();
+        });
+        btnCopyCurl.setOnClickListener(v -> {
+            copyText(activityCtx, curl.toString());
+            Toast.makeText(activityCtx, "已复制 cURL", Toast.LENGTH_SHORT).show();
+        });
+        btnClose.setOnClickListener(v -> dlg.dismiss());
     }
 
     private static void showScriptLibraryDialog(Context activityCtx, Context tc, Account account,
@@ -534,24 +564,25 @@ public final class AccountToolboxHelper {
                         Toast.makeText(activityCtx, "当前账号尚未加载 WebView", Toast.LENGTH_SHORT).show();
                         return;
                     }
-                    target.evaluateJavascript(s.code, res -> showScriptResult(activityCtx, s.name, res));
+                    target.evaluateJavascript(s.code, res -> showScriptResult(activityCtx, tc, s.name, res));
                 });
                 runMini.setOnClickListener(v -> {
                     if (miniWebHolder[0] == null) {
                         Toast.makeText(activityCtx, "请先在内置浏览器打开网页", Toast.LENGTH_SHORT).show();
                         return;
                     }
-                    miniWebHolder[0].evaluateJavascript(s.code, res -> showScriptResult(activityCtx, s.name, res));
+                    miniWebHolder[0].evaluateJavascript(s.code, res -> showScriptResult(activityCtx, tc, s.name, res));
                 });
                 editBtn.setOnClickListener(v -> showScriptEditor(activityCtx, tc, s, () -> {
                     saveScripts(sp, scripts);
                     renderRef[0].run();
                 }));
-                delBtn.setOnClickListener(v -> {
-                    scripts.remove(s);
-                    saveScripts(sp, scripts);
-                    renderRef[0].run();
-                });
+                delBtn.setOnClickListener(v -> showConfirmDeleteDialog(activityCtx, tc, "删除脚本",
+                        "确定删除脚本「" + s.name + "」吗？", () -> {
+                            scripts.remove(s);
+                            saveScripts(sp, scripts);
+                            renderRef[0].run();
+                        }));
                 listBox.addView(card);
             }
         };
@@ -622,18 +653,39 @@ public final class AccountToolboxHelper {
         });
     }
 
-    private static void showScriptResult(Context activityCtx, String name, String raw) {
+    private static void showScriptResult(Context activityCtx, Context tc, String name, String raw) {
         if (!isAlive(activityCtx)) return;
         String val = unescapeJsString(raw);
-        new AlertDialog.Builder(activityCtx)
-                .setTitle("脚本返回值 · " + name)
-                .setMessage(val.isEmpty() ? "(无返回值)" : val)
-                .setPositiveButton("复制", (d, w) -> {
-                    copyText(activityCtx, val);
-                    Toast.makeText(activityCtx, "已复制结果", Toast.LENGTH_SHORT).show();
-                })
-                .setNegativeButton("关闭", null)
-                .show();
+        LinearLayout root = buildThemedDialogRoot(tc, "脚本返回值 · " + name);
+        ScrollView sv = new ScrollView(tc);
+        sv.setBackground(ContextCompat.getDrawable(tc, R.drawable.bg_card));
+        TextView tv = new TextView(tc);
+        tv.setText(val.isEmpty() ? "(无返回值)" : val);
+        tv.setTextColor(ContextCompat.getColor(tc, R.color.text_primary));
+        tv.setTextSize(12f);
+        tv.setTextIsSelectable(true);
+        tv.setPadding(dp(tc, 12), dp(tc, 10), dp(tc, 12), dp(tc, 10));
+        sv.addView(tv);
+        root.addView(sv, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(tc, 240)));
+
+        LinearLayout footer = new LinearLayout(tc);
+        footer.setOrientation(LinearLayout.HORIZONTAL);
+        footer.setGravity(Gravity.END);
+        footer.setPadding(0, dp(tc, 10), 0, 0);
+        TextView btnCopy = buildPillBtn(tc, "复制结果", true);
+        TextView btnClose = buildPillBtn(tc, "关闭", false);
+        LinearLayout.LayoutParams flp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(tc, 34));
+        flp.leftMargin = dp(tc, 8);
+        footer.addView(btnCopy, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(tc, 34)));
+        footer.addView(btnClose, flp);
+        root.addView(footer);
+
+        Dialog dlg = showStyledDialog(activityCtx, root);
+        btnCopy.setOnClickListener(v -> {
+            copyText(activityCtx, val);
+            Toast.makeText(activityCtx, "已复制结果", Toast.LENGTH_SHORT).show();
+        });
+        btnClose.setOnClickListener(v -> dlg.dismiss());
     }
 
     // ----------------------------------------------------------------------- //
@@ -735,11 +787,12 @@ public final class AccountToolboxHelper {
                     copyText(activityCtx, n.content);
                     Toast.makeText(activityCtx, "已复制笔记内容", Toast.LENGTH_SHORT).show();
                 });
-                btnDel.setOnClickListener(v -> {
-                    notes.remove(n);
-                    saveAllNotes.run();
-                    renderRef[0].run();
-                });
+                btnDel.setOnClickListener(v -> showConfirmDeleteDialog(activityCtx, tc, "删除加密笔记",
+                        "确定删除笔记「" + (n.title.isEmpty() ? "未命名笔记" : n.title) + "」吗？", () -> {
+                            notes.remove(n);
+                            saveAllNotes.run();
+                            renderRef[0].run();
+                        }));
                 card.setOnClickListener(v -> btnEdit.performClick());
                 container.addView(card);
             }
@@ -944,11 +997,12 @@ public final class AccountToolboxHelper {
                     savePrompts(sp, prompts);
                     renderRef[0].run();
                 }));
-                btnDel.setOnClickListener(v -> {
-                    prompts.remove(p);
-                    savePrompts(sp, prompts);
-                    renderRef[0].run();
-                });
+                btnDel.setOnClickListener(v -> showConfirmDeleteDialog(activityCtx, tc, "删除提示词模板",
+                        "确定删除模板「" + p.title + "」吗？", () -> {
+                            prompts.remove(p);
+                            savePrompts(sp, prompts);
+                            renderRef[0].run();
+                        }));
                 container.addView(card);
             }
             if (shown == 0) {
@@ -1332,11 +1386,53 @@ public final class AccountToolboxHelper {
         return dlg;
     }
 
+    private static void showConfirmDeleteDialog(Context activityCtx, Context tc, String title,
+                                                String message, Runnable onConfirm) {
+        if (!isAlive(activityCtx)) return;
+        LinearLayout root = buildThemedDialogRoot(tc, title);
+        TextView msg = new TextView(tc);
+        msg.setText(message);
+        msg.setTextColor(ContextCompat.getColor(tc, R.color.text_muted));
+        msg.setTextSize(13f);
+        msg.setPadding(0, 0, 0, dp(tc, 14));
+        root.addView(msg);
+
+        LinearLayout footer = new LinearLayout(tc);
+        footer.setOrientation(LinearLayout.HORIZONTAL);
+        footer.setGravity(Gravity.END);
+        TextView btnCancel = buildPillBtn(tc, "取消", false);
+        TextView btnOk = new TextView(tc);
+        btnOk.setText("确认删除");
+        btnOk.setGravity(Gravity.CENTER);
+        btnOk.setTextSize(12f);
+        btnOk.setTypeface(null, android.graphics.Typeface.BOLD);
+        btnOk.setTextColor(Color.WHITE);
+        btnOk.setPadding(dp(tc, 14), 0, dp(tc, 14), 0);
+        btnOk.setBackground(ContextCompat.getDrawable(tc, R.drawable.bg_delbtn_ok));
+
+        LinearLayout.LayoutParams flp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(tc, 36));
+        flp.leftMargin = dp(tc, 8);
+        footer.addView(btnCancel, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(tc, 36)));
+        footer.addView(btnOk, flp);
+        root.addView(footer);
+
+        Dialog dlg = showStyledDialog(activityCtx, root);
+        btnCancel.setOnClickListener(v -> dlg.dismiss());
+        btnOk.setOnClickListener(v -> {
+            onConfirm.run();
+            dlg.dismiss();
+        });
+    }
+
     private static TextWatcher simpleWatcher(Runnable onChange) {
+        final Runnable debounced = onChange;
         return new TextWatcher() {
             @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
             @Override public void onTextChanged(CharSequence s, int start, int before, int count) {}
-            @Override public void afterTextChanged(Editable s) { onChange.run(); }
+            @Override public void afterTextChanged(Editable s) {
+                MAIN_HANDLER.removeCallbacks(debounced);
+                MAIN_HANDLER.postDelayed(debounced, 120L);
+            }
         };
     }
 

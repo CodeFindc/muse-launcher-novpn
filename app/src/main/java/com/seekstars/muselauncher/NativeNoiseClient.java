@@ -52,6 +52,13 @@ public final class NativeNoiseClient {
 
     private static final ConcurrentHashMap<String, PasswordAuthentication> SOCKS_AUTH_TABLE = new ConcurrentHashMap<>();
     private static final AtomicBoolean SOCKS_AUTH_INSTALLED = new AtomicBoolean(false);
+    /** 共享基础 OkHttpClient（复用 Dispatcher 线程池，避免每次 Noise 请求新建并销毁整个线程池） */
+    private static final OkHttpClient SHARED_HTTP_BASE = new OkHttpClient.Builder()
+            .connectTimeout(25, TimeUnit.SECONDS)
+            .readTimeout(0, TimeUnit.SECONDS)
+            .writeTimeout(0, TimeUnit.SECONDS)
+            .pingInterval(25, TimeUnit.SECONDS)
+            .build();
 
     public static final class HttpResult {
         public int status;
@@ -153,15 +160,9 @@ public final class NativeNoiseClient {
     }
 
     private OkHttpClient buildOkHttpClient() throws IOException {
-        OkHttpClient.Builder builder = new OkHttpClient.Builder()
-                .connectTimeout(25, TimeUnit.SECONDS)
-                .readTimeout(0, TimeUnit.SECONDS)
-                .writeTimeout(0, TimeUnit.SECONDS)
-                .pingInterval(25, TimeUnit.SECONDS);
-
         if (rawProxy.isEmpty()) {
             proxyMode = "direct";
-            return builder.build();
+            return SHARED_HTTP_BASE;
         }
 
         String effective = ProxyHelper.resolveEffectiveProxy(rawProxy);
@@ -177,7 +178,10 @@ public final class NativeNoiseClient {
 
         proxyMode = spec.type == Proxy.Type.SOCKS ? "socks" : "http";
         Proxy proxy = new Proxy(spec.type, new InetSocketAddress(spec.host, spec.port));
-        builder.proxy(proxy);
+        // 从共享基础客户端派生：复用 Dispatcher 线程池，仅覆盖独立 proxy / connectionPool，避免多代理串池
+        OkHttpClient.Builder builder = SHARED_HTTP_BASE.newBuilder()
+                .connectionPool(new okhttp3.ConnectionPool(2, 60, TimeUnit.SECONDS))
+                .proxy(proxy);
 
         if (spec.user != null) {
             if (spec.type == Proxy.Type.HTTP) {
@@ -766,9 +770,8 @@ public final class NativeNoiseClient {
         }
         OkHttpClient client = this.http;
         this.http = null;
-        if (client != null) {
+        if (client != null && client != SHARED_HTTP_BASE) {
             try { client.connectionPool().evictAll(); } catch (Exception ignored) {}
-            try { client.dispatcher().executorService().shutdown(); } catch (Exception ignored) {}
         }
         synchronized (stateLock) {
             handshakeEstablished = false;

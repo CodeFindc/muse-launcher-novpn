@@ -408,6 +408,7 @@ public class MainActivity extends AppCompatActivity {
         if (inBackground && !isFinishing() && !isDestroyed()) {
             AvatarStore.trimMemory();
             AvatarTile.trimMemory();
+            HatchNativeChannel.evictIdleConnections(false);
             evictInactiveWebViews(true);
         }
     };
@@ -3770,6 +3771,7 @@ public class MainActivity extends AppCompatActivity {
         if (ResourcePolicy.shouldTrimBitmapCache(level)) {
             AvatarStore.trimMemory();
             AvatarTile.trimMemory();
+            HatchNativeChannel.evictIdleConnections(false);
             pendingHandoffDownloads.clear();
             if (mergedPools != null && downloadExecutor != null && !downloadExecutor.isShutdown()) {
                 downloadExecutor.execute(() -> mergedPools.pruneHandoffMedia());
@@ -3888,6 +3890,7 @@ public class MainActivity extends AppCompatActivity {
             view.removeJavascriptInterface("MuseTask");
             view.removeJavascriptInterface("MusePool");
             view.removeJavascriptInterface("MuseAvatar");
+            view.removeJavascriptInterface("__museJarvisBridge");
             view.setWebChromeClient(null);
             view.setWebViewClient(new WebViewClient());
             view.setDownloadListener(null);
@@ -3963,6 +3966,7 @@ public class MainActivity extends AppCompatActivity {
         AtomicBoolean stageCancel = activeUploadStageCancel;
         if (stageCancel != null) stageCancel.set(true);
         AttachmentStagingHelper.wipeAllStagingFiles(getCacheDir());
+        HatchNativeChannel.evictIdleConnections(true);
         LocalTurnProxyServer.getInstance().stop();
         bridgeExecutor.shutdownNow();
         uploadStageExecutor.shutdownNow();
