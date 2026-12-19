@@ -104,6 +104,7 @@ import androidx.webkit.WebViewFeature;
 
 import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
@@ -2156,14 +2157,14 @@ public class MainActivity extends AppCompatActivity {
 
             @Override
             public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
-                if (request != null && request.getUrl() != null) {
-                    JarvisSessionStore.captureFromNativeRequest(
-                            captureAppCtx, captureAccountId, request.getUrl().toString(), request.getRequestHeaders());
-                }
                 WebResourceResponse virtualUploadResp = tryServeVirtualWebUpload(captureAccountId, request);
                 if (virtualUploadResp != null) return virtualUploadResp;
                 WebResourceResponse handoffResp = tryServeVirtualHandoffMedia(request);
                 if (handoffResp != null) return handoffResp;
+                if (request != null && request.getUrl() != null) {
+                    JarvisSessionStore.captureFromNativeRequest(
+                            captureAppCtx, captureAccountId, request.getUrl().toString(), request.getRequestHeaders());
+                }
                 return super.shouldInterceptRequest(view, request);
             }
 
@@ -2458,7 +2459,7 @@ public class MainActivity extends AppCompatActivity {
                     if (!isMainFrame || !MuseUrlHelper.isMusePage(sourceOrigin)) {
                         break;
                     }
-                    handleJarvisBridgeAction(accountId, view, fn, msg);
+                    handleJarvisBridgeAction(accountId, view, fn, msg, replyProxy);
                     break;
                 default:
                     break;
@@ -2467,7 +2468,8 @@ public class MainActivity extends AppCompatActivity {
         }
     }
 
-    private void handleJarvisBridgeAction(long accountId, WebView view, String fn, JSONObject msg) {
+    private void handleJarvisBridgeAction(long accountId, WebView view, String fn, JSONObject msg,
+                                          JavaScriptReplyProxy replyProxy) {
         Context appCtx = getApplicationContext();
         switch (fn) {
             case "captured":
@@ -2480,12 +2482,18 @@ public class MainActivity extends AppCompatActivity {
                 break;
             case "getSavedStateJson": {
                 String savedJson = JarvisSessionStore.buildSavedStateJson(appCtx, accountId);
-                if (view != null && !"{}".equals(savedJson)) {
+                if (replyProxy != null && view != null && !"{}".equals(savedJson)) {
                     mainHandler.post(() -> {
                         if (isFinishing() || isDestroyed()) return;
-                        view.evaluateJavascript(
-                                "try{if(window.__museJarvisApplySavedState)window.__museJarvisApplySavedState("
-                                        + JSONObject.quote(savedJson) + ");}catch(e){}", null);
+                        if (webViews == null || webViews.get(accountId) != view
+                                || !MuseUrlHelper.isMusePage(view.getUrl())) {
+                            return;
+                        }
+                        try {
+                            // 经由绑定当前文档/Origin 的 replyProxy 回传，页面跳转时 Chromium 自动丢弃，彻底杜绝 TOCTOU 泄露 VM_JWT
+                            replyProxy.postMessage("jarvis_state:" + savedJson);
+                        } catch (Throwable ignored) {
+                        }
                     });
                 }
                 break;
@@ -2748,14 +2756,14 @@ public class MainActivity extends AppCompatActivity {
         child.setWebViewClient(new WebViewClient() {
             @Override
             public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
-                if (request != null && request.getUrl() != null) {
-                    JarvisSessionStore.captureFromNativeRequest(
-                            getApplicationContext(), accountId, request.getUrl().toString(), request.getRequestHeaders());
-                }
                 WebResourceResponse virtualUploadResp = tryServeVirtualWebUpload(accountId, request);
                 if (virtualUploadResp != null) return virtualUploadResp;
                 WebResourceResponse handoffResp = tryServeVirtualHandoffMedia(request);
                 if (handoffResp != null) return handoffResp;
+                if (request != null && request.getUrl() != null) {
+                    JarvisSessionStore.captureFromNativeRequest(
+                            getApplicationContext(), accountId, request.getUrl().toString(), request.getRequestHeaders());
+                }
                 return super.shouldInterceptRequest(view, request);
             }
 
@@ -3039,8 +3047,9 @@ public class MainActivity extends AppCompatActivity {
                     runOnUiThread(() -> {
                         nativeUploadInFlight = false;
                         toast("原生通道上传成功 " + finalOk + " 个文件");
+                        if (isFinishing() || isDestroyed()) return;
                         WebView target = webViews != null ? webViews.snapshot().get(aid) : null;
-                        if (target != null) {
+                        if (target != null && MuseUrlHelper.isMusePage(target.getUrl())) {
                             if ("files".equals(uploadMode)) {
                                 target.evaluateJavascript("window.location.reload()", null);
                             } else {
@@ -3177,12 +3186,16 @@ public class MainActivity extends AppCompatActivity {
                 final String metaJson = metaArr.toString();
 
                 Runnable watchdog = () -> {
-                    if (WEB_INJECT_BY_TOKEN.containsKey(token)) {
-                        clearPendingWebUploadByToken(token, aid);
+                    List<WebInjectFile> removed = WEB_INJECT_BY_TOKEN.remove(token);
+                    if (removed == null) return;
+                    boolean wasActive = accountWebInjectToken.remove(aid, token);
+                    webInjectWatchdogs.remove(token);
+                    deleteWebInjectFiles(removed);
+                    if (wasActive) {
                         webInjectFilesInFlight = false;
-                        if (!isFinishing() && !isDestroyed()) {
-                            toast("网页上传注入超时，已自动复位");
-                        }
+                    }
+                    if (!isFinishing() && !isDestroyed()) {
+                        toast("网页上传注入超时，已自动复位");
                     }
                 };
                 webInjectWatchdogs.put(token, watchdog);
@@ -3190,9 +3203,9 @@ public class MainActivity extends AppCompatActivity {
 
                 dispatchedToWeb = true;
                 mainHandler.post(() -> {
-                    if (isFinishing() || isDestroyed() || webViews.get(aid) != target) {
-                        clearPendingWebUploadByToken(token, aid);
-                        webInjectFilesInFlight = false;
+                    if (isFinishing() || isDestroyed() || webViews.get(aid) != target
+                            || !MuseUrlHelper.isMusePage(target.getUrl())) {
+                        finishVirtualWebUpload(aid, token, "page_navigated");
                         return;
                     }
                     String js = "(function(){try{if(window.__museJarvisInjectVirtualFiles)return window.__museJarvisInjectVirtualFiles("
@@ -3223,43 +3236,64 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void finishVirtualWebUpload(long accountId, String token, String result) {
-        List<WebInjectFile> list = (token != null && !token.isEmpty()) ? WEB_INJECT_BY_TOKEN.get(token) : null;
-        int count = list != null ? list.size() : 0;
-        clearPendingWebUploadByToken(token, accountId);
-        webInjectFilesInFlight = false;
+        if (token == null || token.isEmpty()) return;
+        // 严格按 token 单次原子消费：防止 JS 异常双回调或超时后迟到回调误清后续新上传锁
+        List<WebInjectFile> removed = WEB_INJECT_BY_TOKEN.remove(token);
+        if (removed == null) return;
+        boolean wasActive = accountWebInjectToken.remove(accountId, token);
+        Runnable wd = webInjectWatchdogs.remove(token);
+        if (wd != null) mainHandler.removeCallbacks(wd);
+        deleteWebInjectFiles(removed);
+        if (wasActive) {
+            webInjectFilesInFlight = false;
+        }
         if (isFinishing() || isDestroyed()) return;
         boolean ok = result != null && result.contains("ok");
-        toast(ok ? ("已交给网页上传 " + Math.max(1, count) + " 个文件") : ("网页上传注入失败：" + result));
+        toast(ok ? ("已交给网页上传 " + Math.max(1, removed.size()) + " 个文件") : ("网页上传注入失败：" + result));
+    }
+
+    /** 判定是否为启动器内部虚拟路径（命中时必须本地拦截或返回 404，绝不放行到公网暴露路径指纹）。 */
+    static boolean isVirtualInternalRequest(String host, String path, String prefix) {
+        return host != null && MuseUrlHelper.isMusePage("https://" + host + "/")
+                && path != null && path.startsWith(prefix);
+    }
+
+    private static WebResourceResponse buildLocalNotFoundResponse() {
+        Map<String, String> headers = new HashMap<>();
+        headers.put("Cache-Control", "no-store");
+        return new WebResourceResponse(
+                "text/plain", "UTF-8", 404, "Not Found", headers,
+                new ByteArrayInputStream(new byte[0]));
     }
 
     private WebResourceResponse tryServeVirtualWebUpload(long accountId, WebResourceRequest request) {
         if (request == null || request.getUrl() == null) return null;
-        String method = request.getMethod();
-        if (method != null && !"GET".equalsIgnoreCase(method)) return null;
         Uri uri = request.getUrl();
         String host = uri.getHost();
         String path = uri.getPath();
-        if (host == null || !MuseUrlHelper.isMusePage("https://" + host + "/")
-                || path == null || !path.startsWith(JarvisSessionStore.VIRTUAL_WEB_UPLOAD_PREFIX)) {
+        if (!isVirtualInternalRequest(host, path, JarvisSessionStore.VIRTUAL_WEB_UPLOAD_PREFIX)) {
             return null;
         }
+        // 已命中内部虚拟上传前缀：任何异常/过期/跨号情况均返回本地 404，绝不放行到真实 muse.ai 公网
+        String method = request.getMethod();
+        if (method != null && !"GET".equalsIgnoreCase(method)) return buildLocalNotFoundResponse();
         String rest = path.substring(JarvisSessionStore.VIRTUAL_WEB_UPLOAD_PREFIX.length());
         int slash = rest.indexOf('/');
-        if (slash <= 0 || slash >= rest.length() - 1) return null;
+        if (slash <= 0 || slash >= rest.length() - 1) return buildLocalNotFoundResponse();
         String token = rest.substring(0, slash);
         // 严格按账号绑定 token，杜绝跨账号 WebView 读取暂存上传文件
-        if (!token.equals(accountWebInjectToken.get(accountId))) return null;
+        if (!token.equals(accountWebInjectToken.get(accountId))) return buildLocalNotFoundResponse();
         List<WebInjectFile> files = WEB_INJECT_BY_TOKEN.get(token);
-        if (files == null) return null;
+        if (files == null) return buildLocalNotFoundResponse();
         int idx;
         try {
             idx = Integer.parseInt(rest.substring(slash + 1));
         } catch (NumberFormatException e) {
-            return null;
+            return buildLocalNotFoundResponse();
         }
-        if (idx < 0 || idx >= files.size()) return null;
+        if (idx < 0 || idx >= files.size()) return buildLocalNotFoundResponse();
         WebInjectFile wf = files.get(idx);
-        if (wf == null || wf.file == null || !wf.file.isFile()) return null;
+        if (wf == null || wf.file == null || !wf.file.isFile()) return buildLocalNotFoundResponse();
         try {
             Map<String, String> headers = new HashMap<>();
             headers.put("Cache-Control", "no-store");
@@ -3273,7 +3307,7 @@ public class MainActivity extends AppCompatActivity {
                     new BufferedInputStream(new FileInputStream(wf.file), 64 * 1024));
         } catch (Exception e) {
             Log.w("MuseUpload", "virtual web upload stream failed: " + e.getMessage());
-            return null;
+            return buildLocalNotFoundResponse();
         }
     }
 
@@ -8913,30 +8947,30 @@ public class MainActivity extends AppCompatActivity {
 
     private WebResourceResponse tryServeVirtualHandoffMedia(WebResourceRequest request) {
         if (request == null || request.getUrl() == null) return null;
-        String method = request.getMethod();
-        if (method != null && !"GET".equalsIgnoreCase(method)) return null;
         Uri uri = request.getUrl();
         String host = uri.getHost();
         String path = uri.getPath();
-        if (host == null || !host.equalsIgnoreCase("muse.ai")
-                || path == null || !path.startsWith(MergedPoolBridgeHelper.VIRTUAL_HANDOFF_PREFIX)) {
+        if (!isVirtualInternalRequest(host, path, MergedPoolBridgeHelper.VIRTUAL_HANDOFF_PREFIX)) {
             return null;
         }
+        // 已命中内部虚拟接力前缀：任何异常或过期均返回本地 404，绝不放行公网暴露路径指纹
+        String method = request.getMethod();
+        if (method != null && !"GET".equalsIgnoreCase(method)) return buildLocalNotFoundResponse();
         String rest = path.substring(MergedPoolBridgeHelper.VIRTUAL_HANDOFF_PREFIX.length());
         int slash = rest.indexOf('/');
-        if (slash <= 0 || slash >= rest.length() - 1) return null;
+        if (slash <= 0 || slash >= rest.length() - 1) return buildLocalNotFoundResponse();
         String token = rest.substring(0, slash);
         List<File> files = pendingHandoffDownloads.get(token);
-        if (files == null) return null;
+        if (files == null) return buildLocalNotFoundResponse();
         int idx;
         try {
             idx = Integer.parseInt(rest.substring(slash + 1));
         } catch (NumberFormatException e) {
-            return null;
+            return buildLocalNotFoundResponse();
         }
-        if (idx < 0 || idx >= files.size()) return null;
+        if (idx < 0 || idx >= files.size()) return buildLocalNotFoundResponse();
         File f = files.get(idx);
-        if (f == null || !f.isFile()) return null;
+        if (f == null || !f.isFile()) return buildLocalNotFoundResponse();
         try {
             String mime = MergedPoolBridgeHelper.guessMimeFromName(f.getName());
             Map<String, String> headers = new HashMap<>();
@@ -8951,7 +8985,7 @@ public class MainActivity extends AppCompatActivity {
                     new BufferedInputStream(new FileInputStream(f), 16 * 1024));
         } catch (Exception e) {
             Log.w("MusePool", "virtual handoff stream failed: " + e.getMessage());
-            return null;
+            return buildLocalNotFoundResponse();
         }
     }
 

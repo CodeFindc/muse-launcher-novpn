@@ -5,6 +5,7 @@ import org.junit.Test;
 
 import java.net.PasswordAuthentication;
 import java.nio.charset.StandardCharsets;
+import java.util.Collections;
 
 import static org.junit.Assert.*;
 
@@ -14,6 +15,7 @@ public class SecurityReviewFixesTest {
     @After
     public void tearDown() {
         ProxyAuthenticatorRegistry.clearForTests();
+        HatchNativeChannel.evictIdleConnections(true);
     }
 
     @Test
@@ -119,6 +121,87 @@ public class SecurityReviewFixesTest {
         assertTrue(js.contains(JarvisSessionStore.VIRTUAL_WEB_UPLOAD_PREFIX));
         assertTrue(js.contains("cachedFabBottom"));
         assertTrue(js.contains("__mjStyledDark"));
+        // replyProxy 文档绑定回传与单次 fin 保护
+        assertTrue(js.contains("addEventListener('message'"));
+        assertTrue(js.contains("jarvis_state:"));
+        assertFalse(js.contains("window.__museJarvisApplySavedState"));
+        assertTrue(js.contains("var done=false;"));
+    }
+
+    @Test
+    public void vmIdentityHostAndVmId_rejectSandboxUserContentAndMalformedIds() {
+        assertTrue(JarvisSessionStore.isAllowedVmIdentityHost("hatch.metaaivm.com"));
+        assertTrue(JarvisSessionStore.isAllowedVmIdentityHost("41ad16c5.metaaivm.com"));
+        assertTrue(JarvisSessionStore.isAllowedVmIdentityHost("muse.ai"));
+        assertTrue(JarvisSessionStore.isAllowedVmIdentityHost("app.meta.ai"));
+        // 内容预览沙箱域绝不允许写入 vm_id / auth_token / notary_token
+        assertFalse(JarvisSessionStore.isAllowedVmIdentityHost("vm-1.ecto1usercontent.com"));
+        assertFalse(JarvisSessionStore.isAllowedVmIdentityHost("preview.metaaiusercontent.com"));
+        assertFalse(JarvisSessionStore.isAllowedVmIdentityHost("attacker.com"));
+
+        assertTrue(JarvisSessionStore.isValidVmId("41ad16c5-7041-489f-b852-862d2ccf2e1d"));
+        assertTrue(JarvisSessionStore.isValidVmId("0123456789abcdef"));
+        assertFalse(JarvisSessionStore.isValidVmId("short"));
+        assertFalse(JarvisSessionStore.isValidVmId("../evil-id-1234"));
+        assertFalse(JarvisSessionStore.isValidVmId("41ad16c5_invalid"));
+        assertFalse(JarvisSessionStore.isValidVmId(""));
+        assertFalse(JarvisSessionStore.isValidVmId(null));
+    }
+
+    @Test
+    public void hatchPool_busyExpiredConnectionDoesNotSpinAndRetiredOrphanCloses() {
+        HatchNativeChannel ch = new HatchNativeChannel(
+                "https://hatch.metaaivm.com/", "41ad16c5.metaaivm.com",
+                "eyJtesttoken1234567890", "", "UA", "41ad16c5-7041-489f-b852-862d2ccf2e1d", "notary1");
+
+        // 场景 1：线程 A 持有连接超过 POOL_IDLE_TTL_MS，线程 B 借用时应直接复用等待锁而非死循环
+        HatchNativeChannel.PooledConn pcA = ch.acquirePooled();
+        assertEquals(1, pcA.inUse.get());
+        pcA.lastUsedAt = System.currentTimeMillis() - HatchNativeChannel.POOL_IDLE_TTL_MS - 30_000L;
+
+        HatchNativeChannel.PooledConn pcB = ch.acquirePooled();
+        assertSame("busy connection must be shared without spinning", pcA, pcB);
+        assertEquals(2, pcA.inUse.get());
+
+        // 场景 2：A 失败 drop=true 退池但因 B 仍持有暂不 close；随后 B 以 drop=false 归还必须关闭已 retired 的孤儿连接
+        ch.releasePooled(pcA, true);
+        assertTrue(pcA.retired);
+        assertEquals(1, pcA.inUse.get());
+        assertEquals(0, pcA.client.closeCount.get());
+        assertTrue("retired conn must be removed from pool", HatchNativeChannel.CONN_POOL.isEmpty());
+
+        ch.releasePooled(pcB, false);
+        assertEquals(0, pcA.inUse.get());
+        assertEquals("last borrower must close retired orphan connection", 1, pcA.client.closeCount.get());
+    }
+
+    @Test
+    public void nativeNoiseProto_parsesContentLengthAndScalesStreamTimeout() {
+        byte[] rawResp = NativeNoiseClient.Proto.writeApplicationResponse(
+                200,
+                Collections.singletonList(new String[]{"Content-Length", "104857600"}),
+                "abc".getBytes(StandardCharsets.UTF_8),
+                false);
+        NativeNoiseClient.Proto.ApplicationResponseData ar = NativeNoiseClient.Proto.readApplicationResponse(rawResp);
+        assertEquals(200, ar.status);
+        assertEquals(104857600L, ar.contentLength);
+        assertEquals("abc", new String(ar.body, StandardCharsets.UTF_8));
+        assertFalse(ar.endBody);
+
+        assertTrue(NativeNoiseClient.computeStreamTotalTimeoutMs(250L * 1024L * 1024L) > 120_000L);
+        assertEquals(30L * 60L * 1000L, NativeNoiseClient.computeStreamTotalTimeoutMs(10L * 1024L * 1024L * 1024L));
+    }
+
+    @Test
+    public void virtualInternalRequestMatcher_onlyMatchesLauncherPrefixesOnMuseHost() {
+        assertTrue(MainActivity.isVirtualInternalRequest(
+                "muse.ai", "/__muse_web_upload__/abc/0", JarvisSessionStore.VIRTUAL_WEB_UPLOAD_PREFIX));
+        assertTrue(MainActivity.isVirtualInternalRequest(
+                "app.muse.ai", "/__muse_pool_handoff__/tok/1", MergedPoolBridgeHelper.VIRTUAL_HANDOFF_PREFIX));
+        assertFalse(MainActivity.isVirtualInternalRequest(
+                "muse.ai", "/thread/123", JarvisSessionStore.VIRTUAL_WEB_UPLOAD_PREFIX));
+        assertFalse(MainActivity.isVirtualInternalRequest(
+                "attacker.com", "/__muse_web_upload__/abc/0", JarvisSessionStore.VIRTUAL_WEB_UPLOAD_PREFIX));
     }
 
     @Test

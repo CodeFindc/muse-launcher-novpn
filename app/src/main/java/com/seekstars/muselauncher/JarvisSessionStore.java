@@ -242,7 +242,10 @@ public final class JarvisSessionStore {
     private static final java.util.regex.Pattern DEV_VM_HOST = java.util.regex.Pattern.compile(
             "^(?:[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}|[0-9a-fA-F]{32})\\.(?:test-only\\.)?metaaivm\\.com$");
 
-    /** 自动捕获允许的受信任主机白名单（防第三方域名投毒 baseUrl / vm_id / auth_token / notary_token）。 */
+    private static final java.util.regex.Pattern VALID_VM_ID =
+            java.util.regex.Pattern.compile("^[0-9a-fA-F-]{8,64}$");
+
+    /** 自动捕获允许的受信任主机白名单（防第三方域名投毒 baseUrl）。 */
     static boolean isAllowedAutoCaptureHost(String host) {
         if (host == null) return false;
         String h = host.trim().toLowerCase(Locale.ROOT);
@@ -253,6 +256,22 @@ public final class JarvisSessionStore {
                 || h.equals("metaaivm.com") || h.endsWith(".metaaivm.com")
                 || h.equals("metaaiusercontent.com") || h.endsWith(".metaaiusercontent.com")
                 || h.equals("ecto1usercontent.com") || h.endsWith(".ecto1usercontent.com");
+    }
+
+    /** 允许写入 VM 身份（vm_id / auth_token / notary_token）的主机白名单（严格排除 *usercontent.com 预览沙箱域）。 */
+    static boolean isAllowedVmIdentityHost(String host) {
+        if (host == null) return false;
+        String h = host.trim().toLowerCase(Locale.ROOT);
+        while (h.endsWith(".")) h = h.substring(0, h.length() - 1);
+        if (h.isEmpty()) return false;
+        return h.equals("muse.ai") || h.endsWith(".muse.ai")
+                || h.equals("meta.ai") || h.endsWith(".meta.ai")
+                || h.equals("metaaivm.com") || h.endsWith(".metaaivm.com");
+    }
+
+    /** 校验 vm_id 合法格式（8~64 位十六进制或 UUID 连字符，防恶意字符串注入）。 */
+    static boolean isValidVmId(String vmId) {
+        return vmId != null && VALID_VM_ID.matcher(vmId.trim()).matches();
     }
 
     private static void captureVmIdentity(Context ctx, long accountId, String url) {
@@ -272,14 +291,17 @@ public final class JarvisSessionStore {
             else if (base.startsWith("ws://")) base = "http://" + base.substring(5);
             URI u = URI.create(base);
             String host = u.getHost();
-            if (host == null || !isAllowedAutoCaptureHost(host)) {
+            if (host == null || !isAllowedVmIdentityHost(host)) {
                 return;
             }
             host = host.toLowerCase(Locale.ROOT);
             if (DEV_VM_HOST.matcher(host).matches()) {
                 vmHost = host;
                 int dot = host.indexOf('.');
-                if (dot > 0) vmId = host.substring(0, dot);
+                if (dot > 0) {
+                    String cand = host.substring(0, dot);
+                    if (isValidVmId(cand)) vmId = cand;
+                }
             }
             if (query != null && !query.isEmpty()) {
                 for (String part : query.split("&")) {
@@ -288,7 +310,7 @@ public final class JarvisSessionStore {
                     String k = part.substring(0, eq);
                     if ("vm_id".equals(k)) {
                         String v = URLDecoder.decode(part.substring(eq + 1), "UTF-8");
-                        if (v != null && !v.trim().isEmpty()) vmId = v.trim();
+                        if (isValidVmId(v)) vmId = v.trim();
                     } else if ("notary_token".equals(k)) {
                         String v = URLDecoder.decode(part.substring(eq + 1), "UTF-8");
                         if (v != null && !v.trim().isEmpty()) notary = v.trim();
@@ -790,7 +812,7 @@ public final class JarvisSessionStore {
                 + "    return true;"
                 + "  }catch(e){return false;}"
                 + "}"
-                + "window.__museJarvisApplySavedState=function(raw){"
+                + "function applySavedState(raw){"
                 + "  try{"
                 + "    if(!raw||raw==='{}')return;"
                 + "    var o=(typeof raw==='string')?JSON.parse(raw):raw;"
@@ -799,7 +821,17 @@ public final class JarvisSessionStore {
                 + "    if(o&&o.lastDir&&(!state.dir||state.dir==='workspace/user/files'))state.dir=o.lastDir;"
                 + "    hydratedFromNative=true;"
                 + "  }catch(e){}"
-                + "};"
+                + "}"
+                + "try{"
+                + "  if(window.__museNative&&typeof window.__museNative.addEventListener==='function'){"
+                + "    window.__museNative.addEventListener('message',function(ev){"
+                + "      try{"
+                + "        var d=ev&&typeof ev.data==='string'?ev.data:'';"
+                + "        if(d.indexOf('jarvis_state:')===0)applySavedState(d.slice(13));"
+                + "      }catch(e){}"
+                + "    });"
+                + "  }"
+                + "}catch(e){}"
                 + "function trace(tag,msg){"
                 + "  try{"
                 + "    var s=String(msg||'').slice(0,240);var tk=tag+'|'+s;"
@@ -1163,13 +1195,14 @@ public final class JarvisSessionStore {
                 + "  }catch(e){trace('WEB_PICK','error '+String(e));return false;}"
                 + "}"
                 + "window.__museJarvisInjectVirtualFiles=function(token,metaArr){"
-                + "  var fin=function(res){postNative('webUploadDone',{token:String(token||''),result:String(res||'')});};"
+                + "  var done=false;"
+                + "  var fin=function(res){if(done)return;done=true;postNative('webUploadDone',{token:String(token||''),result:String(res||'')});};"
                 + "  try{"
                 + "    var info=Array.isArray(metaArr)?metaArr:JSON.parse(String(metaArr||'[]'));"
-                + "    if(!token||!info||!info.length){fin('no_files');return 'started';}"
+                + "    if(!token||!info||!info.length){return 'no_files';}"
                 + "    var inp=window.__museJarvisPreparedInput;"
                 + "    if(!inp||inp.isConnected===false)inp=findWebFileInput();"
-                + "    if(!inp){fin('no_input');return 'started';}"
+                + "    if(!inp){return 'no_input';}"
                 + "    var dt=new DataTransfer();"
                 + "    var idx=0;"
                 + "    function nextFile(){"
@@ -1193,7 +1226,7 @@ public final class JarvisSessionStore {
                 + "    }"
                 + "    nextFile();"
                 + "    return 'started';"
-                + "  }catch(e){trace('WEB_INJECT','error '+String(e));fin('error:'+String(e));return 'error:'+String(e);}"
+                + "  }catch(e){trace('WEB_INJECT','error '+String(e));return 'error:'+String(e);}"
                 + "};"
                 + "window.__museJarvisRememberWebFileInput=rememberWebFileInput;"
                 + "function isChatUploadPage(){"

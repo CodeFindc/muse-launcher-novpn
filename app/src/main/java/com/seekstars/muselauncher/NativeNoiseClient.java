@@ -7,6 +7,7 @@ import java.io.File;
 import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.net.Proxy;
 import java.net.URI;
@@ -61,6 +62,7 @@ public final class NativeNoiseClient {
     public static final class HttpResult {
         public int status;
         public byte[] body = new byte[0];
+        public long bytesTransferred;
         public String error;
         public boolean streamReset;
         public int resetCode;
@@ -93,13 +95,33 @@ public final class NativeNoiseClient {
     private long nextStreamId = 1L;
     private final Map<Long, Pending> pending = new ConcurrentHashMap<>();
     private final Map<Long, Assembly> assemblies = new HashMap<>();
+    final java.util.concurrent.atomic.AtomicInteger closeCount = new java.util.concurrent.atomic.AtomicInteger(0);
+
+    private static final int STREAM_ERROR_SNIPPET_LIMIT = 64 * 1024;
+    private static final long STREAM_IDLE_TIMEOUT_MS = 60_000L;
+    private static final long STREAM_MAX_TOTAL_TIMEOUT_MS = 30L * 60L * 1000L;
 
     private static final class Pending {
         final CountDownLatch done = new CountDownLatch(1);
         volatile HttpResult result;
         final ByteArrayOutputStream body = new ByteArrayOutputStream();
+        final OutputStream streamOut;
+        final JarvisFsClient.ProgressCallback progressCallback;
+        volatile long expectedTotal;
+        volatile long writtenBytes;
+        volatile long lastActivityAt = System.currentTimeMillis();
         volatile boolean gotResponse;
         volatile int status;
+
+        Pending() {
+            this(null, -1L, null);
+        }
+
+        Pending(OutputStream streamOut, long expectedTotal, JarvisFsClient.ProgressCallback progressCallback) {
+            this.streamOut = streamOut;
+            this.expectedTotal = expectedTotal;
+            this.progressCallback = progressCallback;
+        }
     }
 
     private static final class Assembly {
@@ -213,11 +235,15 @@ public final class NativeNoiseClient {
         CountDownLatch h = handshakeDone;
         if (h != null) h.countDown();
         for (Pending p : pending.values()) {
-            if (p.result == null) {
-                HttpResult r = new HttpResult();
-                r.error = "Noise 通道失败 [" + stage + " proxy=" + proxyMode + "] "
-                        + (t == null ? "unknown" : (t.getClass().getName() + ": " + (t.getMessage() == null ? "(no message)" : t.getMessage())));
-                p.result = r;
+            synchronized (p) {
+                if (p.result == null) {
+                    HttpResult r = new HttpResult();
+                    r.status = p.status;
+                    r.bytesTransferred = p.writtenBytes;
+                    r.error = "Noise 通道失败 [" + stage + " proxy=" + proxyMode + "] "
+                            + (t == null ? "unknown" : (t.getClass().getName() + ": " + (t.getMessage() == null ? "(no message)" : t.getMessage())));
+                    p.result = r;
+                }
             }
             p.done.countDown();
         }
@@ -404,38 +430,101 @@ public final class NativeNoiseClient {
         Proto.ServiceFrameData sf = Proto.readServiceFrame(sr.payload);
         Pending p = pending.get(sf.streamId);
         if (p == null) return;
-        if (sf.response != null) {
-            Proto.ApplicationResponseData ar = Proto.readApplicationResponse(sf.response);
-            p.gotResponse = true;
-            p.status = ar.status;
-            if (ar.body.length > 0) p.body.write(ar.body);
-            if (ar.endBody) {
+        synchronized (p) {
+            if (p.result != null) return;
+            if (sf.response != null) {
+                Proto.ApplicationResponseData ar = Proto.readApplicationResponse(sf.response);
+                p.gotResponse = true;
+                p.status = ar.status;
+                p.lastActivityAt = System.currentTimeMillis();
+                if (ar.contentLength > 0) {
+                    p.expectedTotal = ar.contentLength;
+                }
+                if (!appendResponseBytes(p, ar.body)) {
+                    return;
+                }
+                if (ar.endBody) {
+                    finishPendingSuccess(p);
+                }
+            } else if (sf.bodyChunk != null) {
+                Proto.BodyChunkData bc = Proto.readBodyChunk(sf.bodyChunk);
+                p.lastActivityAt = System.currentTimeMillis();
+                if (!appendResponseBytes(p, bc.data)) {
+                    return;
+                }
+                if (bc.endBody) {
+                    finishPendingSuccess(p);
+                }
+            } else if (sf.reset != null) {
+                Proto.ResetData rd = Proto.readReset(sf.reset);
                 HttpResult r = new HttpResult();
-                r.status = ar.status;
-                r.body = p.body.toByteArray();
+                r.streamReset = true;
+                r.resetCode = rd.code;
+                r.error = "Noise stream reset code=" + rd.code
+                        + (rd.reason.isEmpty() ? "" : (" reason=" + rd.reason));
                 p.result = r;
                 p.done.countDown();
             }
-        } else if (sf.bodyChunk != null) {
-            Proto.BodyChunkData bc = Proto.readBodyChunk(sf.bodyChunk);
-            if (bc.data.length > 0) p.body.write(bc.data);
-            if (bc.endBody) {
-                HttpResult r = new HttpResult();
-                r.status = p.status;
-                r.body = p.body.toByteArray();
-                p.result = r;
-                p.done.countDown();
-            }
-        } else if (sf.reset != null) {
-            Proto.ResetData rd = Proto.readReset(sf.reset);
-            HttpResult r = new HttpResult();
-            r.streamReset = true;
-            r.resetCode = rd.code;
-            r.error = "Noise stream reset code=" + rd.code
-                    + (rd.reason.isEmpty() ? "" : (" reason=" + rd.reason));
-            p.result = r;
-            p.done.countDown();
         }
+    }
+
+    private boolean appendResponseBytes(Pending p, byte[] chunk) {
+        if (chunk == null || chunk.length == 0) return true;
+        if (p.streamOut != null) {
+            // 仅对 2xx 响应直写目标流，避免 4xx/5xx 错误 JSON 污染已打开的文件流
+            if (p.status >= 200 && p.status < 300) {
+                try {
+                    p.streamOut.write(chunk);
+                    p.writtenBytes += chunk.length;
+                    if (p.progressCallback != null) {
+                        p.progressCallback.onProgress(p.writtenBytes, p.expectedTotal);
+                    }
+                    return true;
+                } catch (IOException ioe) {
+                    HttpResult r = new HttpResult();
+                    r.status = p.status;
+                    r.bytesTransferred = p.writtenBytes;
+                    r.error = "流式落盘失败: " + ioe.getMessage();
+                    p.result = r;
+                    p.done.countDown();
+                    return false;
+                }
+            } else {
+                int remain = STREAM_ERROR_SNIPPET_LIMIT - p.body.size();
+                if (remain > 0) {
+                    p.body.write(chunk, 0, Math.min(remain, chunk.length));
+                }
+                return true;
+            }
+        }
+        p.body.write(chunk, 0, chunk.length);
+        return true;
+    }
+
+    private void finishPendingSuccess(Pending p) {
+        HttpResult r = new HttpResult();
+        r.status = p.status;
+        if (p.streamOut != null) {
+            if (p.status >= 200 && p.status < 300) {
+                try {
+                    p.streamOut.flush();
+                } catch (IOException ioe) {
+                    r.error = "流式刷新失败: " + ioe.getMessage();
+                }
+                r.bytesTransferred = p.writtenBytes;
+                r.body = new byte[0];
+                if (r.error == null && p.writtenBytes == 0 && p.progressCallback != null) {
+                    p.progressCallback.onProgress(0L, Math.max(0L, p.expectedTotal));
+                }
+            } else {
+                r.body = p.body.toByteArray();
+            }
+        } else {
+            r.body = p.body.toByteArray();
+            r.bytesTransferred = r.body.length;
+        }
+        p.result = r;
+        p.done.countDown();
     }
 
     private void awaitSendQueueDrain() throws IOException {
@@ -496,18 +585,44 @@ public final class NativeNoiseClient {
     }
 
     private HttpResult await(Pending p, long streamId) {
+        return await(p, streamId, timeoutMs, timeoutMs);
+    }
+
+    private HttpResult await(Pending p, long streamId, long idleTimeoutMs, long maxTotalTimeoutMs) {
         try {
-            if (!p.done.await(timeoutMs, TimeUnit.MILLISECONDS)) {
-                HttpResult r = new HttpResult();
-                r.error = "Noise 请求超时 [" + stage + "]";
-                return r;
+            long startMs = System.currentTimeMillis();
+            long hardDeadline = startMs + Math.max(timeoutMs, maxTotalTimeoutMs);
+            long effectiveIdle = Math.max(15_000L, idleTimeoutMs);
+            while (true) {
+                if (p.done.await(5_000L, TimeUnit.MILLISECONDS)) {
+                    return p.result == null ? new HttpResult() : p.result;
+                }
+                long now = System.currentTimeMillis();
+                if (now >= hardDeadline || (now - p.lastActivityAt) >= effectiveIdle) {
+                    synchronized (p) {
+                        if (p.result != null) return p.result;
+                        HttpResult r = new HttpResult();
+                        r.status = p.status;
+                        r.bytesTransferred = p.writtenBytes;
+                        r.error = "Noise 请求超时 [" + stage + "]";
+                        p.result = r;
+                        p.done.countDown();
+                        return r;
+                    }
+                }
             }
-            return p.result == null ? new HttpResult() : p.result;
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
-            HttpResult r = new HttpResult();
-            r.error = "Noise 请求被中断";
-            return r;
+            synchronized (p) {
+                if (p.result != null) return p.result;
+                HttpResult r = new HttpResult();
+                r.status = p.status;
+                r.bytesTransferred = p.writtenBytes;
+                r.error = "Noise 请求被中断";
+                p.result = r;
+                p.done.countDown();
+                return r;
+            }
         } finally {
             pending.remove(streamId);
         }
@@ -532,6 +647,29 @@ public final class NativeNoiseClient {
         Pending p = new Pending();
         long streamId = startRequest(verb, path, buildBaseHeaders(contentType), body, true, p);
         return await(p, streamId);
+    }
+
+    /**
+     * 在已建立的 Noise 连接上流式下载到 OutputStream：
+     * 收到 ApplicationResponse.body 与每个 BodyChunkData.data 时即刻落盘并回调实时进度，
+     * 绝不将整个大文件缓存在 Java 堆内存；超时按预期体积与活跃心跳动态放宽。
+     */
+    public HttpResult downloadToStreamOnOpen(String path, OutputStream out, long expectedSize,
+                                             JarvisFsClient.ProgressCallback progressCallback) throws Exception {
+        if (out == null) throw new IllegalArgumentException("out is null");
+        if (!isConnected()) connect();
+        stage = "download:" + path;
+        Pending p = new Pending(out, expectedSize > 0 ? expectedSize : -1L, progressCallback);
+        long streamId = startRequest("GET", path, buildBaseHeaders(null), new byte[0], true, p);
+        long totalTimeout = computeStreamTotalTimeoutMs(expectedSize);
+        return await(p, streamId, STREAM_IDLE_TIMEOUT_MS, totalTimeout);
+    }
+
+    static long computeStreamTotalTimeoutMs(long expectedSize) {
+        if (expectedSize <= 0) return Math.max(300_000L, 120_000L);
+        long extraMs = (expectedSize / (128L * 1024L)) * 1000L;
+        long total = 120_000L + extraMs;
+        return Math.min(STREAM_MAX_TOTAL_TIMEOUT_MS, Math.max(120_000L, total));
     }
 
     /** 发送普通 JSON 请求（GET/POST），完成后关闭连接。 */
@@ -785,6 +923,7 @@ public final class NativeNoiseClient {
     }
 
     public void close() {
+        closeCount.incrementAndGet();
         WebSocket socket = this.ws;
         this.ws = null;
         try {
@@ -833,6 +972,7 @@ public final class NativeNoiseClient {
 
         static final class ApplicationResponseData {
             int status;
+            long contentLength = -1L;
             byte[] body = new byte[0];
             boolean endBody;
         }
@@ -995,6 +1135,21 @@ public final class NativeNoiseClient {
             return w.toByteArray();
         }
 
+        static String[] readHeader(byte[] data) {
+            String key = "";
+            String value = "";
+            Reader r = new Reader(data);
+            while (!r.eof()) {
+                long tag = r.readVarint();
+                int field = (int) (tag >>> 3);
+                int wire = (int) (tag & 7);
+                if (field == 1 && wire == WIRE_BYTES) key = new String(r.readBytes(), StandardCharsets.UTF_8);
+                else if (field == 2 && wire == WIRE_BYTES) value = new String(r.readBytes(), StandardCharsets.UTF_8);
+                else r.skip(wire);
+            }
+            return new String[]{key, value};
+        }
+
         static ApplicationResponseData readApplicationResponse(byte[] data) {
             ApplicationResponseData a = new ApplicationResponseData();
             Reader r = new Reader(data);
@@ -1003,7 +1158,16 @@ public final class NativeNoiseClient {
                 int field = (int) (tag >>> 3);
                 int wire = (int) (tag & 7);
                 if (field == 1 && wire == WIRE_VARINT) a.status = (int) r.readVarint();
-                else if (field == 2 && wire == WIRE_BYTES) r.skip(wire);
+                else if (field == 2 && wire == WIRE_BYTES) {
+                    String[] h = readHeader(r.readBytes());
+                    if ("content-length".equalsIgnoreCase(h[0].trim())) {
+                        try {
+                            long cl = Long.parseLong(h[1].trim());
+                            if (cl >= 0) a.contentLength = cl;
+                        } catch (NumberFormatException ignored) {
+                        }
+                    }
+                }
                 else if (field == 3 && wire == WIRE_BYTES) a.body = r.readBytes();
                 else if (field == 4 && wire == WIRE_VARINT) a.endBody = r.readVarint() != 0;
                 else r.skip(wire);

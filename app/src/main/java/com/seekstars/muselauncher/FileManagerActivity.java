@@ -1107,7 +1107,7 @@ public class FileManagerActivity extends AppCompatActivity {
                 boolean ok = false;
                 if (nativeClient != null) {
                     try {
-                        ok = nativeClient.downloadToStream(entry.path, pending.out, dlProgress);
+                        ok = nativeClient.downloadToStream(entry.path, pending.out, entry.size, dlProgress);
                     } catch (Exception ignored) {
                         ok = false;
                     }

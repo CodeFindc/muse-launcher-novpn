@@ -47,6 +47,7 @@ public final class HatchNativeChannel {
         final Object lock = new Object();
         final NativeNoiseClient client;
         final AtomicInteger inUse = new AtomicInteger(0);
+        volatile boolean retired = false;
         volatile long lastUsedAt;
 
         PooledConn(NativeNoiseClient client) {
@@ -55,7 +56,7 @@ public final class HatchNativeChannel {
         }
     }
 
-    private static final ConcurrentHashMap<String, PooledConn> CONN_POOL = new ConcurrentHashMap<>();
+    static final ConcurrentHashMap<String, PooledConn> CONN_POOL = new ConcurrentHashMap<>();
 
     private final String vmHost;
     private final String vmId;
@@ -140,6 +141,7 @@ public final class HatchNativeChannel {
             }
             if (forceAll || !pc.client.isConnected() || (now - pc.lastUsedAt) >= POOL_IDLE_TTL_MS) {
                 if (CONN_POOL.remove(e.getKey(), pc)) {
+                    pc.retired = true;
                     // forceAll 时直接调用 client.close() 中断底层 WebSocket 唤醒持锁线程，不死等 pc.lock
                     if (forceAll) {
                         pc.client.close();
@@ -177,44 +179,53 @@ public final class HatchNativeChannel {
     }
 
     /** 借出池化连接（返回时已对 inUse +1，调用方必须在 finally 中 releasePooled）。 */
-    private PooledConn acquirePooled() {
+    PooledConn acquirePooled() {
         evictIdleConnections(false);
         String key = computePoolKey(edgeHost, vmId, rawProxy, jwt, notaryToken);
         while (true) {
             PooledConn existing = CONN_POOL.get(key);
             if (existing != null) {
-                existing.inUse.incrementAndGet();
-                if (CONN_POOL.get(key) == existing
-                        && (existing.client.isConnected() || existing.inUse.get() > 1)
-                        && (System.currentTimeMillis() - existing.lastUsedAt) < POOL_IDLE_TTL_MS) {
+                int refs = existing.inUse.incrementAndGet();
+                boolean stillInPool = !existing.retired && CONN_POOL.get(key) == existing;
+                // 若已有其他线程正在使用（refs > 1），连接绝非空闲，不受 POOL_IDLE_TTL_MS 限制，彻底杜绝自旋死循环
+                boolean usable = stillInPool && (refs > 1
+                        || (existing.client.isConnected()
+                        && (System.currentTimeMillis() - existing.lastUsedAt) < POOL_IDLE_TTL_MS));
+                if (usable) {
                     existing.lastUsedAt = System.currentTimeMillis();
                     return existing;
                 }
                 int rem = existing.inUse.decrementAndGet();
-                if (rem == 0 && CONN_POOL.remove(key, existing)) {
-                    synchronized (existing.lock) {
-                        if (existing.inUse.get() == 0) existing.client.close();
+                if (stillInPool && rem == 0) {
+                    if (CONN_POOL.remove(key, existing)) {
+                        existing.retired = true;
+                        synchronized (existing.lock) {
+                            if (existing.inUse.get() == 0) existing.client.close();
+                        }
                     }
+                } else if (existing.retired && rem <= 0) {
+                    existing.client.close();
                 }
             }
             // 控制最大连接数：优先淘汰空闲且最久未使用的连接
             if (CONN_POOL.size() >= POOL_MAX_ENTRIES) {
                 String oldestKey = null;
+                PooledConn oldestPc = null;
                 long oldestTs = Long.MAX_VALUE;
                 for (Map.Entry<String, PooledConn> e : CONN_POOL.entrySet()) {
-                    if (e.getValue().inUse.get() > 0) continue;
-                    long ts = e.getValue().lastUsedAt;
+                    PooledConn cand = e.getValue();
+                    if (cand.inUse.get() > 0) continue;
+                    long ts = cand.lastUsedAt;
                     if (ts < oldestTs) {
                         oldestTs = ts;
                         oldestKey = e.getKey();
+                        oldestPc = cand;
                     }
                 }
-                if (oldestKey != null) {
-                    PooledConn removed = CONN_POOL.remove(oldestKey);
-                    if (removed != null) {
-                        synchronized (removed.lock) {
-                            if (removed.inUse.get() == 0) removed.client.close();
-                        }
+                if (oldestKey != null && oldestPc != null && CONN_POOL.remove(oldestKey, oldestPc)) {
+                    oldestPc.retired = true;
+                    synchronized (oldestPc.lock) {
+                        if (oldestPc.inUse.get() == 0) oldestPc.client.close();
                     }
                 }
             }
@@ -230,16 +241,19 @@ public final class HatchNativeChannel {
         }
     }
 
-    private void releasePooled(PooledConn pc, boolean drop) {
+    void releasePooled(PooledConn pc, boolean drop) {
         if (pc == null) return;
         pc.lastUsedAt = System.currentTimeMillis();
-        int rem = pc.inUse.decrementAndGet();
-        if (drop || !pc.client.isConnected()) {
+        boolean shouldRetire = drop || pc.retired || !pc.client.isConnected();
+        if (shouldRetire) {
+            pc.retired = true;
             String key = computePoolKey(edgeHost, vmId, rawProxy, jwt, notaryToken);
             CONN_POOL.remove(key, pc);
-            if (rem <= 0) {
-                pc.client.close();
-            }
+        }
+        int rem = pc.inUse.decrementAndGet();
+        // 必须在 decrementAndGet 后复查 pc.retired，杜绝双线程并发借出（A drop、B ok）留下孤儿 WebSocket
+        if ((shouldRetire || pc.retired) && rem <= 0) {
+            pc.client.close();
         }
     }
 
@@ -291,11 +305,21 @@ public final class HatchNativeChannel {
         }
     }
 
-    /** 原生 Noise 通道：GET /fs/raw/{path} 下载文件到 OutputStream。 */
+    /** 原生 Noise 通道：GET /fs/raw/{path} 流式直写下载到 OutputStream（零整文件堆缓冲）。 */
     public boolean downloadToStream(String remotePath, OutputStream out,
+                                    JarvisFsClient.ProgressCallback progressCallback) throws IOException {
+        return downloadToStream(remotePath, out, -1L, progressCallback);
+    }
+
+    /** 原生 Noise 通道：GET /fs/raw/{path} 流式直写下载到 OutputStream，支持预期体积进度与动态超时。 */
+    public boolean downloadToStream(String remotePath, OutputStream out, long expectedSize,
                                     JarvisFsClient.ProgressCallback progressCallback) throws IOException {
         PooledConn pc = acquirePooled();
         boolean drop = false;
+        JarvisFsClient.ProgressCallback wrappedProgress = (recv, total) -> {
+            pc.lastUsedAt = System.currentTimeMillis();
+            if (progressCallback != null) progressCallback.onProgress(recv, total);
+        };
         try {
             synchronized (pc.lock) {
                 NativeNoiseClient nc = pc.client;
@@ -303,26 +327,17 @@ public final class HatchNativeChannel {
                     boolean reused = nc.isConnected();
                     if (!reused) nc.connect();
                     String path = apiPath("fs/raw/" + JarvisFsClient.quotePath(remotePath));
-                    NativeNoiseClient.HttpResult resp = nc.requestOnOpen("GET", path, null, new byte[0]);
-                    if (reused && !resp.ok() && (resp.error != null || !nc.isConnected())) {
+                    NativeNoiseClient.HttpResult resp = nc.downloadToStreamOnOpen(
+                            path, out, expectedSize, wrappedProgress);
+                    // 仅当复用连接在写入 0 字节前失败时才安全重连重试，防止半截重复写入污染输出流
+                    if (reused && !resp.ok() && resp.bytesTransferred == 0
+                            && (resp.error != null || !nc.isConnected())) {
                         nc.connect();
-                        resp = nc.requestOnOpen("GET", path, null, new byte[0]);
+                        resp = nc.downloadToStreamOnOpen(path, out, expectedSize, wrappedProgress);
                     }
-                    if (!resp.ok()) return false;
-                    byte[] data = resp.body == null ? new byte[0] : resp.body;
-                    int total = data.length;
-                    int off = 0;
-                    while (off < total) {
-                        int n = Math.min(JarvisFsClient.COPY_BUFFER, total - off);
-                        out.write(data, off, n);
-                        off += n;
-                        if (progressCallback != null) {
-                            progressCallback.onProgress(off, total);
-                        }
-                    }
-                    out.flush();
-                    if (total == 0 && progressCallback != null) {
-                        progressCallback.onProgress(0, 0);
+                    if (!resp.ok()) {
+                        if (resp.error != null || !nc.isConnected()) drop = true;
+                        return false;
                     }
                     return true;
                 } catch (Exception e) {
